@@ -607,6 +607,10 @@ impl Supervisor {
         loop {
             let left = since(deadline, self.clock.now());
             if left.is_zero() {
+                // AgentRun::stop is expected to return only once the process's Exit is queued;
+                // say so in the record when it wasn't.
+                self.record_action("drain_incomplete", None, "")
+                    .map_err(|e| e.to_string())?;
                 return Ok(());
             }
             match source.next(agent, left) {
