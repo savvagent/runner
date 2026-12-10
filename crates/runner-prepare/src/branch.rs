@@ -44,10 +44,7 @@ pub fn render_branch(
             "must be letters and digits joined by `-`, at most 64 bytes",
         ));
     }
-    if !words(inputs.slug, |b| {
-        b.is_ascii_lowercase() || b.is_ascii_digit()
-    }) || inputs.slug.len() > MAX_SLUG_BYTES
-    {
+    if !savvagent_runner_config::is_slug(inputs.slug, '-') || inputs.slug.len() > MAX_SLUG_BYTES {
         return Err(PrepareError::invalid(
             "slug",
             format!(

@@ -568,16 +568,21 @@ fn slug(key: &str, value: &str) -> Result<(), ConfigError> {
     slug_with(key, value, b'-')
 }
 
-/// A lowercase slug whose words are joined by `separator`.
-fn slug_with(key: &str, value: &str, separator: u8) -> Result<(), ConfigError> {
-    let valid = !value.is_empty()
-        && value.split(separator as char).all(|word| {
+/// Whether `value` is a lowercase slug: `[a-z0-9]+` words joined by single `separator`s. The one
+/// definition of a slug, shared with the branch-name rendering in `savvagent-runner-prepare`.
+pub fn is_slug(value: &str, separator: char) -> bool {
+    !value.is_empty()
+        && value.split(separator).all(|word| {
             !word.is_empty()
                 && word
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        });
-    if valid {
+        })
+}
+
+/// A lowercase slug whose words are joined by `separator`.
+fn slug_with(key: &str, value: &str, separator: u8) -> Result<(), ConfigError> {
+    if is_slug(value, separator as char) {
         Ok(())
     } else {
         Err(ConfigError::at(

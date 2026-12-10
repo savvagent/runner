@@ -89,6 +89,16 @@ pub enum PrepareError {
     /// Writing the run record failed.
     #[error("run store: {0}")]
     Store(#[from] savvagent_run_store::StoreError),
+    /// `prepare` failed after creating the worktree, and removing it again failed too. The
+    /// failure kind and reason are the original error's; the worktree and branch named here are
+    /// left for [`crate::discard`].
+    #[error("{error} (and cleanup failed: {cleanup}; left {} on branch {branch})", worktree.display())]
+    CleanupFailed {
+        error: Box<PrepareError>,
+        cleanup: Box<PrepareError>,
+        worktree: PathBuf,
+        branch: String,
+    },
     /// Another filesystem operation failed.
     #[error("{context}: {source}")]
     Io {
@@ -102,6 +112,7 @@ impl PrepareError {
     /// The `failureKind` RUN-11 passes to `fail_job`.
     pub fn failure_kind(&self) -> FailureKind {
         match self {
+            Self::CleanupFailed { error, .. } => error.failure_kind(),
             Self::BaselineRed { .. } => FailureKind::GateFailed,
             Self::InvalidInput { .. } => FailureKind::Other,
             Self::Bootstrap { .. }
@@ -119,6 +130,7 @@ impl PrepareError {
     /// the error's message.
     pub fn reason(&self) -> String {
         match self {
+            Self::CleanupFailed { error, .. } => error.reason(),
             Self::BaselineRed { .. } => MAIN_IS_RED.to_owned(),
             other => other.to_string(),
         }
@@ -137,6 +149,42 @@ impl PrepareError {
             reason: reason.into(),
         }
     }
+}
+
+/// Text from outside the runner (git's stderr, a parser's message about repo content) made fit
+/// for an error message that reaches `fail_job` and logs: control characters become spaces,
+/// credentials in a URL (`scheme://user:secret@host`) are masked, and the result is trimmed
+/// and cut to `max` bytes.
+pub(crate) fn clean_detail(text: &str, max: usize) -> String {
+    let mut out: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut from = 0;
+    while let Some(found) = out[from..].find("://") {
+        let start = from + found + 3;
+        let rest = &out[start..];
+        let end = rest
+            .find(|c: char| c == '/' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        match rest[..end].rfind('@') {
+            Some(at) => {
+                out.replace_range(start..start + at, "***");
+                from = start + 3 + 1;
+            }
+            None => from = start,
+        }
+    }
+    let mut out = out.trim().to_owned();
+    if out.len() > max {
+        let mut cut = max;
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+        out.push_str("...");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -173,6 +221,36 @@ mod tests {
             base: "abc".to_owned(),
             limit: 0,
             failures: [Failure::Test("t".to_owned())].into_iter().collect(),
+        };
+        assert_eq!(err.failure_kind(), FailureKind::GateFailed);
+        assert_eq!(err.reason(), "main is red");
+    }
+
+    #[test]
+    fn details_lose_control_characters_and_url_credentials() {
+        let text = "fatal: unable to access 'https://x-access-token:ghs_secret@github.com/o/r.git/':\n\x1b[31mred\x07";
+        let clean = clean_detail(text, 1000);
+        assert!(!clean.contains("ghs_secret"), "{clean}");
+        assert!(clean.contains("https://***@github.com/o/r.git/"), "{clean}");
+        assert!(!clean.chars().any(char::is_control), "{clean}");
+        assert_eq!(
+            clean_detail("plain https://host/path", 1000),
+            "plain https://host/path"
+        );
+        assert_eq!(clean_detail(&"é".repeat(10), 5), "éé...");
+    }
+
+    #[test]
+    fn a_cleanup_failure_keeps_the_original_kind_and_reason() {
+        let err = PrepareError::CleanupFailed {
+            error: Box::new(PrepareError::BaselineRed {
+                base: "abc".to_owned(),
+                limit: 0,
+                failures: [Failure::GateExit].into_iter().collect(),
+            }),
+            cleanup: Box::new(PrepareError::invalid("x", "y")),
+            worktree: PathBuf::from("/w"),
+            branch: "b".to_owned(),
         };
         assert_eq!(err.failure_kind(), FailureKind::GateFailed);
         assert_eq!(err.reason(), "main is red");

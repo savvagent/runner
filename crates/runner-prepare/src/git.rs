@@ -7,13 +7,19 @@
 //! Arguments are validated names and absolute paths only; no token is ever on the command line.
 
 use std::ffi::OsStr;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use crate::error::PrepareError;
+use crate::error::{PrepareError, clean_detail};
 
 /// The longest git stderr kept in an error, in bytes.
 const MAX_GIT_DETAIL: usize = 2000;
+/// How long a local git command may run.
+const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a fetch or a checkout may run.
+const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// One repository: the runner's clone.
 #[derive(Debug, Clone)]
@@ -28,52 +34,127 @@ impl Git {
         }
     }
 
+    /// A git command on the clone with a clean environment and configuration.
+    ///
+    /// The environment is cleared and rebuilt from an allowlist, so no `GIT_*` variable of the
+    /// runner's can redirect git. System and global configuration are ignored
+    /// (`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`): a host's `filter.*` drivers (git-lfs
+    /// with `required = true`, say), `url.*.insteadOf` or `include` would otherwise apply to a
+    /// checkout of untrusted content, and a `.gitattributes` in the repository can name a filter
+    /// that then runs, and reaches the network, as the runner. Only the clone's own
+    /// `.git/config`, which the runner controls, applies: a credential helper for `fetch` goes
+    /// there, never a token in the remote URL. ssh never prompts (`BatchMode`), and a stalled
+    /// HTTP transfer is dropped after a minute below 1 kB/s.
     fn command(&self) -> Command {
         let mut cmd = Command::new("git");
-        for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("GIT_") {
-                cmd.env_remove(&name);
+        cmd.env_clear();
+        for name in [
+            "PATH",
+            "HOME",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "TZ",
+            "SSH_AUTH_SOCK",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                cmd.env(name, value);
             }
         }
         cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_LFS_SKIP_SMUDGE", "1")
+            .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
             .args([
                 "-c",
                 "core.hooksPath=/dev/null",
                 "-c",
                 "core.fsmonitor=false",
+                "-c",
+                "http.lowSpeedLimit=1000",
+                "-c",
+                "http.lowSpeedTime=60",
             ])
             .arg("-C")
             .arg(&self.repo)
-            .stdin(std::process::Stdio::null());
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         cmd
     }
 
-    /// Runs git with `args`; its stdout on success, else an error carrying its trimmed stderr.
+    /// Runs git with `args` and [`GIT_TIMEOUT`].
     fn run<I, S>(&self, action: &'static str, args: I) -> Result<Vec<u8>, PrepareError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let out = self
+        self.run_for(action, args, GIT_TIMEOUT)
+    }
+
+    /// Runs git with `args`, killing it after `timeout`; its stdout on success, else an error
+    /// carrying its stderr, cleaned for a log line ([`clean_detail`]).
+    fn run_for<I, S>(
+        &self,
+        action: &'static str,
+        args: I,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, PrepareError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut child = self
             .command()
             .args(args)
-            .output()
+            .spawn()
             .map_err(|e| PrepareError::io(format!("start git {action}"), e))?;
-        if out.status.success() {
-            return Ok(out.stdout);
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let mut detail = stderr.trim().to_owned();
-        if detail.len() > MAX_GIT_DETAIL {
-            let mut cut = MAX_GIT_DETAIL;
-            while !detail.is_char_boundary(cut) {
-                cut -= 1;
+        let read = |stream: Option<Box<dyn Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                if let Some(mut stream) = stream {
+                    let _ = stream.read_to_end(&mut bytes);
+                }
+                bytes
+            })
+        };
+        let stdout = read(
+            child
+                .stdout
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        );
+        let stderr = read(
+            child
+                .stderr
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        );
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(PrepareError::Git {
+                        action,
+                        detail: format!("timed out after {} s", timeout.as_secs()),
+                    });
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => return Err(PrepareError::io(format!("wait for git {action}"), e)),
             }
-            detail.truncate(cut);
-            detail.push_str("...");
+        };
+        let stdout = stdout.join().unwrap_or_default();
+        let stderr = stderr.join().unwrap_or_default();
+        if status.success() {
+            return Ok(stdout);
         }
+        let mut detail = clean_detail(&String::from_utf8_lossy(&stderr), MAX_GIT_DETAIL);
         if detail.is_empty() {
-            detail = format!("{}", out.status);
+            detail = status.to_string();
         }
         Err(PrepareError::Git { action, detail })
     }
@@ -91,8 +172,12 @@ impl Git {
     /// Fetches `branch` from `remote` into `refs/remotes/<remote>/<branch>`, forced.
     pub(crate) fn fetch(&self, remote: &str, branch: &str) -> Result<(), PrepareError> {
         let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
-        self.run("fetch", ["fetch", "--no-tags", "--quiet", remote, &refspec])
-            .map(drop)
+        self.run_for(
+            "fetch",
+            ["fetch", "--no-tags", "--quiet", remote, &refspec],
+            GIT_NETWORK_TIMEOUT,
+        )
+        .map(drop)
     }
 
     /// The full SHA of the commit `rev` names.
@@ -188,7 +273,7 @@ impl Git {
         branch: &str,
         base: &str,
     ) -> Result<(), PrepareError> {
-        self.run(
+        self.run_for(
             "worktree add",
             [
                 OsStr::new("worktree"),
@@ -197,9 +282,11 @@ impl Git {
                 OsStr::new("--no-track"),
                 OsStr::new("-b"),
                 OsStr::new(branch),
+                OsStr::new("--"),
                 path.as_os_str(),
                 OsStr::new(base),
             ],
+            GIT_NETWORK_TIMEOUT,
         )
         .map(drop)
     }
@@ -213,6 +300,7 @@ impl Git {
                 OsStr::new("remove"),
                 OsStr::new("--force"),
                 OsStr::new("--force"),
+                OsStr::new("--"),
                 path.as_os_str(),
             ],
         )
@@ -225,11 +313,33 @@ impl Git {
             .map(drop)
     }
 
-    /// Whether the local branch exists.
-    pub(crate) fn has_branch(&self, branch: &str) -> bool {
+    /// Whether the local branch exists. A git failure is an error, not "no".
+    pub(crate) fn has_branch(&self, branch: &str) -> Result<bool, PrepareError> {
         let refname = format!("refs/heads/{branch}");
-        self.run("show-ref", ["show-ref", "--verify", "--quiet", &refname])
-            .is_ok()
+        let out = self
+            .command()
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &refname,
+            ])
+            .output()
+            .map_err(|e| PrepareError::io("start git rev-parse", e))?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(PrepareError::Git {
+                action: "rev-parse",
+                detail: clean_detail(&String::from_utf8_lossy(&out.stderr), MAX_GIT_DETAIL),
+            }),
+        }
+    }
+
+    /// Forgets worktrees whose directories are gone, so their branches can be deleted.
+    pub(crate) fn worktree_prune(&self) -> Result<(), PrepareError> {
+        self.run("worktree prune", ["worktree", "prune"]).map(drop)
     }
 }
 
@@ -345,11 +455,11 @@ pub(crate) mod tests {
             .expect("worktree add");
         assert!(wt.join("a").is_file());
         assert!(!marker.exists(), "post-checkout hook ran");
-        assert!(git.has_branch("feat/X-1-a"));
+        assert!(git.has_branch("feat/X-1-a").expect("has_branch"));
         git.worktree_remove(&wt).expect("remove");
         git.delete_branch("feat/X-1-a").expect("delete");
         assert!(!wt.exists());
-        assert!(!git.has_branch("feat/X-1-a"));
+        assert!(!git.has_branch("feat/X-1-a").expect("has_branch"));
     }
 
     #[test]
@@ -392,27 +502,136 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_runners_git_environment_cannot_redirect_it() {
+    fn host_git_configuration_never_applies_to_a_checkout() {
         let tmp = tempfile::tempdir().expect("tmp");
-        let (_seed, clone) = origin_and_clone(tmp.path(), &[("a", "1")]);
-        let cmd = Git::new(&clone).command();
-        // Every GIT_* variable of the process environment is removed from the child's.
-        let names: Vec<String> = cmd
+        // The repository asks for a filter on every file.
+        let (_seed, clone) = origin_and_clone(
+            tmp.path(),
+            &[("a", "1"), (".gitattributes", "* filter=x\n")],
+        );
+        // A host whose global config defines that filter (as git-lfs does), and a GIT_DIR that
+        // would point git elsewhere.
+        let home = tmp.path().join("home");
+        fs::create_dir(&home).expect("home");
+        let marker = tmp.path().join("filter-ran");
+        fs::write(
+            home.join(".gitconfig"),
+            format!(
+                "[filter \"x\"]\n\tsmudge = touch '{}' && cat\n\trequired = true\n",
+                marker.display()
+            ),
+        )
+        .expect("gitconfig");
+        let git = Git::new(&clone);
+        let base = git.commit_sha("HEAD").expect("sha");
+        let wt = tmp.path().join("wt");
+        let out = git
+            .command()
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .args(["worktree", "add", "--quiet", "-b", "t", "--"])
+            .arg(&wt)
+            .arg(&base)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(wt.join("a").is_file());
+        assert!(
+            !marker.exists(),
+            "the host's filter ran on untrusted content"
+        );
+
+        // The same config, read the normal way, would have run it: the test is not vacuous.
+        let control = tmp.path().join("control");
+        let status = Command::new("git")
+            .env("HOME", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .args(["-c", "core.hooksPath=/dev/null", "-C"])
+            .arg(&clone)
+            .args(["worktree", "add", "--quiet", "-b", "control", "--"])
+            .arg(&control)
+            .arg(&base)
+            .status()
+            .expect("git");
+        assert!(status.success());
+        assert!(
+            marker.exists(),
+            "control: the filter should run without the isolation"
+        );
+    }
+
+    #[test]
+    fn git_runs_with_a_cleared_environment_and_bounded_network_settings() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let cmd = Git::new(tmp.path()).command();
+        let envs: Vec<(String, Option<String>)> = cmd
             .get_envs()
-            .filter(|(_, v)| v.is_none())
-            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
             .collect();
-        for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("GIT_") {
-                assert!(names.contains(&name.to_string_lossy().into_owned()));
-            }
+        for (name, value) in [
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_LFS_SKIP_SMUDGE", "1"),
+            ("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"),
+        ] {
+            assert!(
+                envs.contains(&(name.to_owned(), Some(value.to_owned()))),
+                "{name}"
+            );
         }
+        // Nothing else named GIT_* is passed: the environment starts empty.
+        let allowed = [
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_TERMINAL_PROMPT",
+            "GIT_LFS_SKIP_SMUDGE",
+            "GIT_SSH_COMMAND",
+        ];
+        assert!(
+            envs.iter()
+                .all(|(k, _)| !k.starts_with("GIT_") || allowed.contains(&k.as_str()))
+        );
         let args: Vec<_> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert!(args.contains(&"core.hooksPath=/dev/null".to_owned()));
-        assert!(args.contains(&"core.fsmonitor=false".to_owned()));
+        for arg in [
+            "core.hooksPath=/dev/null",
+            "core.fsmonitor=false",
+            "http.lowSpeedLimit=1000",
+            "http.lowSpeedTime=60",
+        ] {
+            assert!(args.contains(&arg.to_owned()), "{arg}");
+        }
+    }
+
+    #[test]
+    fn a_git_command_that_hangs_is_killed_at_its_timeout() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (_seed, clone) = origin_and_clone(tmp.path(), &[("a", "1")]);
+        let git = Git::new(&clone);
+        // `git -c alias...` runs a shell alias: a stand-in for a stalled remote.
+        let start = Instant::now();
+        let err = git
+            .run_for(
+                "hang",
+                ["-c", "alias.hang=!sleep 30", "hang"],
+                Duration::from_millis(300),
+            )
+            .expect_err("timed out");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use savvagent_runner_config::RunnerConfig;
 use savvagent_sandbox::{
     EgressAllowlist, EnvPolicy, ExecOutput, ExecRequest, ExecStatus, Executor,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::PrepareError;
 use crate::junit::{JunitError, TestResults, parse_junit, read_junit};
@@ -18,7 +18,7 @@ use crate::junit::{JunitError, TestResults, parse_junit, read_junit};
 pub const MAX_STORED_OUTPUT: usize = 1 << 20;
 
 /// The exit status the sandbox reports when it failed to start the command.
-const SANDBOX_FAILED: i32 = 125;
+pub(crate) const SANDBOX_FAILED: i32 = 125;
 
 /// What every repo command gets in the sandbox besides its cwd: the environment, the egress
 /// allowlist and any extra directories to expose (a toolchain under the runner's home, say).
@@ -67,7 +67,7 @@ impl Default for SandboxCommand {
 }
 
 /// One failure of a gate run.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Failure {
     /// A test the JUnit file reports as failed or errored.
@@ -118,6 +118,10 @@ pub struct Blame {
 }
 
 /// Splits `run`'s failures into the job's and the baseline's (design §6.3, §6.6).
+///
+/// Test ids come from a JUnit file that repo code writes, so a branch could report a new failure
+/// under an id already in the baseline. Blame decides what the agent is asked to fix; it is not
+/// a security boundary, and the human review of the PR still sees the gate's real output.
 pub fn attribute(baseline_failures: &BTreeSet<Failure>, run: &GateRun) -> Blame {
     let mut blame = Blame::default();
     for failure in &run.failures {

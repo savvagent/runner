@@ -124,7 +124,11 @@ Before an agent starts, `crates/runner-prepare` fetches the repository's default
 changed), creates the job's worktree on a branch rendered from `branch_format` and
 `branch_types` (each part and the whole name validated as a git ref), hands it to the slot, runs
 the `bootstrap` commands, and runs `gate.quick` on the base commit. Every repo command runs
-through the sandbox `Executor`; git runs as the runner with hooks and fsmonitor off. Repo
+through the sandbox `Executor`. git runs as the runner with hooks and fsmonitor off, a cleared
+environment, no system or global configuration (a host's filter drivers, such as git-lfs, must
+not run on untrusted content), and timeouts; a credential helper for fetching belongs in the
+runner clone's own `.git/config`, never a token in the remote URL. A failed prepare removes its
+worktree and branch again. Repo
 commands get no access to the runner's clone, so a gate or bootstrap step can't use git on the
 repository itself.
 

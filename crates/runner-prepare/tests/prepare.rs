@@ -73,21 +73,22 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?}");
 }
 
-/// The helper is built next to the test binary's directory (`target/<profile>/`) when the whole
-/// workspace is built.
+/// The helper binary, built into the target directory (`target/<profile>/`) when the whole
+/// workspace is built. The test binary sits below it: in `deps/`, or deeper under cargo's newer
+/// build-dir layout (`build/<package>/<hash>/`), so look in each ancestor.
 fn helper() -> PathBuf {
     let exe = std::env::current_exe().expect("current exe");
-    let path = exe
-        .parent()
-        .and_then(Path::parent)
-        .expect("target dir")
-        .join("savvagent-sandbox-helper");
-    assert!(
-        path.is_file(),
-        "{} is missing: run the tests with `cargo test --workspace` so the sandbox helper is built",
-        path.display()
-    );
-    path
+    exe.ancestors()
+        .skip(1)
+        .map(|dir| dir.join("savvagent-sandbox-helper"))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "no savvagent-sandbox-helper above {}: run the tests with `cargo test --workspace` \
+                 so the sandbox helper is built",
+                exe.display()
+            )
+        })
 }
 
 struct Fixture {
@@ -194,6 +195,19 @@ impl Fixture {
         );
     }
 
+    /// After a failed `prepare`: it removed the worktree and the branch itself.
+    fn assert_prepare_cleaned_up(&self) {
+        assert!(!self.worktree.exists(), "prepare left its worktree behind");
+        let branch = self.branch.as_deref().expect("branch");
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo)
+            .args(["branch", "--list", branch])
+            .output()
+            .expect("git branch");
+        assert!(out.stdout.is_empty(), "prepare left its branch behind");
+    }
+
     /// Removes the worktree and branch, and asserts nothing is left behind.
     fn discard(&mut self) {
         if let Some(branch) = self.branch.take() {
@@ -239,7 +253,7 @@ impl Drop for Fixture {
         }
         let _ = self
             .exec
-            .reclaim_workspace(&self.exec.config().slot_home.clone());
+            .reclaim_home(&self.exec.config().slot_home.clone());
     }
 }
 
@@ -331,6 +345,7 @@ fn ac3_a_red_baseline_over_the_limit_stops_the_job() {
         ],
     );
     let err = f.prepare().expect_err("red baseline");
+    f.assert_prepare_cleaned_up();
     assert_eq!(err.failure_kind(), FailureKind::GateFailed);
     assert_eq!(err.reason(), "main is red");
     match &err {
@@ -372,6 +387,7 @@ fn ac3_a_gate_that_fails_without_naming_a_test_stops_the_job_whatever_the_limit(
         )],
     );
     let err = f.prepare().expect_err("red baseline");
+    f.assert_prepare_cleaned_up();
     match &err {
         PrepareError::BaselineRed { failures, .. } => {
             assert_eq!(failures, &[Failure::GateExit].into_iter().collect());
@@ -443,6 +459,7 @@ fn a_committed_junit_file_does_not_stand_in_for_the_gate() {
         ],
     );
     let err = f.prepare().expect_err("no junit written");
+    f.assert_prepare_cleaned_up();
     assert!(matches!(err, PrepareError::Junit { .. }), "{err}");
     assert_eq!(err.failure_kind(), FailureKind::ToolError);
     f.discard();
@@ -453,6 +470,8 @@ fn a_failing_bootstrap_stops_prepare_with_a_tool_error() {
     let toml = runner_toml(0, "true").replace("id -u > bootstrap.uid", "exit 3");
     let mut f = Fixture::new(48, &[(".savvagent/runner.toml", &toml)]);
     let err = f.prepare().expect_err("bootstrap fails");
+    f.assert_prepare_cleaned_up();
+    assert!(f.run.dir().join("gate-bootstrap-0.log").is_file());
     assert!(
         matches!(err, PrepareError::Bootstrap { index: 0, .. }),
         "{err}"
@@ -467,5 +486,30 @@ fn a_missing_runner_toml_is_refused_before_any_worktree_exists() {
     let err = f.prepare().expect_err("no config");
     assert!(matches!(err, PrepareError::Config(_)), "{err}");
     assert!(!f.worktree.exists());
+    f.discard();
+}
+
+#[test]
+fn a_branch_that_already_exists_is_refused_and_left_alone() {
+    let mut f = Fixture::new(
+        50,
+        &[
+            (".savvagent/runner.toml", &runner_toml(0, "sh gate.sh")),
+            ("gate.sh", GATE_SH),
+            ("tests.txt", "a pass\n"),
+        ],
+    );
+    git(&f.repo, &["branch", "feat/RUN-6-fixture"]);
+    let err = f.prepare().expect_err("branch exists");
+    assert!(matches!(err, PrepareError::InvalidInput { .. }), "{err}");
+    assert!(!f.worktree.exists());
+    // Not prepare's branch, so not prepare's to delete; the fixture's discard removes it.
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&f.repo)
+        .args(["branch", "--list", "feat/RUN-6-fixture"])
+        .output()
+        .expect("git branch");
+    assert!(!out.stdout.is_empty());
     f.discard();
 }

@@ -2,15 +2,17 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use savvagent_run_store::Run;
 use savvagent_runner_config::{MAX_CONFIG_BYTES, RunnerConfig};
-use savvagent_sandbox::Executor;
+use savvagent_sandbox::{ExecStatus, Executor};
 
 use crate::branch::{BranchInputs, render_branch, validate_branch_name};
-use crate::error::PrepareError;
-use crate::gate::{Failure, GateRun, SandboxCommand, output_log, run_quick_gate};
+use crate::error::{PrepareError, clean_detail};
+use crate::gate::{
+    Failure, GateRun, SANDBOX_FAILED, SandboxCommand, output_log, run_quick_gate, status_text,
+};
 use crate::git::{Git, validate_remote};
 
 /// Where `runner.toml` lives in a repository.
@@ -70,12 +72,16 @@ impl Prepared {
 /// 7. refuse with [`PrepareError::BaselineRed`] when the baseline has a [`Failure::GateExit`] or
 ///    more failures than `gate.baseline_red_limit`.
 ///
-/// Once the worktree exists, an error leaves it (and the branch) in place for inspection; call
-/// [`discard`] to remove them.
+/// An error after the worktree exists removes the worktree and branch again ([`discard`]); the
+/// logs and `baseline.json` stay in the run record. If that cleanup fails too, the error is
+/// [`PrepareError::CleanupFailed`], naming what was left.
 pub fn prepare(exec: &Executor, req: &PrepareRequest<'_>) -> Result<Prepared, PrepareError> {
     validate_remote(req.remote)?;
     validate_branch_name(req.default_branch)?;
-    check_new_worktree_path(req.worktree)?;
+    check_worktree_path(req.worktree)?;
+    if std::fs::symlink_metadata(req.worktree).is_ok() {
+        return Err(PrepareError::invalid("worktree path", "already exists"));
+    }
     let git = Git::new(req.repo);
 
     git.fetch(req.remote, req.default_branch)?;
@@ -89,34 +95,88 @@ pub fn prepare(exec: &Executor, req: &PrepareRequest<'_>) -> Result<Prepared, Pr
         .ok_or_else(|| PrepareError::Config(format!("{CONFIG_PATH} is missing at {base}")))?;
     let config_text = String::from_utf8(config_bytes)
         .map_err(|_| PrepareError::Config(format!("{CONFIG_PATH} is not valid UTF-8")))?;
-    let config = RunnerConfig::from_toml_str(&config_text)
-        .map_err(|e| PrepareError::Config(format!("{CONFIG_PATH}: {e}")))?;
+    // The parser's message can quote the file, which is repo text.
+    let config = RunnerConfig::from_toml_str(&config_text).map_err(|e| {
+        PrepareError::Config(format!(
+            "{CONFIG_PATH}: {}",
+            clean_detail(&e.to_string(), 500)
+        ))
+    })?;
 
     let branch = render_branch(&config, &req.branch)?;
     git.check_branch_name(&branch)?;
+    if git.has_branch(&branch)? {
+        return Err(PrepareError::invalid(
+            "branch name",
+            format!("{branch} already exists in the runner's clone"),
+        ));
+    }
     git.worktree_add(req.worktree, &branch, &base)?;
 
+    // From here on the worktree and branch exist: a failure removes them again, so a caller
+    // never has to know a branch name it didn't render. The run record keeps the logs.
+    match prepare_worktree(exec, req, &config, &base, &branch) {
+        Ok(baseline) => Ok(Prepared {
+            worktree: req.worktree.to_path_buf(),
+            branch,
+            base,
+            config,
+            baseline,
+        }),
+        Err(error) => match discard(exec, req.repo, req.worktree, &branch) {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(PrepareError::CleanupFailed {
+                error: Box::new(error),
+                cleanup: Box::new(cleanup),
+                worktree: req.worktree.to_path_buf(),
+                branch,
+            }),
+        },
+    }
+}
+
+/// Steps 4 to 7 of [`prepare`], on a worktree that exists: hand it over, bootstrap, baseline.
+fn prepare_worktree(
+    exec: &Executor,
+    req: &PrepareRequest<'_>,
+    config: &RunnerConfig,
+    base: &str,
+    branch: &str,
+) -> Result<GateRun, PrepareError> {
     exec.prepare_workspace(req.worktree)?;
 
-    let timeout = Duration::from_secs(u64::from(config.gate.quick_timeout_minutes) * 60);
+    // One budget for all of bootstrap, so a long command list can't hold the slot for
+    // `len` times the gate timeout.
+    let budget = Duration::from_secs(u64::from(config.gate.quick_timeout_minutes) * 60);
+    let deadline = Instant::now() + budget;
     for (index, command) in config.bootstrap.iter().enumerate() {
-        let out = exec.run(&req.command.shell(req.worktree, timeout, command, &[]))?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(PrepareError::Bootstrap {
+                index,
+                status: format!(
+                    "not started: bootstrap used its {} minute budget",
+                    config.gate.quick_timeout_minutes
+                ),
+            });
+        }
+        let out = exec.run(&req.command.shell(req.worktree, left, command, &[]))?;
         req.run
             .write_gate_output(&format!("bootstrap-{index}"), &output_log(&out))?;
-        if out.status == savvagent_sandbox::ExecStatus::Exited(125) {
+        if out.status == ExecStatus::Exited(SANDBOX_FAILED) {
             return Err(PrepareError::SandboxStart);
         }
         if !out.status.success() {
             return Err(PrepareError::Bootstrap {
                 index,
-                status: crate::gate::status_text(out.status),
+                status: status_text(out.status),
             });
         }
     }
 
-    let baseline = run_quick_gate(exec, req.worktree, &config, req.command)?;
+    let baseline = run_quick_gate(exec, req.worktree, config, req.command)?;
     req.run.write_gate_output("baseline-quick", &baseline.log)?;
-    let record = serde_json::to_vec_pretty(&baseline.record(&base, &branch))
+    let record = serde_json::to_vec_pretty(&baseline.record(base, branch))
         .map_err(|e| PrepareError::io("serialize the baseline", std::io::Error::other(e)))?;
     req.run.write_baseline(&record)?;
 
@@ -124,22 +184,16 @@ pub fn prepare(exec: &Executor, req: &PrepareRequest<'_>) -> Result<Prepared, Pr
     let too_many = u32::try_from(baseline.failures.len()).map_or(true, |n| n > limit);
     if too_many || baseline.failures.contains(&Failure::GateExit) {
         return Err(PrepareError::BaselineRed {
-            base,
+            base: base.to_owned(),
             limit,
             failures: baseline.failures,
         });
     }
-    Ok(Prepared {
-        worktree: req.worktree.to_path_buf(),
-        branch,
-        base,
-        config,
-        baseline,
-    })
+    Ok(baseline)
 }
 
-/// An absolute path with no `..`, that doesn't exist, in a directory that does.
-fn check_new_worktree_path(path: &Path) -> Result<(), PrepareError> {
+/// An absolute path with no `..`, in a directory that exists.
+fn check_worktree_path(path: &Path) -> Result<(), PrepareError> {
     let clean = path.is_absolute()
         && path
             .components()
@@ -150,9 +204,6 @@ fn check_new_worktree_path(path: &Path) -> Result<(), PrepareError> {
             "must be absolute, with no `..`",
         ));
     }
-    if std::fs::symlink_metadata(path).is_ok() {
-        return Err(PrepareError::invalid("worktree path", "already exists"));
-    }
     match path.parent().map(std::fs::symlink_metadata) {
         Some(Ok(meta)) if meta.is_dir() => Ok(()),
         _ => Err(PrepareError::invalid(
@@ -162,30 +213,35 @@ fn check_new_worktree_path(path: &Path) -> Result<(), PrepareError> {
     }
 }
 
-/// Removes what [`prepare`] made, whether or not it finished: takes the worktree back from the
-/// slot (the runner can't otherwise delete slot-owned files), removes it, and deletes the local
-/// branch. Each step that has something to undo runs; the first error is returned.
+/// Removes what [`prepare`] made: takes the worktree back from the slot (the runner can't
+/// otherwise delete slot-owned files), removes it, prunes stale worktree records, and deletes
+/// the local branch. `prepare` calls it itself when it fails; a caller calls it with
+/// [`Prepared::worktree`] and [`Prepared::branch`] when the job ends. Each step that has
+/// something to undo runs; the first error is returned.
 pub fn discard(
     exec: &Executor,
     repo: &Path,
     worktree: &Path,
     branch: &str,
 ) -> Result<(), PrepareError> {
+    check_worktree_path(worktree)?;
     validate_branch_name(branch)?;
     let git = Git::new(repo);
     let mut first: Option<PrepareError> = None;
+    let mut note = |result: Result<(), PrepareError>| {
+        if let Err(e) = result {
+            first.get_or_insert(e);
+        }
+    };
     if std::fs::symlink_metadata(worktree).is_ok() {
-        if let Err(e) = exec.reclaim_workspace(worktree) {
-            first.get_or_insert(e.into());
-        }
-        if let Err(e) = git.worktree_remove(worktree) {
-            first.get_or_insert(e);
-        }
+        note(exec.reclaim_workspace(worktree).map_err(PrepareError::from));
+        note(git.worktree_remove(worktree));
     }
-    if git.has_branch(branch) {
-        if let Err(e) = git.delete_branch(branch) {
-            first.get_or_insert(e);
-        }
+    note(git.worktree_prune());
+    match git.has_branch(branch) {
+        Ok(true) => note(git.delete_branch(branch)),
+        Ok(false) => {}
+        Err(e) => note(Err(e)),
     }
     match first {
         Some(e) => Err(e),

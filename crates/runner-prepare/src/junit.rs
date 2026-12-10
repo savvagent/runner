@@ -194,15 +194,27 @@ pub fn parse_junit(bytes: &[u8]) -> Result<TestResults, JunitError> {
     // Elements open inside the current test case, so a nested `<testcase>` is caught.
     let mut depth_in_case = 0usize;
     let mut saw_root = false;
+    // Elements open at all, so a truncated document or a second root is caught.
+    let mut depth = 0usize;
     loop {
-        let event = reader
-            .read_event()
-            .map_err(|e| invalid(format!("at byte {}: {e}", reader.buffer_position())))?;
+        // quick-xml's messages can quote names from the file; only the position is kept.
+        let event = reader.read_event().map_err(|_| {
+            invalid(format!(
+                "malformed XML near byte {}",
+                reader.buffer_position()
+            ))
+        })?;
         match event {
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let empty = matches!(event, Event::Empty(_));
                 let name = e.local_name();
                 let name = name.as_ref();
+                if depth == 0 && saw_root {
+                    return Err(invalid("more than one root element".to_owned()));
+                }
+                if !empty {
+                    depth += 1;
+                }
                 if !saw_root {
                     if name != b"testsuites" && name != b"testsuite" {
                         return Err(invalid(
@@ -241,6 +253,7 @@ pub fn parse_junit(bytes: &[u8]) -> Result<TestResults, JunitError> {
                 }
             }
             Event::End(ref e) => {
+                depth = depth.saturating_sub(1);
                 if open.is_some() {
                     if depth_in_case == 0 {
                         // The end of the test case itself (check_end_names matched it).
@@ -256,7 +269,14 @@ pub fn parse_junit(bytes: &[u8]) -> Result<TestResults, JunitError> {
             // Text, CDATA, comments, processing instructions and the DOCTYPE carry no results.
             // A DOCTYPE is never processed: its entities are not defined for the attributes
             // below, so a reference to one fails to unescape.
-            Event::Eof => break,
+            Event::Eof => {
+                // quick-xml doesn't report elements left open at the end: a truncated file
+                // (a full disk, a reporter killed mid-write) must not read as fewer failures.
+                if depth != 0 || open.is_some() {
+                    return Err(invalid("the document ends inside an element".to_owned()));
+                }
+                break;
+            }
             _ => {}
         }
     }
@@ -271,12 +291,14 @@ fn test_id(e: &BytesStart<'_>) -> Result<String, JunitError> {
     let mut name = None;
     let mut classname = None;
     for attr in e.attributes() {
-        let attr = attr.map_err(|e| JunitError::Invalid(format!("bad attribute: {e}")))?;
+        let attr = attr.map_err(|_| JunitError::Invalid("a malformed attribute".to_owned()))?;
         let value = || {
             // JUnit emitters write XML 1.0; the version only changes whitespace normalization.
             attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
                 .map(|v| v.into_owned())
-                .map_err(|e| JunitError::Invalid(format!("bad attribute value: {e}")))
+                .map_err(|_| {
+                    JunitError::Invalid("an attribute value that can't be unescaped".to_owned())
+                })
         };
         match attr.key.local_name().as_ref() {
             b"name" => name = Some(value()?),
@@ -385,6 +407,11 @@ mod tests {
             "not xml",
             "<html/>",
             "<testsuite><testcase name=\"a\"></testsuite>",
+            "<testsuite><testcase name=\"a\"><failure/>",
+            "<testsuite><testcase name=\"a\"/><testcase name=\"b\"><failure>",
+            "<testsuite>",
+            "<testsuite/><other/>",
+            "<testsuite/><testsuite><testcase name=\"x\"><failure/></testcase></testsuite>",
             "<testsuite><testcase/></testsuite>",
             "<testsuite><testcase name=\"\"/></testsuite>",
             "<testsuite><testcase name=\"a\"><testcase name=\"b\"/></testcase></testsuite>",
