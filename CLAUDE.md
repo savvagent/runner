@@ -24,6 +24,9 @@ Savvagent only over the public MCP endpoint.
 - `crates/runner-agent/`: `savvagent-runner-agent`, the agent boundary: `contract.md` rendering,
   the `AgentAdapter`/`AgentRun`/`AgentEvent` interfaces and the Claude Code print-mode adapter
   (pinned `claude` version range, recorded stream fixtures under `tests/fixtures/`).
+- `crates/runner-supervisor/`: `savvagent-runner-supervisor`, the supervisor: records every agent
+  event to `events.jsonl` and acts on the stall, loop, scope and budget detectors, counting retries
+  and resumes separately; scope reverts walk the worktree without following symlinks.
 - `rust-toolchain.toml`: the pinned toolchain (stable). The workspace uses edition 2024.
 - `.github/workflows/ci.yml`: the CI gates (fmt, clippy, test, deny) on pull requests and pushes
   to `main`.

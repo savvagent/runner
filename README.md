@@ -182,6 +182,27 @@ is ignored by default (run it with `--ignored`) and needs `ANTHROPIC_API_KEY`,
 The agent needs the model API key, so it is in the agent's sandbox environment (never in argv)
 and the agent can read it: use a dedicated key with a spend cap for unattended runs.
 
+## Supervisor
+
+`crates/runner-supervisor` watches an agent while it works. Every event goes to the run's
+`events.jsonl`, and four detectors act on what they see:
+
+| Detector | Signal | Action |
+|---|---|---|
+| Stall | no tool call and no worktree change for `policy.stall_minutes` | stop, retry |
+| Loop | the same tool and input 3 times in the last 20 calls | stop, retry |
+| Scope | a change outside `scope.allow`, inside `scope.deny`, or to a `scope.immutable` file that exists at the base commit | revert it and resume the agent with the rule; a second offence ends the run |
+| Budget | cost above `budget.per_job_usd`, or the job's wall clock above `policy.max_job_minutes` | stop, escalate |
+
+Retries count against `policy.retries` and resumes against `policy.max_resumes`; running out of
+either ends the run `escalated`. Scope globs read like gitignore: `*` stays in one directory, `**`
+crosses them, and a pattern without `/` matches at any depth. With no `[scope]`, the agent may
+change anything except `.github/**` and `.savvagent/**`. Whatever the config says, it may never
+touch `.savvagent/**` or anything named `.git`, or create a nested repository. Reverts open every
+path from the worktree root with `O_NOFOLLOW`, so a symlink the agent planted is never followed,
+and replace files rather than writing through them. What the supervisor offers for Tracker is a
+note built only from the runner's own words and numbers; the agent's text stays in the run record.
+
 ## License
 
 Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
