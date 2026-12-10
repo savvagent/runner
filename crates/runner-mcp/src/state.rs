@@ -287,9 +287,7 @@ fn read_claims(path: &Path) -> Result<Vec<ClaimRecord>, StateError> {
 
 /// Replaces `path` atomically with a 0600 file holding `bytes`.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && !meta.file_type().is_file()
-    {
+    if fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_file()) {
         return Err(StateError::NotRegular(path.to_owned()));
     }
     let tmp = path.with_file_name(format!(".{STATE_FILE}.tmp-{}", std::process::id()));

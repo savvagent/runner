@@ -502,9 +502,8 @@ impl Inner {
         if !tokenless && args["claimToken"].as_str() != Some(claim.token.as_str()) {
             return Err(refuse("not_claim_holder"));
         }
-        if let Some(expected) = args.get("expectedAttempts").and_then(Value::as_i64)
-            && expected != i64::from(claim.attempts)
-        {
+        let expected = args.get("expectedAttempts").and_then(Value::as_i64);
+        if expected.is_some_and(|expected| expected != i64::from(claim.attempts)) {
             return Err(refuse("not_claim_holder"));
         }
         if !allow_lapsed && claim.expires_at <= now {

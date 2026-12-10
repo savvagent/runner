@@ -73,11 +73,8 @@ pub async fn recover(dispatcher: &Dispatcher) -> RecoveryReport {
                 .await;
             }
             phase => {
-                if phase.is_some()
-                    && let Ok(run) = dispatcher.store().run(&record.job)
-                    && let Err(err) = run.set_phase(Phase::Failed, OffsetDateTime::now_utc())
-                {
-                    tracing::warn!(job = %record.job, error = %err, "could not mark the run failed");
+                if phase.is_some() {
+                    mark_failed(dispatcher, &record.job);
                 }
                 fail(
                     dispatcher,
@@ -93,6 +90,24 @@ pub async fn recover(dispatcher: &Dispatcher) -> RecoveryReport {
     report
 }
 
+/// Marks a run that was still in progress as failed.
+fn mark_failed(dispatcher: &Dispatcher, job: &str) {
+    let result = dispatcher
+        .store()
+        .run(job)
+        .and_then(|run| run.set_phase(Phase::Failed, OffsetDateTime::now_utc()));
+    if let Err(err) = result {
+        tracing::warn!(job, error = %err, "could not mark the run failed");
+    }
+}
+
+/// Removes a claim Tower says is no longer ours from the state file.
+fn forget(dispatcher: &Dispatcher, job: &str) {
+    if let Err(err) = dispatcher.state().remove(job) {
+        tracing::error!(job, error = %err, "could not remove a lost claim");
+    }
+}
+
 /// The phase of the run this claim started, if there is one.
 fn run_phase(dispatcher: &Dispatcher, record: &ClaimRecord) -> Option<Phase> {
     let summary = dispatcher.store().run(&record.job).ok()?.summary().ok()?;
@@ -100,6 +115,8 @@ fn run_phase(dispatcher: &Dispatcher, record: &ClaimRecord) -> Option<Phase> {
     (summary.started_at >= record.claimed_at).then_some(summary.current)
 }
 
+/// The agent token of the slot that took the claim, else any slot's: an agent token only labels
+/// the call (it grants nothing), and a restart may configure fewer slots.
 fn agent_token(dispatcher: &Dispatcher, slot: u32) -> Option<crate::Secret> {
     dispatcher
         .identity(slot)
@@ -144,10 +161,8 @@ async fn resume(
         // The keeper keeps trying from now on.
         Err(err) if err.is_transient() => true,
         Err(err) => {
-            if err.is_claim_refusal()
-                && let Err(state_err) = dispatcher.state().remove(&record.job)
-            {
-                tracing::error!(job = %record.job, error = %state_err, "could not remove a lost claim");
+            if err.is_claim_refusal() {
+                forget(dispatcher, &record.job);
             }
             report.dropped.push((record.job, err.to_string()));
             return;
@@ -180,10 +195,8 @@ async fn fail(
             report.failed.push(record.job.clone());
         }
         Err(err) => {
-            if err.is_claim_refusal()
-                && let Err(state_err) = dispatcher.state().remove(&record.job)
-            {
-                tracing::error!(job = %record.job, error = %state_err, "could not remove a lost claim");
+            if err.is_claim_refusal() {
+                forget(dispatcher, &record.job);
             }
             report.dropped.push((record.job.clone(), err.to_string()));
         }

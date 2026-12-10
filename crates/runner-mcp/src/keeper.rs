@@ -177,7 +177,8 @@ impl ClaimKeeper {
         LostSignal(rx)
     }
 
-    /// Stops renewing `job` (its signal does not fire).
+    /// Stops renewing `job`. Its signal is not sent a reason; a pending [`LostSignal::lost`]
+    /// returns [`LostReason::KeeperStopped`] once the sender is gone.
     pub fn release(&self, job: &str) {
         self.shared.held().remove(job);
         self.shared.changed.notify_one();
@@ -329,7 +330,9 @@ fn end(shared: &Shared, job: &str, reason: LostReason, remove_record: bool) {
         return;
     };
     held.lost.send_replace(Some(reason));
-    if remove_record && let Err(err) = shared.state.remove(job) {
-        tracing::error!(job, error = %err, "could not remove a lost claim from the state file");
+    if remove_record {
+        if let Err(err) = shared.state.remove(job) {
+            tracing::error!(job, error = %err, "could not remove a lost claim from the state file");
+        }
     }
 }

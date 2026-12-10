@@ -138,8 +138,10 @@ impl HttpTransport {
             }
             body.extend_from_slice(&chunk);
             // An SSE stream may stay open after the answer; stop once it is in.
-            if is_sse && let Some(found) = parse_sse_response(&body, id.as_ref())? {
-                return Ok(Some(found));
+            if is_sse {
+                if let Some(found) = parse_sse_response(&body, id.as_ref())? {
+                    return Ok(Some(found));
+                }
             }
         }
         if is_sse {

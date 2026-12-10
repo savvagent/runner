@@ -89,7 +89,8 @@ pub enum Resolution {
 /// `A-Z a-z 0-9 . _ @ -` (so not the design's `runner@<host>/<slot>`); other characters
 /// become `-`, and the host is shortened to fit, always keeping `.<slot>` so slots stay distinct.
 pub fn identity_name(prefix: &str, host: &str, slot: u32) -> String {
-    let prefix = sanitize(prefix, "runner");
+    // Capped so the host and `.<slot>` always fit.
+    let prefix: String = sanitize(prefix, "runner").chars().take(32).collect();
     let suffix = format!(".{slot}");
     let room = MAX_NAME_LEN.saturating_sub(prefix.len() + 1 + suffix.len());
     let host: String = sanitize(host, "host").chars().take(room.max(1)).collect();
@@ -273,14 +274,19 @@ impl Dispatcher {
         let Some(claim_token) = claim_token else {
             // A claim the runner can't prove is not one it keeps.
             tracing::warn!(job = %job.id, "claim returned no token; failing it");
-            self.api
+            if let Err(err) = self
+                .api
                 .fail_job_without_token(
                     &job.id,
                     job.attempts,
                     FailureKind::Other,
                     "claim returned no token",
                 )
-                .await?;
+                .await
+            {
+                // Its claim lapses within the TTL either way; keep dispatching.
+                tracing::warn!(job = %job.id, error = %err, "could not fail a tokenless claim");
+            }
             return Ok(None);
         };
         let record = ClaimRecord {
@@ -295,14 +301,17 @@ impl Dispatcher {
             // Without the state file a restart couldn't resolve it: give it back now.
             tracing::error!(job = %job.id, error = %err, "could not persist a claim; failing it");
             let claim = claim_ref(&record);
-            let _ = self
+            if let Err(fail_err) = self
                 .api
                 .fail_job(
                     &claim,
                     FailureKind::Other,
                     "runner could not persist its claim",
                 )
-                .await;
+                .await
+            {
+                tracing::error!(job = %job.id, error = %fail_err, "could not give the claim back");
+            }
             return Err(err.into());
         }
         if !self.store.register_secret(record.claim_token.expose()) {
@@ -321,31 +330,40 @@ impl Dispatcher {
         }))
     }
 
-    /// Completes or fails `job`'s claim, retrying while the endpoint is unreachable (the keeper
-    /// keeps renewing meanwhile). Once Tower answers, the claim is released and its record
+    /// Completes or fails `job`'s claim, retrying while the endpoint is unreachable. Each attempt
+    /// holds the claim's gate, so it never races a renewal; between attempts the gate is free
+    /// and the keeper keeps renewing. Once Tower answers, the claim is released and its record
     /// removed; a refusal that isn't about the claim (a bad token) keeps the record for a
     /// restart and returns the error.
     pub async fn resolve(&self, job: &str, resolution: Resolution) -> Result<(), DispatchError> {
-        let gate = self.keeper.gate(job);
-        let _guard = match &gate {
-            Some(gate) => Some(gate.lock().await),
-            None => None,
-        };
-        let claim: ClaimRef = self
-            .keeper
-            .claim_ref(job)
-            .or_else(|| self.state.record(job).map(|r| claim_ref(&r)))
-            .ok_or_else(|| DispatchError::NotHeld(job.to_owned()))?;
+        if self.keeper.claim_ref(job).is_none() && self.state.record(job).is_none() {
+            return Err(DispatchError::NotHeld(job.to_owned()));
+        }
         let outcome = retry_transient(|| async {
-            match &resolution {
+            let gate = self.keeper.gate(job);
+            let _guard = match &gate {
+                Some(gate) => Some(gate.lock().await),
+                None => None,
+            };
+            // Read under the gate: a renewal may have replaced the token.
+            let claim: ClaimRef = self
+                .keeper
+                .claim_ref(job)
+                .or_else(|| self.state.record(job).map(|r| claim_ref(&r)))
+                .ok_or_else(|| McpError::Protocol(format!("no claim is held for job {job}")))?;
+            let result = match &resolution {
                 Resolution::Complete { result } => self.api.complete_job(&claim, result).await,
                 Resolution::Fail { kind, error } => self.api.fail_job(&claim, *kind, error).await,
+            };
+            if result.is_ok() {
+                // Released under the gate, so no renewal follows the final call.
+                self.keeper.release(job);
             }
+            result
         })
         .await;
         match outcome {
             Ok(_) => {
-                self.keeper.release(job);
                 self.state.remove(job)?;
                 Ok(())
             }
@@ -392,6 +410,11 @@ mod tests {
             "runner@my-host-x.2"
         );
         assert_eq!(identity_name("runner", "", 3), "runner@host.3");
+        let long_prefix = identity_name(&"p".repeat(100), "spad", 7);
+        assert!(
+            long_prefix.len() <= 64 && long_prefix.ends_with("@spad.7"),
+            "{long_prefix}"
+        );
         let long = identity_name("runner", &"h".repeat(200), 12);
         assert_eq!(long.len(), 64);
         assert!(long.ends_with(".12"), "{long}");
