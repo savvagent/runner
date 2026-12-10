@@ -48,7 +48,7 @@ struct TreeEntry {
 
 impl GitWorktree {
     /// `base` must be a full commit id (40 or 64 lowercase hex digits) of a tree with no
-    /// submodules.
+    /// submodules. This runs git once (`ls-tree -r`) to check the latter.
     pub fn new(root: impl Into<PathBuf>, base: &str) -> Result<Self, WorktreeError> {
         let valid = (base.len() == 40 || base.len() == 64)
             && base
@@ -94,6 +94,9 @@ impl GitWorktree {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_LITERAL_PATHSPECS", "1")
+            // Attributes come from the base commit, not the agent's `.gitattributes`, so the
+            // agent can't route its files through a filter the repository configures.
+            .env("GIT_ATTR_SOURCE", &self.base)
             .arg("-C")
             .arg(&self.root)
             .args([
@@ -135,17 +138,32 @@ impl GitWorktree {
             })?;
         let stdout = drain(child.stdout.take(), MAX_GIT_STDOUT);
         let stderr = drain(child.stderr.take(), MAX_GIT_STDERR);
-        let status = wait(&mut child, action);
-        let out = stdout.recv_timeout(DRAIN_TIMEOUT);
-        let err = stderr.recv_timeout(DRAIN_TIMEOUT);
-        // Anything git left running in its group goes now.
+        // git has exited but is not reaped yet, so its pid (the group's id) can't be reused:
+        // anything git left running in its group can be killed safely.
+        let exited = wait_unreaped(&child, action);
         kill_group(&child);
+        let status = child.wait().map_err(|source| WorktreeError::Io {
+            action: "reap git",
+            source,
+        });
+        exited?;
         let status = status?;
-        let unfinished = || WorktreeError::Git {
-            action,
-            detail: "its output did not finish".to_owned(),
+        let out = match stdout.recv_timeout(DRAIN_TIMEOUT) {
+            Ok(Ok(out)) => out,
+            Ok(Err(source)) => {
+                return Err(WorktreeError::Io {
+                    action: "read git's output",
+                    source,
+                });
+            }
+            Err(_) => {
+                return Err(WorktreeError::Git {
+                    action,
+                    detail: "its output did not finish".to_owned(),
+                });
+            }
         };
-        let out = out.map_err(|_| unfinished())?.map_err(|_| unfinished())?;
+        let err = stderr.recv_timeout(DRAIN_TIMEOUT);
         let err = err.ok().and_then(Result::ok).unwrap_or_default();
         if !status.success() {
             return Err(WorktreeError::Git {
@@ -340,13 +358,15 @@ impl Worktree for GitWorktree {
                 "--others",
                 "--ignored",
                 "--exclude-standard",
-                "--directory",
             ],
         )?;
+        // Every ignored file on its own (no `--directory`), so a deny rule naming files (`*.pem`)
+        // sees each one. A tree too big to list fails the check rather than passing it.
         out.split(|b| *b == 0)
             .filter(|r| !r.is_empty())
             .map(|record| {
-                // A trailing `/` here means "a wholly ignored directory", not a nested repository.
+                // A trailing `/` is a nested repository git won't enter; the `.git` walk
+                // judges those.
                 let record = record.strip_suffix(b"/").unwrap_or(record);
                 RepoPath::parse_bytes(record).map_err(WorktreeError::from)
             })
@@ -418,34 +438,35 @@ fn drain(
     rx
 }
 
-/// SIGKILL to the process group git leads (it was started with `process_group(0)`).
+/// SIGKILL to the process group git leads (it was started with `process_group(0)`). Only
+/// called while git is unreaped, so the group id still names git's group.
 fn kill_group(child: &Child) {
-    if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
-        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-    }
+    let pid = rustix::process::Pid::from_child(child);
+    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
 }
 
-fn wait(
-    child: &mut Child,
-    action: &'static str,
-) -> Result<std::process::ExitStatus, WorktreeError> {
+/// Waits for git to exit without reaping it (`WNOWAIT`); an error after [`GIT_TIMEOUT`]. The
+/// caller kills the group and reaps git either way.
+fn wait_unreaped(child: &Child, action: &'static str) -> Result<(), WorktreeError> {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    let pid = Pid::from_child(child);
     let deadline = Instant::now() + GIT_TIMEOUT;
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        match waitid(WaitId::Pid(pid), options) {
+            Ok(Some(_)) => return Ok(()),
             Ok(None) if Instant::now() >= deadline => {
-                kill_group(child);
-                let _ = child.wait();
                 return Err(WorktreeError::Git {
                     action,
                     detail: "timed out".to_owned(),
                 });
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(source) => {
+            Err(rustix::io::Errno::INTR) => {}
+            Err(err) => {
                 return Err(WorktreeError::Io {
                     action: "wait for git",
-                    source,
+                    source: err.into(),
                 });
             }
         }

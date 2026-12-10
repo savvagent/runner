@@ -26,6 +26,9 @@ pub struct Exhausted {
 /// (a resume never uses a retry). It is the one retry counter for every retry kind: verify and
 /// triage take theirs from the same ledger, so `Retrying { attempt }` always follows the store's
 /// count by one.
+///
+/// Resumes and scope offences count from zero for each ledger, so build one supervisor per job,
+/// not per attempt.
 #[derive(Debug, Clone)]
 pub struct Ledger {
     retries_cap: u32,

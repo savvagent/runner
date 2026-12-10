@@ -679,6 +679,8 @@ fn a_rebuilt_supervisor_continues_from_the_stores_retries_and_cost() {
     let cfg = config("[policy]\nretries = 2\n[budget]\nper_job_usd = 1.0\n");
     let mut h = harness_with(&cfg, T0, Arc::new(NoHandoff), |run| {
         run.set_phase(Phase::Retrying { attempt: 1 }, T0).unwrap();
+        run.set_phase(Phase::Verifying, T0).unwrap();
+        run.set_phase(Phase::Working, T0).unwrap();
         run.add_cost(0.75, T0).unwrap();
     });
     assert_eq!(h.sup.ledger().retries_used(), 1);
@@ -803,4 +805,15 @@ fn a_worktree_unreadable_for_ten_polls_escalates() {
         .filter(|a| *a == "poll_failed")
         .count();
     assert_eq!(failures, 10);
+}
+
+#[test]
+fn an_incomplete_drain_still_retries_since_a_retry_starts_a_new_run() {
+    let mut h = harness(&config(""));
+    let (mut agent, _tx, _log) = FakeAgent::new();
+    // A stall stops the agent, whose Exit never comes within the drain timeout.
+    let mut source = ScriptedSource::new(h.clock.clone(), [wait(16 * MIN), wait(2 * MIN)]);
+    let outcome = h.sup.run_attempt(&mut agent, &mut source).unwrap();
+    assert!(matches!(outcome, Outcome::Retry { .. }), "{outcome:?}");
+    assert!(actions(&h.run).contains(&"drain_incomplete".to_owned()));
 }

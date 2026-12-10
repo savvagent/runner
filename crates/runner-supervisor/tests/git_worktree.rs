@@ -403,11 +403,34 @@ fn ignored_files_are_listed_and_held_to_deny_but_not_allow() {
         .iter()
         .map(|p| (p.as_str().to_owned(), policy.check_ignored(p)))
         .collect();
-    assert!(judged.contains(&("target".to_owned(), None)), "{judged:?}");
+    assert!(
+        judged.contains(&("target/out.bin".to_owned(), None)),
+        "{judged:?}"
+    );
     assert!(
         judged
             .iter()
             .any(|(p, rule)| p.starts_with(".github/workflows") && *rule == Some(Rule::Denied)),
         "{judged:?}"
     );
+}
+
+#[test]
+fn a_denied_file_in_an_ignored_directory_is_still_judged() {
+    let repo = Repo::new();
+    let root = repo.root();
+    fs::write(root.join(".gitignore"), "certs/\n").unwrap();
+    fs::create_dir_all(root.join("certs")).unwrap();
+    fs::write(root.join("certs/prod.pem"), "key").unwrap();
+    let ignored = repo.tree().ignored_paths().unwrap();
+    let policy = ScopePolicy::new(&savvagent_runner_config::ScopeConfig {
+        deny: vec!["*.pem".into()],
+        ..savvagent_runner_config::ScopeConfig::default()
+    })
+    .unwrap();
+    let pem = ignored
+        .iter()
+        .find(|p| p.as_str() == "certs/prod.pem")
+        .expect("each ignored file is listed");
+    assert_eq!(policy.check_ignored(pem), Some(Rule::Denied));
 }
