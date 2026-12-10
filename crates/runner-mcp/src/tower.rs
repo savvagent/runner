@@ -85,13 +85,13 @@ pub struct AgentRegistration {
 }
 
 /// One piece of `record_evidence` evidence.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Evidence {
     pub check: String,
     pub kind: EvidenceKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha: Option<String>,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
@@ -103,7 +103,7 @@ pub struct Evidence {
     pub repo: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceKind {
     LocalCiStatus,
@@ -117,7 +117,7 @@ pub struct Escalation {
     pub key: String,
     pub reason: String,
     pub kind: EscalationKind,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
@@ -137,7 +137,7 @@ pub enum EscalationKind {
 }
 
 /// A `file_issue` request (an issue, not an epic or chore: the runner files follow-ups).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewIssue {
     pub title: String,
     #[serde(rename = "type")]
@@ -147,11 +147,11 @@ pub struct NewIssue {
     pub parent_epic: Option<String>,
     pub repo: String,
     pub spec: IssueSpec,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub body: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IssueType {
     Defect,
@@ -159,7 +159,7 @@ pub enum IssueType {
     Task,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Priority {
     Urgent,
@@ -168,17 +168,17 @@ pub enum Priority {
     Low,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IssueSpec {
     pub goal: String,
     pub acceptance_checks: Vec<Check>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guardrails: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub non_goals: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Check {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
