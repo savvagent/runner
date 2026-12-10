@@ -12,6 +12,7 @@ use std::fs::{DirBuilder, Permissions};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use savvagent_run_store::RunStore;
 use savvagent_runner_agent::claude::{ClaudeCodeAdapter, ClaudeConfig};
@@ -25,7 +26,7 @@ use savvagent_runner_mcp::{
 };
 use savvagent_runner_prepare::SandboxCommand;
 use savvagent_runner_slot::{ExecutorWorkshop, RepoTools, Runner, RunnerSettings, SlotTools};
-use savvagent_runner_supervisor::CommitIdentity;
+use savvagent_runner_supervisor::{CommitIdentity, DEFAULT_DRAIN};
 use savvagent_sandbox::{Executor, SandboxConfig, SubordinateIds};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
@@ -34,6 +35,15 @@ use crate::host_config::{HostConfig, RepoConfig, default_path_from_env};
 /// The longest runtime directory path: the egress and model sockets inside it must fit in a
 /// unix socket address (108 bytes).
 const MAX_RUNTIME_DIR_BYTES: usize = 64;
+
+/// Slack on top of the agent drain timeout for the runtime to wind down: an agent gets SIGTERM,
+/// [`DEFAULT_DRAIN`] to exit and then SIGKILL, and its job's thread then cleans up.
+const SHUTDOWN_MARGIN: Duration = Duration::from_secs(5);
+/// How long the runtime waits for blocking work (a job's thread) once the runner has stopped.
+const SHUTDOWN_GRACE: Duration =
+    Duration::from_secs(DEFAULT_DRAIN.as_secs() + SHUTDOWN_MARGIN.as_secs());
+/// The exit code of a runner told twice to stop: 128 + SIGINT.
+const EXIT_SECOND_SIGNAL: i32 = 130;
 
 /// Why `run` stopped. The text never holds a secret.
 #[derive(Debug)]
@@ -286,6 +296,18 @@ impl Signals {
             _ = self.term.recv() => {}
         }
     }
+
+    /// Completes at the first signal, and from then on exits the process at once with a
+    /// non-zero code at the next one: a stuck shutdown must not need SIGKILL.
+    async fn first_then_exit_on_second(mut self) {
+        self.wait().await;
+        eprintln!("savvagent-runner: stopping; send the signal again to exit at once");
+        tokio::spawn(async move {
+            self.wait().await;
+            eprintln!("savvagent-runner: second signal; exiting at once");
+            std::process::exit(EXIT_SECOND_SIGNAL);
+        });
+    }
 }
 
 /// Runs the runner until it is told to stop. Builds its own multi-thread runtime.
@@ -330,7 +352,7 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>) -> Result<(), Run
         .enable_all()
         .build()
         .map_err(ctx("async runtime"))?;
-    runtime.block_on(async move {
+    let result = runtime.block_on(async move {
         let mut signals = Signals::new()?;
         let started = tokio::select! {
             started = Dispatcher::start(api, dispatch, state, store) => started,
@@ -349,10 +371,14 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>) -> Result<(), Run
             identity,
             settings: RunnerSettings::default(),
         }
-        .run(signals.wait())
+        .run(signals.first_then_exit_on_second())
         .await
         .map_err(ctx("runner"))
-    })
+    });
+    // A plain drop would wait for every blocking thread for ever. A job's thread ends within the
+    // agent's drain timeout once its job is dropped; give it that and a margin, then go.
+    runtime.shutdown_timeout(SHUTDOWN_GRACE);
+    result
 }
 
 #[cfg(test)]
