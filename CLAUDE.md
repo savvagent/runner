@@ -15,6 +15,9 @@ Savvagent only over the public MCP endpoint.
 - `crates/savvagent-sandbox/`: the sandbox `Executor` every repo-code command runs through (slot
   uid, namespaces, egress allowlist), and its `savvagent-sandbox-helper` binary. The README's
   "Sandbox" section covers the design and the host setup its tests need.
+- `crates/runner-agent/`: `savvagent-runner-agent`, the agent boundary: `contract.md` rendering,
+  the `AgentAdapter`/`AgentRun`/`AgentEvent` interfaces and the Claude Code print-mode adapter
+  (pinned `claude` version range, recorded stream fixtures under `tests/fixtures/`).
 - `rust-toolchain.toml`: the pinned toolchain (stable). The workspace uses edition 2024.
 - `.github/workflows/ci.yml`: the CI gates (fmt, clippy, test, deny) on pull requests and pushes
   to `main`.

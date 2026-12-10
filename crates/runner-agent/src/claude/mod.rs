@@ -1,0 +1,679 @@
+//! The Claude Code adapter: `claude` in print mode with streamed JSON, in the slot's sandbox.
+//!
+//! What the agent gets is fixed here, not by the repo or the host's Claude configuration:
+//!
+//! - **Prompt.** The contract (and, on `resume`, the new message) goes on stdin. Nothing from the
+//!   job is ever in argv.
+//! - **Tools.** `--tools` makes only [`TOOLS`] exist (no web, no sub-agents, no skills) and
+//!   `--allowedTools` pre-approves them; `--permission-mode dontAsk` denies anything else instead
+//!   of waiting for a person.
+//! - **No MCP servers.** `--strict-mcp-config` with an explicit, empty `--mcp-config`, so no
+//!   Savvagent Tower or Tracker tool (or any other server) can be configured in. Preflight refuses
+//!   a host whose managed MCP file would add servers anyway.
+//! - **No outside settings.** `--setting-sources ""` loads no user, project or local settings
+//!   (their hooks, permissions and MCP servers), and `CLAUDE_CONFIG_DIR` points at the run's own
+//!   `agent_home`, so nothing an earlier job left in the slot's home is read.
+//! - **Credentials.** `ANTHROPIC_API_KEY` is set in the sandbox environment, which travels on the
+//!   sandbox helper's stdin, never in argv. It is the only credential the sandbox has.
+//! - **Egress.** `api.anthropic.com:443` plus the request's extra rules; the non-essential
+//!   traffic Claude Code would send elsewhere is switched off.
+//!
+//! The flags were checked against `claude --help` of the versions [`version`] accepts; preflight
+//! refuses any other version (`--bare` was not usable: on 2.1.341 it removes the Glob, Grep and
+//! Write tools).
+
+pub mod stream;
+pub mod version;
+
+use std::ffi::OsString;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use savvagent_run_store::Run;
+use savvagent_sandbox::ExecStatus;
+use time::OffsetDateTime;
+
+use crate::adapter::{AdapterInfo, AgentAdapter, AgentError, AgentRun, ApiKey, RunRequest};
+use crate::event::AgentEvent;
+use crate::launch::{LaunchSpec, LaunchedProcess, Launcher};
+
+/// The adapter's id.
+pub const ID: &str = "claude-code";
+/// The built-in tools the agent gets: read, edit, write, search and a shell.
+pub const TOOLS: &str = "Read,Edit,Write,Glob,Grep,Bash";
+/// The MCP configuration passed with `--strict-mcp-config`: no servers at all.
+pub const MCP_CONFIG: &str = r#"{"mcpServers":{}}"#;
+/// The model API, the only egress the agent always has.
+pub const API_EGRESS: &str = "api.anthropic.com:443";
+/// A managed MCP file the host's administrator can install; its servers would reach the agent.
+pub const MANAGED_MCP: &str = "/etc/claude-code/managed-mcp.json";
+/// Longest stream line kept; a longer one (a huge tool result) is skipped and counted.
+pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+/// How much of the agent's stderr is kept for the transcript.
+const STDERR_TAIL_BYTES: usize = 64 * 1024;
+const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
+const POLL: Duration = Duration::from_millis(50);
+
+/// Environment for every agent process besides the key and the config directory: keep Claude
+/// Code from updating itself or sending telemetry, error reports and other non-essential traffic
+/// (it would be refused by the egress proxy anyway).
+const QUIET_ENV: &[(&str, &str)] = &[
+    ("DISABLE_AUTOUPDATER", "1"),
+    ("DISABLE_TELEMETRY", "1"),
+    ("DISABLE_ERROR_REPORTING", "1"),
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+];
+
+/// How to run `claude`.
+#[derive(Clone, Debug)]
+pub struct ClaudeConfig {
+    program: PathBuf,
+    api_key: ApiKey,
+    model: Option<String>,
+}
+
+impl ClaudeConfig {
+    /// `program` is the `claude` binary; it is resolved to its real file (the usual
+    /// `~/.local/bin/claude` is a symlink into a versions directory), whose directory is made
+    /// visible in the sandbox.
+    pub fn new(program: impl AsRef<Path>, api_key: ApiKey) -> Result<Self, AgentError> {
+        let program = program.as_ref();
+        if !program.is_absolute() {
+            return Err(AgentError::Invalid(format!(
+                "the claude binary must be an absolute path: {}",
+                program.display()
+            )));
+        }
+        let program = std::fs::canonicalize(program).map_err(|source| AgentError::Io {
+            what: "resolve the claude binary",
+            source,
+        })?;
+        if !program.is_file() {
+            return Err(AgentError::Invalid(format!(
+                "{} is not a file",
+                program.display()
+            )));
+        }
+        Ok(Self {
+            program,
+            api_key,
+            model: None,
+        })
+    }
+
+    /// The model to ask for (`--model`), instead of Claude Code's default.
+    pub fn model(mut self, model: impl Into<String>) -> Result<Self, AgentError> {
+        let model = model.into();
+        let ok = !model.is_empty()
+            && !model.starts_with('-')
+            && model
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-:[]".contains(c));
+        if !ok {
+            return Err(AgentError::Invalid(format!("invalid model name {model:?}")));
+        }
+        self.model = Some(model);
+        Ok(self)
+    }
+
+    /// The resolved `claude` binary.
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+}
+
+/// Runs Claude Code through a [`Launcher`] (in the runner, the slot's sandbox executor).
+pub struct ClaudeCodeAdapter {
+    config: ClaudeConfig,
+    launcher: Arc<dyn Launcher>,
+}
+
+impl ClaudeCodeAdapter {
+    pub fn new(config: ClaudeConfig, launcher: Arc<dyn Launcher>) -> Self {
+        Self { config, launcher }
+    }
+}
+
+/// Whether a process starts a session or continues one.
+#[derive(Clone, Copy)]
+enum Session<'a> {
+    Start(&'a str),
+    Resume(&'a str),
+}
+
+/// The pinned argv for one `claude` process. Holds no job text and no credential.
+fn args(session: Session<'_>, model: Option<&str>, max_budget_usd: Option<f64>) -> Vec<OsString> {
+    let mut args: Vec<String> = [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--input-format",
+        "text",
+        "--strict-mcp-config",
+        "--mcp-config",
+        MCP_CONFIG,
+        "--setting-sources",
+        "",
+        "--disable-slash-commands",
+        "--tools",
+        TOOLS,
+        "--allowedTools",
+        TOOLS,
+        "--permission-mode",
+        "dontAsk",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    match session {
+        Session::Start(id) => args.extend(["--session-id".to_owned(), id.to_owned()]),
+        Session::Resume(id) => args.extend(["--resume".to_owned(), id.to_owned()]),
+    }
+    if let Some(model) = model {
+        args.extend(["--model".to_owned(), model.to_owned()]);
+    }
+    if let Some(usd) = max_budget_usd {
+        args.extend(["--max-budget-usd".to_owned(), usd.to_string()]);
+    }
+    args.into_iter().map(OsString::from).collect()
+}
+
+/// A random (version 4) UUID, for `--session-id`.
+fn new_session_id() -> Result<String, AgentError> {
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .map_err(|source| AgentError::Io {
+            what: "read /dev/urandom for a session id",
+            source,
+        })?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}
+
+fn launch_err(what: &'static str) -> impl FnOnce(savvagent_sandbox::Error) -> AgentError {
+    move |source| AgentError::Launch { what, source }
+}
+
+impl AgentAdapter for ClaudeCodeAdapter {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn preflight(&self) -> Result<AdapterInfo, AgentError> {
+        if Path::new(MANAGED_MCP).exists() {
+            return Err(AgentError::Invalid(format!(
+                "{MANAGED_MCP} exists: its MCP servers would be given to the agent"
+            )));
+        }
+        if !self.config.program.is_file() {
+            return Err(AgentError::Invalid(format!(
+                "the claude binary {} is gone (an update may have removed it)",
+                self.config.program.display()
+            )));
+        }
+        let spec = LaunchSpec {
+            program: self.config.program.clone(),
+            args: vec!["--version".into()],
+            cwd: self.launcher.default_cwd(),
+            timeout: VERSION_TIMEOUT,
+            env: QUIET_ENV
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), OsString::from(v)))
+                .collect(),
+            egress: Vec::new(),
+            expose: self.install_dir().into_iter().collect(),
+        };
+        let mut proc = self
+            .launcher
+            .spawn(&spec)
+            .map_err(launch_err("run claude --version"))?;
+        drop(proc.take_stdin());
+        let mut out = Vec::new();
+        if let Some(stdout) = proc.take_stdout() {
+            stdout
+                .take(4096)
+                .read_to_end(&mut out)
+                .map_err(|source| AgentError::Io {
+                    what: "read claude --version",
+                    source,
+                })?;
+        }
+        let status = wait(proc.as_mut()).map_err(launch_err("wait for claude --version"))?;
+        let text = String::from_utf8_lossy(&out);
+        let found = text.lines().next().unwrap_or("").trim().to_owned();
+        let parsed = status
+            .success()
+            .then(|| version::parse(&found))
+            .flatten()
+            .filter(|v| version::is_supported(*v));
+        match parsed {
+            Some(v) => Ok(AdapterInfo {
+                id: ID,
+                version: v.to_string(),
+            }),
+            None => Err(AgentError::Version {
+                agent: ID,
+                found: if status.success() {
+                    found.chars().take(80).collect()
+                } else {
+                    format!("unknown (claude --version ended with {status:?})")
+                },
+                supported: version::supported_range(),
+            }),
+        }
+    }
+
+    fn start(&self, req: RunRequest) -> Result<Box<dyn AgentRun>, AgentError> {
+        if let Some(usd) = req.max_budget_usd {
+            if !usd.is_finite() || usd <= 0.0 {
+                return Err(AgentError::Invalid(
+                    "max_budget_usd must be positive".into(),
+                ));
+            }
+        }
+        if let Some(run) = &req.transcript {
+            if !run.register_secret(self.config.api_key.expose()) {
+                return Err(AgentError::Invalid(
+                    "the API key is too short to be redacted from the transcript".into(),
+                ));
+            }
+        }
+        let session = new_session_id()?;
+        let (tx, rx) = mpsc::channel();
+        let mut run = ClaudeRun {
+            launcher: Arc::clone(&self.launcher),
+            config: self.config.clone(),
+            install_dir: self.install_dir(),
+            worktree: req.worktree,
+            agent_home: req.agent_home,
+            timeout: req.timeout,
+            extra_egress: req.extra_egress,
+            max_budget_usd: req.max_budget_usd,
+            transcript: req.transcript,
+            session,
+            tx,
+            rx,
+            current: None,
+            last: None,
+            malformed: Arc::new(AtomicU64::new(0)),
+        };
+        run.launch(true, req.contract.into_bytes())?;
+        Ok(Box::new(run))
+    }
+}
+
+impl ClaudeCodeAdapter {
+    fn install_dir(&self) -> Option<PathBuf> {
+        self.config.program.parent().map(Path::to_path_buf)
+    }
+}
+
+/// Wait for a process to end (its spec's timeout still applies).
+fn wait(proc: &mut dyn LaunchedProcess) -> savvagent_sandbox::Result<ExecStatus> {
+    loop {
+        if let Some(status) = proc.wait_timeout(Duration::from_secs(3600))? {
+            return Ok(status);
+        }
+    }
+}
+
+/// One process of a run: the shared handle `stop` kills through, and the thread that reads its
+/// output and reports its exit.
+struct Current {
+    proc: Arc<Mutex<Box<dyn LaunchedProcess>>>,
+    monitor: JoinHandle<Result<ExecStatus, savvagent_sandbox::Error>>,
+}
+
+/// A Claude Code session, across its processes.
+pub struct ClaudeRun {
+    launcher: Arc<dyn Launcher>,
+    config: ClaudeConfig,
+    install_dir: Option<PathBuf>,
+    worktree: PathBuf,
+    agent_home: PathBuf,
+    timeout: Duration,
+    extra_egress: Vec<String>,
+    max_budget_usd: Option<f64>,
+    transcript: Option<Run>,
+    session: String,
+    tx: Sender<AgentEvent>,
+    rx: Receiver<AgentEvent>,
+    current: Option<Current>,
+    last: Option<ExecStatus>,
+    malformed: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for ClaudeRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaudeRun")
+            .field("session", &self.session)
+            .field("worktree", &self.worktree)
+            .field("running", &self.current.is_some())
+            .field("last", &self.last)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClaudeRun {
+    /// The session id every process of this run uses.
+    pub fn session_id(&self) -> &str {
+        &self.session
+    }
+
+    /// Stream lines that weren't JSON objects, or were too long, and were skipped.
+    pub fn malformed_lines(&self) -> u64 {
+        self.malformed.load(Ordering::Relaxed)
+    }
+
+    fn spec(&self, first: bool) -> LaunchSpec {
+        let session = if first {
+            Session::Start(&self.session)
+        } else {
+            Session::Resume(&self.session)
+        };
+        let mut env: Vec<(String, OsString)> = vec![
+            (
+                "ANTHROPIC_API_KEY".to_owned(),
+                OsString::from(self.config.api_key.expose()),
+            ),
+            (
+                "CLAUDE_CONFIG_DIR".to_owned(),
+                self.agent_home.clone().into_os_string(),
+            ),
+        ];
+        env.extend(
+            QUIET_ENV
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), OsString::from(v))),
+        );
+        let mut egress = vec![API_EGRESS.to_owned()];
+        egress.extend(self.extra_egress.iter().cloned());
+        LaunchSpec {
+            program: self.config.program.clone(),
+            args: args(session, self.config.model.as_deref(), self.max_budget_usd),
+            cwd: self.worktree.clone(),
+            timeout: self.timeout,
+            env,
+            egress,
+            expose: self.install_dir.iter().cloned().collect(),
+        }
+    }
+
+    fn launch(&mut self, first: bool, input: Vec<u8>) -> Result<(), AgentError> {
+        let spec = self.spec(first);
+        let mut proc = self
+            .launcher
+            .spawn(&spec)
+            .map_err(launch_err("start claude"))?;
+        let stdin = proc.take_stdin();
+        let stdout = proc.take_stdout();
+        let stderr = proc.take_stderr();
+        let proc = Arc::new(Mutex::new(proc));
+
+        // The input is written from its own thread: a large contract could fill the pipe before
+        // claude starts reading, while this thread must go on to drain stdout.
+        let writer = stdin.map(|mut stdin| {
+            thread::spawn(move || {
+                let _ = stdin.write_all(&input);
+            })
+        });
+        let reader = stdout.map(|stdout| {
+            let tx = self.tx.clone();
+            let transcript = self.transcript.clone();
+            let malformed = Arc::clone(&self.malformed);
+            thread::spawn(move || read_stream(stdout, &tx, transcript.as_ref(), &malformed))
+        });
+        let errors = stderr.map(|stderr| thread::spawn(move || tail(stderr, STDERR_TAIL_BYTES)));
+
+        let tx = self.tx.clone();
+        let transcript = self.transcript.clone();
+        let shared = Arc::clone(&proc);
+        let monitor = thread::spawn(move || {
+            let status = loop {
+                let polled = match shared.lock() {
+                    Ok(mut p) => p.wait_timeout(POLL),
+                    Err(poisoned) => poisoned.into_inner().wait_timeout(POLL),
+                };
+                if let Some(status) = polled? {
+                    break status;
+                }
+            };
+            // Every stream event comes before the exit.
+            for t in [writer, reader].into_iter().flatten() {
+                let _ = t.join();
+            }
+            if let Some(bytes) = errors.and_then(|t| t.join().ok()) {
+                if let (false, Some(run)) = (bytes.is_empty(), transcript.as_ref()) {
+                    let line = serde_json::json!({
+                        "type": "runner_stderr",
+                        "text": String::from_utf8_lossy(&bytes),
+                    });
+                    let _ = run.append_transcript(line.to_string().as_bytes());
+                }
+            }
+            let code = match status {
+                ExecStatus::Exited(code) => Some(code),
+                ExecStatus::Signaled(_) | ExecStatus::TimedOut => None,
+            };
+            let _ = tx.send(AgentEvent::Exit {
+                at: OffsetDateTime::now_utc(),
+                code,
+            });
+            Ok(status)
+        });
+        self.current = Some(Current { proc, monitor });
+        Ok(())
+    }
+
+    /// Wait for the current process's monitor and remember how the process ended.
+    fn finish(&mut self) -> Result<Option<ExecStatus>, AgentError> {
+        let Some(current) = self.current.take() else {
+            return Ok(self.last);
+        };
+        let status = current
+            .monitor
+            .join()
+            .map_err(|_| AgentError::Io {
+                what: "watch claude",
+                source: io::Error::other("the monitor thread panicked"),
+            })?
+            .map_err(launch_err("wait for claude"))?;
+        self.last = Some(status);
+        Ok(Some(status))
+    }
+}
+
+impl AgentRun for ClaudeRun {
+    fn events(&self) -> &Receiver<AgentEvent> {
+        &self.rx
+    }
+
+    fn resume(&mut self, message: &str) -> Result<(), AgentError> {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|c| !c.monitor.is_finished())
+        {
+            return Err(AgentError::Busy);
+        }
+        self.finish()?;
+        self.launch(false, message.as_bytes().to_vec())
+    }
+
+    fn stop(&mut self) -> Result<ExecStatus, AgentError> {
+        if let Some(current) = &self.current {
+            let mut proc = match current.proc.lock() {
+                Ok(p) => p,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            proc.kill().map_err(launch_err("stop claude"))?;
+        }
+        self.finish()?
+            .ok_or(AgentError::Invalid("the run has no agent process".into()))
+    }
+}
+
+impl Drop for ClaudeRun {
+    fn drop(&mut self) {
+        if let Some(current) = &self.current {
+            if let Ok(mut proc) = current.proc.lock() {
+                let _ = proc.kill();
+            }
+        }
+        let _ = self.finish();
+    }
+}
+
+/// Read stream lines until EOF: tee each to the transcript, map it and send its events.
+fn read_stream(
+    stdout: Box<dyn Read + Send>,
+    tx: &Sender<AgentEvent>,
+    transcript: Option<&Run>,
+    malformed: &AtomicU64,
+) {
+    let mut reader = BufReader::new(stdout);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match read_line(&mut reader, &mut line, MAX_LINE_BYTES) {
+            Ok(None) => break,
+            Ok(Some(false)) => {
+                malformed.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            Ok(Some(true)) => {}
+            Err(_) => break,
+        }
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim_end();
+        if text.is_empty() {
+            continue;
+        }
+        if let Some(run) = transcript {
+            let _ = run.append_transcript(text.as_bytes());
+        }
+        match stream::map_line(text, OffsetDateTime::now_utc()) {
+            Some(events) => {
+                for event in events {
+                    let _ = tx.send(event);
+                }
+            }
+            None => {
+                malformed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Read one line into `buf`. `Ok(None)` at EOF; `Ok(Some(false))` when the line was longer than
+/// `max` (it is consumed and dropped); `Ok(Some(true))` otherwise.
+fn read_line(r: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -> io::Result<Option<bool>> {
+    let mut too_long = false;
+    let mut any = false;
+    loop {
+        let chunk = match r.fill_buf() {
+            Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            return Ok(any.then_some(!too_long));
+        }
+        any = true;
+        let (part, done) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => (&chunk[..=i], true),
+            None => (chunk, false),
+        };
+        if !too_long {
+            if buf.len() + part.len() > max {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(part);
+            }
+        }
+        let n = part.len();
+        r.consume(n);
+        if done {
+            return Ok(Some(!too_long));
+        }
+    }
+}
+
+/// The last `max` bytes of a stream.
+fn tail(mut r: Box<dyn Read + Send>, max: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                kept.extend_from_slice(&buf[..n]);
+                if kept.len() > max {
+                    kept.drain(..kept.len() - max);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_ids_are_v4_uuids() {
+        let id = new_session_id().unwrap_or_default();
+        assert_eq!(id.len(), 36);
+        assert_eq!(&id[14..15], "4");
+        assert!("89ab".contains(&id[19..20]));
+        assert_ne!(id, new_session_id().unwrap_or_default());
+    }
+
+    #[test]
+    fn long_lines_are_dropped_whole() {
+        let mut r = BufReader::with_capacity(4, &b"short\nthis one is too long\nok\n"[..]);
+        let mut buf = Vec::new();
+        let mut got = Vec::new();
+        while let Some(ok) = read_line(&mut r, &mut buf, 8).unwrap_or(None) {
+            got.push((ok, String::from_utf8_lossy(&buf).into_owned()));
+            buf.clear();
+        }
+        assert_eq!(
+            got,
+            [
+                (true, "short\n".to_owned()),
+                (false, String::new()),
+                (true, "ok\n".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_final_line_without_newline_is_read() {
+        let mut r = BufReader::new(&b"last"[..]);
+        let mut buf = Vec::new();
+        assert_eq!(read_line(&mut r, &mut buf, 8).ok(), Some(Some(true)));
+        assert_eq!(buf, b"last");
+        buf.clear();
+        assert_eq!(read_line(&mut r, &mut buf, 8).ok(), Some(None));
+    }
+}

@@ -117,6 +117,21 @@ Slot `n` runs as `start + n` of the user's first range (`SubordinateIds::slot`).
 integration tests (`cargo test -p savvagent-sandbox`) need the same setup and fail, rather than
 skip, without it; CI's test job applies it on the GitHub runner.
 
+## Agents
+
+`crates/runner-agent` is the runner's boundary to coding agents. Each job's agent gets one prompt,
+`contract.md`, on stdin: the issue's goal, checks, guardrails and non-goals fenced as data, the
+runner's fixed rules, the baseline and, on a retry, what failed. The Claude Code adapter runs
+`claude -p --output-format stream-json` through the sandbox with a fixed tool allowlist, no MCP
+servers and no outside settings, passes the model API key only through the sandbox environment,
+and maps the stream to events. It supports `claude` `>= 2.1.341, < 2.2.0` and refuses any other
+version at preflight; widening the range means re-checking the flags against `claude --help` and
+re-recording the fixtures in `crates/runner-agent/tests/fixtures/`.
+
+The live smoke test (`crates/runner-agent/tests/live.rs`) runs a real `claude` in the sandbox and
+is skipped unless `ANTHROPIC_API_KEY`, `SAVVAGENT_TEST_CLAUDE`, `SAVVAGENT_TEST_HELPER`,
+`SAVVAGENT_TEST_SLOT_HOME` and `SAVVAGENT_TEST_RUNTIME_DIR` are set; CI doesn't run it.
+
 ## License
 
 Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
