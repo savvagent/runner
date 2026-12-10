@@ -16,6 +16,13 @@ pub const TOKEN_ENV: &str = "SAVVAGENT_TOKEN";
 /// `secret-tool store --label='savvagent-runner' service savvagent-runner kind api-token`.
 pub const KEYRING_ATTRIBUTES: [&str; 4] = ["service", "savvagent-runner", "kind", "api-token"];
 
+/// The model API key's environment variable and keyring `kind`.
+pub const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
+pub const ANTHROPIC_KEY_KIND: &str = "anthropic-api-key";
+/// The GitHub token's environment variable and keyring `kind`.
+pub const GITHUB_TOKEN_ENV: &str = "GH_TOKEN";
+pub const GITHUB_TOKEN_KIND: &str = "github-token";
+
 /// Where `secret-tool` is looked for. Fixed paths, not `PATH`: whatever answers gets to name
 /// the token.
 const SECRET_TOOL_PATHS: [&str; 2] = ["/usr/bin/secret-tool", "/bin/secret-tool"];
@@ -62,10 +69,33 @@ pub fn secret(
     env: &'static str,
     kind: &'static str,
 ) -> Result<Secret, AuthError> {
-    token_from(std::env::var(env).ok(), || keyring_lookup(kind)).map_err(|err| match err {
+    secret_from(what, env, kind, std::env::var(env).ok(), || {
+        keyring_lookup(kind)
+    })
+}
+
+/// The rule behind [`secret`], with its two sources passed in.
+pub fn secret_from(
+    what: &'static str,
+    env: &'static str,
+    kind: &'static str,
+    value: Option<String>,
+    keyring: impl FnOnce() -> Result<Option<String>, AuthError>,
+) -> Result<Secret, AuthError> {
+    token_from(value, keyring).map_err(|err| match err {
         AuthError::Missing => AuthError::MissingSecret { what, env, kind },
         other => other,
     })
+}
+
+/// The model API key: `ANTHROPIC_API_KEY`, else the keyring entry `kind anthropic-api-key`.
+pub fn anthropic_api_key() -> Result<Secret, AuthError> {
+    secret("Anthropic API key", ANTHROPIC_KEY_ENV, ANTHROPIC_KEY_KIND)
+}
+
+/// The GitHub token: `GH_TOKEN`, else the keyring entry `kind github-token`.
+pub fn github_token() -> Result<Secret, AuthError> {
+    secret("GitHub token", GITHUB_TOKEN_ENV, GITHUB_TOKEN_KIND)
 }
 
 /// The rule behind [`api_token`], with its two sources passed in.
@@ -160,6 +190,36 @@ mod tests {
         let token =
             token_from(Some("  ".into()), || Ok(Some("kr-token-1\n".into()))).expect("keyring");
         assert_eq!(token.expose(), "kr-token-1");
+    }
+
+    #[test]
+    fn other_secrets_follow_the_same_rule_and_name_their_kind() {
+        use super::secret_from;
+        let from_env = secret_from(
+            "GitHub token",
+            "GH_TOKEN",
+            "github-token",
+            Some("gh-env-1".into()),
+            || Err(AuthError::Keyring("not consulted".into())),
+        )
+        .expect("env");
+        assert_eq!(from_env.expose(), "gh-env-1");
+        let from_keyring = secret_from("GitHub token", "GH_TOKEN", "github-token", None, || {
+            Ok(Some("gh-kr-1\n".into()))
+        })
+        .expect("keyring");
+        assert_eq!(from_keyring.expose(), "gh-kr-1");
+        let err = secret_from(
+            "Anthropic API key",
+            "ANTHROPIC_API_KEY",
+            "anthropic-api-key",
+            None,
+            || Ok(None),
+        )
+        .expect_err("missing");
+        let message = err.to_string();
+        assert!(message.contains("ANTHROPIC_API_KEY"), "{message}");
+        assert!(message.contains("kind anthropic-api-key"), "{message}");
     }
 
     #[test]
