@@ -19,7 +19,7 @@ ignore = [
     # parses RFC 3339 (`time::serde::rfc3339`, `well_known::Rfc3339`), so the vulnerable parser
     # is unreachable. Every patched release (>= 0.3.47) needs Rust 1.88; drop this entry when the
     # workspace's rust-version moves from 1.85 to 1.88 and `cargo update -p time` takes it.
-    { id = "RUSTSEC-2026-0009", reason = "RFC 2822 parsing is unused; the fix needs MSRV 1.88" },
+    { id = "RUSTSEC-2026-0009", reason = "RFC 2822 parsing is unused; the fix needs MSRV 1.88: remove once rust-version is 1.88 or later" },
 ]
 
 [licenses]
