@@ -1,0 +1,27 @@
+[package]
+name = "savvagent-runner-supervisor"
+description = "Watches a running coding agent: records its events and acts on stalls, loops, out-of-scope changes and budget overruns."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+globset.workspace = true
+rustix.workspace = true
+savvagent-run-store = { path = "../run-store" }
+savvagent-runner-agent = { path = "../runner-agent" }
+savvagent-runner-config = { path = "../runner-config" }
+savvagent-sandbox = { path = "../savvagent-sandbox" }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

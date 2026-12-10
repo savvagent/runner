@@ -116,7 +116,7 @@ fn minimal_file_gets_defaults() {
     assert_eq!(config.branch_types.feature, "feat");
     assert_eq!(config.branch_types.task, "chore");
     assert_eq!(config.scope.allow, ["**"]);
-    assert!(config.scope.deny.is_empty());
+    assert_eq!(config.scope.deny, [".github/**", ".savvagent/**"]);
     assert!(config.scope.immutable.is_empty());
     assert!(config.evidence.commands.is_empty());
     assert_eq!(config.budget.per_job_usd, None);
