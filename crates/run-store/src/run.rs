@@ -16,9 +16,6 @@ pub(crate) const EVENTS_FILE: &str = "events.jsonl";
 const CONTRACT_FILE: &str = "contract.md";
 const REPORT_FILE: &str = "report.json";
 
-/// One job's run directory, `runs/<job>/`. Every write goes through the store's redactor and
-/// lands in a 0600 file. A run has one writer (the slot running the job); `summary.json` is
-/// replaced atomically, so concurrent readers such as `status` always see a whole file.
 /// Where and what kind of JSON error, without serde_json's message: that can quote the stored
 /// value (an unknown phase name, say), which is untrusted text that would reach a terminal.
 fn json_error_reason(err: &serde_json::Error) -> String {
@@ -31,6 +28,9 @@ fn json_error_reason(err: &serde_json::Error) -> String {
     format!("{kind} at line {} column {}", err.line(), err.column())
 }
 
+/// One job's run directory, `runs/<job>/`. Every write goes through the store's redactor and
+/// lands in a 0600 file. A run has one writer (the slot running the job); `summary.json` is
+/// replaced atomically, so concurrent readers such as `status` always see a whole file.
 #[derive(Debug, Clone)]
 pub struct Run {
     job: String,

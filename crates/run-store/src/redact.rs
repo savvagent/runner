@@ -20,6 +20,9 @@ struct Shape {
     prefix: &'static [u8],
     min_tail: usize,
     tail: fn(u8) -> bool,
+    /// Match only at the start of the input or after a non-token byte. Set for prefixes common
+    /// inside ordinary words (`disk-usage-...` contains `sk-`), so logs aren't shredded.
+    boundary: bool,
 }
 
 fn token_byte(b: u8) -> bool {
@@ -44,71 +47,84 @@ const SHAPES: &[Shape] = &[
         prefix: b"sk-",
         min_tail: 20,
         tail: token_byte,
+        boundary: true,
     },
     // AWS access key ids.
     Shape {
         prefix: b"AKIA",
         min_tail: 16,
         tail: upper_alnum,
+        boundary: true,
     },
     // Slack tokens.
     Shape {
         prefix: b"xoxb-",
         min_tail: 10,
         tail: token_byte,
+        boundary: false,
     },
     Shape {
         prefix: b"xoxp-",
         min_tail: 10,
         tail: token_byte,
+        boundary: false,
     },
     Shape {
         prefix: b"xoxa-",
         min_tail: 10,
         tail: token_byte,
+        boundary: false,
     },
     // GitLab personal access tokens.
     Shape {
         prefix: b"glpat-",
         min_tail: 20,
         tail: token_byte,
+        boundary: false,
     },
     // Anthropic API keys.
     Shape {
         prefix: b"sk-ant-",
         min_tail: 16,
         tail: token_byte,
+        boundary: false,
     },
     // GitHub tokens.
     Shape {
         prefix: b"github_pat_",
         min_tail: 20,
         tail: alnum_underscore,
+        boundary: false,
     },
     Shape {
         prefix: b"ghp_",
         min_tail: 20,
         tail: alnum,
+        boundary: false,
     },
     Shape {
         prefix: b"gho_",
         min_tail: 20,
         tail: alnum,
+        boundary: false,
     },
     Shape {
         prefix: b"ghs_",
         min_tail: 20,
         tail: alnum,
+        boundary: false,
     },
     Shape {
         prefix: b"ghu_",
         min_tail: 20,
         tail: alnum,
+        boundary: false,
     },
     Shape {
         prefix: b"ghr_",
         min_tail: 20,
         tail: alnum,
+        boundary: false,
     },
 ];
 
@@ -185,11 +201,14 @@ fn savvagent_token_len(bytes: &[u8]) -> Option<usize> {
     (tail >= 16).then_some(4 + kind + 1 + tail)
 }
 
-fn shape_len(bytes: &[u8]) -> Option<usize> {
+fn shape_len(bytes: &[u8], at_boundary: bool) -> Option<usize> {
     if let Some(len) = savvagent_token_len(bytes) {
         return Some(len);
     }
     SHAPES.iter().find_map(|shape| {
+        if shape.boundary && !at_boundary {
+            return None;
+        }
         let rest = bytes.strip_prefix(shape.prefix)?;
         let tail = rest.iter().take_while(|b| (shape.tail)(**b)).count();
         (tail >= shape.min_tail).then_some(shape.prefix.len() + tail)
@@ -200,8 +219,10 @@ fn redact_shapes(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
-        // No word-boundary check: a token glued to other text (`Bearerghp_...`) is still a token.
-        match shape_len(&input[i..]) {
+        // Most shapes match anywhere: a token glued to other text (`Bearerghp_...`) is still a
+        // token. Only shapes marked `boundary` need a word boundary.
+        let at_boundary = i == 0 || !token_byte(input[i - 1]);
+        match shape_len(&input[i..], at_boundary) {
             Some(len) => {
                 out.extend_from_slice(REDACTED);
                 i += len;
@@ -246,6 +267,9 @@ mod tests {
             "sav_clm_short",
             "sav_x_abcdefghijklmnopqrstuvwxyz",
             "ghp_short",
+            "disk-usage-monitoring-dashboard-tests",
+            "task-scheduler-integration-tests",
+            "MYAKIAABCDEFGHIJKLMNOP",
             "the sk-ant- prefix",
         ] {
             assert_eq!(redact(&r, text), text);
