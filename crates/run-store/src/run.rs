@@ -205,6 +205,13 @@ impl Run {
         String::from_utf8_lossy(&self.redactor.redact(text.as_bytes())).into_owned()
     }
 
+    /// The first registered secret or token shape `bytes` holds, if any (see
+    /// [`Redactor::find`](crate::redact::Redactor::find)); never the secret itself. The deliver step
+    /// passes this to `savvagent_runner_prepare::scan_push` before a push.
+    pub fn find_secret(&self, bytes: &[u8]) -> Option<crate::redact::SecretKind> {
+        self.redactor.find(bytes)
+    }
+
     /// Writes `contract.md`.
     pub fn write_contract(&self, text: &str) -> Result<(), StoreError> {
         self.write_file(CONTRACT_FILE, text.as_bytes())
