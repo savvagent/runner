@@ -97,11 +97,15 @@ pub struct ScopeConfig {
     pub immutable: Vec<String>,
 }
 
+/// The defaults deny `.github/**` (CI and workflow files, which run with the repository's
+/// credentials) and `.savvagent/**` (this file: an agent must not widen its own scope for the
+/// next run). A repo that omits `[scope]`, or only its `deny`, gets them; one that sets `deny`
+/// replaces them. The supervisor denies `.savvagent/**` and any `.git` component regardless.
 impl Default for ScopeConfig {
     fn default() -> Self {
         Self {
             allow: vec!["**".to_owned()],
-            deny: Vec::new(),
+            deny: vec![".github/**".to_owned(), ".savvagent/**".to_owned()],
             immutable: Vec::new(),
         }
     }
