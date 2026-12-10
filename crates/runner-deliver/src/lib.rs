@@ -20,7 +20,6 @@ pub mod gate;
 pub mod git;
 mod proc;
 pub mod record;
-pub mod scan;
 mod send;
 mod watch;
 
@@ -29,7 +28,6 @@ pub use forge::{Forge, ForgeError, GhCli, GhSettings, NewPr, PrRef, PrState, PrS
 pub use gate::{ExecutorFullGate, FullGate, FullGateRun};
 pub use git::{GitPusher, PushError, PushRequest, Pusher};
 pub use record::DeliveryRecord;
-pub use scan::PushScan;
 pub use send::send_delivery;
 pub use watch::{WatchEnd, watch_pr};
 

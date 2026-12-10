@@ -1,13 +1,15 @@
-//! The deliver step (design §6.8 steps 1 to 4): check, scan and push the verified commit, open
-//! or update the PR, run `gate.full` on the pushed commit, and decide what happens next.
+//! The deliver step (design §6.8 steps 1 to 4): check, scan (RUN-16's `scan_push`) and push the
+//! verified commit, open or update the PR, run `gate.full` on the pushed commit, and decide what happens next.
 
 use std::path::Path;
 
+use savvagent_run_store::redact::SecretKind;
 use savvagent_run_store::{Phase, Run};
 use savvagent_runner_agent::contract::{RetryContext, RetryReason};
 use savvagent_runner_config::RunnerConfig;
 use savvagent_runner_mcp::FailureKind;
 use savvagent_runner_mcp::tower::{Escalation, EscalationKind};
+use savvagent_runner_prepare::{ObjectKind, SecretFinding, scan_push};
 use savvagent_runner_supervisor::{CommitIdentity, Handoff, Ledger};
 use savvagent_runner_verify::triage::{Prefixes, outbound};
 use savvagent_runner_verify::{Delivery, IssueRef, VerifyTree};
@@ -19,7 +21,6 @@ use crate::forge::{Forge, NewPr};
 use crate::gate::FullGate;
 use crate::git::{PushError, PushRequest, Pusher, is_full_sha};
 use crate::record::DeliveryRecord;
-use crate::scan::PushScan;
 
 /// The most characters of a refused push's output a failure note carries.
 const MAX_NOTE_OUTPUT: usize = 2000;
@@ -44,13 +45,15 @@ pub struct DeliverContext<'a> {
     pub identity: &'a CommitIdentity,
     /// The worktree root.
     pub root: &'a Path,
+    /// The runner's clone, whose object store the worktree uses: the secret scan reads it, and
+    /// `pusher` pushes from it.
+    pub repo: &'a Path,
     /// The job's ledger, charged for a retry after a red full gate.
     pub ledger: &'a mut Ledger,
     pub tree: &'a mut dyn VerifyTree,
     /// Moves the tree between the slot and the runner around the full gate.
     pub handoff: &'a dyn Handoff,
     pub pusher: &'a dyn Pusher,
-    pub scan: &'a dyn PushScan,
     pub forge: &'a dyn Forge,
     pub gate: &'a mut dyn FullGate,
     pub now: OffsetDateTime,
@@ -138,13 +141,15 @@ pub fn deliver(
     if let Some(pushed) = record.pushed.as_deref() {
         exclude.push(pushed);
     }
-    match cx.scan.scan(commit, &exclude) {
+    match scan_push(cx.repo, commit, &exclude, &|bytes| {
+        cx.run.find_secret(bytes)
+    }) {
         Ok(found) if found.is_empty() => {}
         Ok(found) => {
             let list = found
                 .iter()
                 .take(MAX_FINDINGS)
-                .map(|f| format!("> {}", one_line(&outbound(cx.run, f))))
+                .map(|f| format!("> {}", one_line(&outbound(cx.run, &describe_finding(f)))))
                 .collect::<Vec<_>>()
                 .join("\n");
             return escalate_secret(
@@ -158,7 +163,7 @@ pub fn deliver(
                 cx,
                 &format!(
                     "The pre-push secret scan could not finish:\n\n> {}",
-                    one_line(&outbound(cx.run, &err))
+                    one_line(&outbound(cx.run, &err.to_string()))
                 ),
                 "the pre-push secret scan could not finish",
             );
@@ -278,6 +283,24 @@ pub fn deliver(
     cx.run.set_phase(Phase::InReview, cx.now)?;
     event(cx, "in_review", &pr.url)?;
     Ok(DeliverStep::InReview(record))
+}
+
+/// A finding in the runner's words: the object and the kind of secret, never the secret.
+fn describe_finding(f: &SecretFinding) -> String {
+    let kind = match f.kind {
+        ObjectKind::Commit => "commit",
+        ObjectKind::Tree => "tree",
+        ObjectKind::Blob => "file",
+        ObjectKind::Tag => "tag",
+    };
+    let secret = match f.secret {
+        SecretKind::Registered => "a secret the runner holds",
+        SecretKind::Shape(label) => label,
+    };
+    match &f.path {
+        Some(path) => format!("{kind} {} ({path}): {secret}", f.object),
+        None => format!("{kind} {}: {secret}", f.object),
+    }
 }
 
 fn one_line(text: &str) -> String {
