@@ -1,0 +1,23 @@
+[package]
+name = "savvagent-sandbox"
+description = "Runs repo-code commands as a slot's own uid in Linux namespaces with an egress allowlist."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "savvagent-sandbox-helper"
+path = "src/bin/savvagent-sandbox-helper.rs"
+
+[dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+rustix.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

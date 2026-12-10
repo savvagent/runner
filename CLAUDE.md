@@ -12,6 +12,9 @@ Savvagent only over the public MCP endpoint.
   `.savvagent/runner.toml`.
 - `crates/run-store/`: `savvagent-run-store`, the private per-job run record (0700/0600, phase
   timeline in `summary.json`, every write redacted of tokens).
+- `crates/savvagent-sandbox/`: the sandbox `Executor` every repo-code command runs through (slot
+  uid, namespaces, egress allowlist), and its `savvagent-sandbox-helper` binary. The README's
+  "Sandbox" section covers the design and the host setup its tests need.
 - `rust-toolchain.toml`: the pinned toolchain (stable). The workspace uses edition 2024.
 - `.github/workflows/ci.yml`: the CI gates (fmt, clippy, test) on pull requests and pushes to
   `main`.

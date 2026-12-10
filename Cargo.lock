@@ -350,6 +350,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "savvagent-sandbox"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "tempfile",
+]
+
+[[package]]
 name = "serde"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
