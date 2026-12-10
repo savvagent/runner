@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use savvagent_run_store::{Phase, Run, StoreError};
-use savvagent_runner_agent::contract::{RetryContext, RetryReason, resume_message};
+use savvagent_runner_agent::contract::{REPORT_FILE, RetryContext, RetryReason, resume_message};
 use savvagent_runner_agent::{AgentEvent, AgentRun};
 use savvagent_runner_config::RunnerConfig;
 use time::OffsetDateTime;
@@ -741,6 +741,27 @@ impl Supervisor {
             }
             Sweep::Escalate(escalation) => {
                 return self.escalate(agent, source, attempt, escalation);
+            }
+        }
+        // A report the stopped attempt left must not be read as the next attempt's. The tree is
+        // the runner's here (the sweep reclaimed it), and unlinking never follows a symlink.
+        match std::fs::remove_file(self.root.join(REPORT_FILE)) {
+            Ok(()) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory
+                ) => {}
+            Err(err) => {
+                return self.escalate(
+                    agent,
+                    source,
+                    attempt,
+                    (
+                        EscalationReason::AgentControlFailed,
+                        format!("cannot remove the stopped attempt's report.json: {err}"),
+                    ),
+                );
             }
         }
         if let Err(err) = self.handoff.hand_over(&self.root) {

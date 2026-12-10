@@ -246,6 +246,8 @@ account is never taken on trust:
    record and removed from the tree. A missing or invalid report takes one retry; a second fails
    the job `OTHER`.
 3. Ignored files are removed and the tree is committed by the runner (no hooks, no signing).
+   Bootstrap runs again in the sandbox before the gate, since its installs usually live in
+   ignored paths; a bootstrap the agent's change breaks retries the job.
 4. An escalation is allowed only for a reason in `policy.human_only`, with the fields its kind
    needs: it becomes an `escalate_issue` request and `BLOCKED_ON_HUMAN`. Any other is resumed
    ("this is yours to do"); a second fails the job `OTHER`.
@@ -260,12 +262,18 @@ account is never taken on trust:
    then becomes a `SPEC_AMBIGUOUS` decision escalation.
 8. A related follow-up within `policy.fix_allowance_lines` is done now, on the branch; if its
    diff grows past twice the allowance the branch is reset to before it and it is filed instead.
-   Other follow-ups become `file_issue` requests.
+   Other follow-ups become `file_issue` requests, at most 5 per job: a triage task whose spec is
+   the runner's ("review this proposal"), with the agent's text quoted in the body.
 
 Verify calls no Tower tool: it returns a verdict carrying the typed requests, with the run's
 phase already written, and the orchestrator sends them. Agent text bound for Tracker (an
-escalation's fields, a follow-up's title and why) is redacted first; the notes verify writes are
-the runner's own words.
+escalation's fields, a follow-up's title and why) is redacted first and marked as agent-written;
+the notes verify writes are the runner's own words.
+
+Evidence is not a security boundary: the gate and evidence commands run the agent's tree, so
+whatever they call (test helpers, scripts, a Makefile) is code the agent could have changed. List
+those files under `scope.immutable` so a change to them is reverted, and keep human review of the
+pull request as the final check. A gate that exits 0 without a usable JUnit file counts as red.
 
 ## License
 

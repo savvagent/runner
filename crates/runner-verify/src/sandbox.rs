@@ -4,8 +4,12 @@
 use std::path::Path;
 use std::time::Duration;
 
+use savvagent_run_store::Run;
 use savvagent_runner_config::RunnerConfig;
-use savvagent_runner_prepare::{GateRun, MAX_STORED_OUTPUT, SandboxCommand, run_quick_gate};
+use savvagent_runner_prepare::{
+    Failure, GateRun, MAX_STORED_OUTPUT, PrepareError, SandboxCommand, run_bootstrap,
+    run_quick_gate,
+};
 use savvagent_sandbox::{ExecStatus, Executor};
 
 use crate::error::VerifyError;
@@ -23,6 +27,16 @@ pub struct CommandRun {
 
 /// Runs repository code for verify. The tree is handed to the slot before either call.
 pub trait GateSandbox {
+    /// `config.bootstrap` in `root`, again: verify removes ignored files (where installs
+    /// usually live) before the gate. `Ok(Some(why))` when a bootstrap command failed, which is
+    /// the agent's change to answer for; its output is stored under `log_prefix`.
+    fn bootstrap(
+        &mut self,
+        root: &Path,
+        config: &RunnerConfig,
+        run: &Run,
+        log_prefix: &str,
+    ) -> Result<Option<String>, VerifyError>;
     /// `gate.quick` in `root`, with its JUnit results.
     fn quick_gate(&mut self, root: &Path, config: &RunnerConfig) -> Result<GateRun, VerifyError>;
     /// The configured `command` of the `[evidence.commands]` entry `name`, in `root`. `command`
@@ -43,8 +57,36 @@ pub struct ExecutorSandbox<'a> {
 }
 
 impl GateSandbox for ExecutorSandbox<'_> {
+    fn bootstrap(
+        &mut self,
+        root: &Path,
+        config: &RunnerConfig,
+        run: &Run,
+        log_prefix: &str,
+    ) -> Result<Option<String>, VerifyError> {
+        match run_bootstrap(self.exec, root, config, self.command, run, log_prefix) {
+            Ok(()) => Ok(None),
+            Err(PrepareError::Bootstrap { index, status }) => Ok(Some(format!(
+                "bootstrap[{index}] did not succeed: {status}"
+            ))),
+            Err(other) => Err(other.into()),
+        }
+    }
+
     fn quick_gate(&mut self, root: &Path, config: &RunnerConfig) -> Result<GateRun, VerifyError> {
-        Ok(run_quick_gate(self.exec, root, config, self.command)?)
+        match run_quick_gate(self.exec, root, config, self.command) {
+            Ok(gate) => Ok(gate),
+            // The agent's code wrote (or removed) the JUnit file: a red gate, not a runner
+            // failure, so it costs the agent a retry instead of failing the job TOOL_ERROR.
+            Err(PrepareError::Junit { reason, .. }) => Ok(GateRun {
+                status: ExecStatus::Exited(0),
+                results: None,
+                failures: [Failure::GateExit].into(),
+                log: format!("The gate exited 0, but its JUnit file could not be used: {reason}\n")
+                    .into_bytes(),
+            }),
+            Err(other) => Err(other.into()),
+        }
     }
 
     fn evidence_command(

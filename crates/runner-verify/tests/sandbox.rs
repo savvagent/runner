@@ -303,3 +303,29 @@ fn a_red_gate_in_the_sandbox_retries_and_hands_the_tree_back_to_the_slot() {
     f.exec.reclaim(&f.wt).unwrap();
     f.assert_runner_owns_everything();
 }
+
+#[test]
+fn a_gate_the_agent_made_exit_0_without_junit_is_a_red_gate_not_a_runner_error() {
+    let f = Fixture::new(54);
+    let mut sup = f.supervisor();
+    let mut verifier = Verifier::new();
+    f.agent_writes(&[
+        ("gate.sh", "exit 0"),
+        (
+            "report.json",
+            r#"{"summary": "s", "acceptance": [{"id": "AC-1", "evidence": {"test": "fixture::base_works"}}]}"#,
+        ),
+    ]);
+    let verdict = f.verify(&mut verifier, &mut sup, &["AC-1"]);
+    let Verdict::Retry { context, .. } = verdict else {
+        panic!("expected a retry: {verdict:?}");
+    };
+    assert_eq!(context.reason, RetryReason::GateFailed);
+    assert!(
+        context.details.contains("JUnit file could not be used"),
+        "{}",
+        context.details
+    );
+    f.exec.reclaim(&f.wt).unwrap();
+    f.assert_runner_owns_everything();
+}

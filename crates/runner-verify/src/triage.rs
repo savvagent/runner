@@ -79,9 +79,17 @@ pub fn escalation_request(key: &str, e: &ReportEscalation, run: &Run) -> Escalat
         Some(EscalationKind::Decision) => (TowerKind::Decision, DECISION_PREFIX),
         _ => (TowerKind::Action, ACTION_PREFIX),
     };
-    let mut why = opt(&e.why).unwrap_or_default();
+    // The runner checked only that the reason is allowed and the fields are there: say so, and
+    // quote what the agent wrote.
+    let mut why = format!(
+        "{AGENT_WRITTEN}\n\n{}",
+        quote(&opt(&e.why).unwrap_or_default())
+    );
     if let Some(tried) = opt(&e.tried) {
-        why.push_str(&format!("\n\nTried: {tried}"));
+        why.push_str(&format!(
+            "\n>\n> Tried: {}",
+            quote(&tried).trim_start_matches("> ")
+        ));
     }
     let list = |items: &[String]| -> Vec<String> {
         items
@@ -153,7 +161,17 @@ pub struct FileTarget {
     pub parent_epic: Option<String>,
 }
 
+/// The most follow-ups one job files; the rest are dropped (and recorded).
+pub const MAX_FILED_FOLLOW_UPS: usize = 5;
+
+/// The header on agent text the runner passes to a person unverified.
+pub const AGENT_WRITTEN: &str = "Agent-written and unverified (the runner checked only its shape):";
+
 /// The `file_issue` request for a follow-up: a task, normal priority, under the issue's epic.
+///
+/// The spec (goal and check) is the runner's own text, asking a person to triage the proposal;
+/// the agent's words are only in the title and, quoted under [`AGENT_WRITTEN`], in the body, so
+/// an agent that later works the issue doesn't take them as its spec.
 pub fn follow_up_issue(f: &FollowUp, target: &FileTarget, run: &Run, reason: &str) -> NewIssue {
     let title = outbound(run, &f.title);
     NewIssue {
@@ -163,20 +181,46 @@ pub fn follow_up_issue(f: &FollowUp, target: &FileTarget, run: &Run, reason: &st
         parent_epic: target.parent_epic.clone(),
         repo: target.repo.clone(),
         spec: IssueSpec {
-            goal: outbound(run, &f.why),
+            goal: format!(
+                "Triage a follow-up the agent working on {} proposed: decide whether it is \
+                 wanted, and rewrite this spec before anyone works on it.",
+                target.key
+            ),
             acceptance_checks: vec![Check {
                 id: None,
-                text: title,
+                text: "A person has reviewed the proposal in the body and replaced this spec."
+                    .to_owned(),
             }],
             guardrails: Vec::new(),
             non_goals: Vec::new(),
         },
         body: format!(
             "Filed by savvagent-runner from {}: {reason}. The agent estimated {} line(s); \
-             related to that change: {}.",
-            target.key, f.estimated_lines, f.related
+             related to that change: {}.\n\n{AGENT_WRITTEN}\n\n{}\n>\n{}",
+            target.key,
+            f.estimated_lines,
+            f.related,
+            quote(&title),
+            quote(&outbound(run, &f.why)),
         ),
     }
+}
+
+/// A title for de-duplication: lowercase, whitespace collapsed.
+pub fn normalized_title(title: &str) -> String {
+    title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// `text` as a Markdown block quote.
+fn quote(text: &str) -> String {
+    text.lines()
+        .map(|l| format!("> {l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Agent text bound for Tracker: redacted, invisible formatting characters and control
@@ -185,12 +229,28 @@ pub fn outbound(run: &Run, text: &str) -> String {
     run.redact_text(text)
         .chars()
         .map(|c| {
-            let invisible = matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}');
-            if invisible || (c.is_control() && c != '\n' && c != '\t') {
+            if is_invisible(c) || (c.is_control() && c != '\n' && c != '\t') {
                 '\u{FFFD}'
             } else {
                 c
             }
         })
         .collect()
+}
+
+/// Format characters that change how text reads without being seen: zero-width characters,
+/// bidirectional controls, line and paragraph separators, the soft hyphen and the tag block.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
 }

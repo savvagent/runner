@@ -161,34 +161,14 @@ fn prepare_worktree(
 ) -> Result<GateRun, PrepareError> {
     exec.prepare_workspace(req.worktree)?;
 
-    // One budget for all of bootstrap, so a long command list can't hold the slot for
-    // `len` times the gate timeout.
-    let budget = Duration::from_secs(u64::from(config.gate.quick_timeout_minutes) * 60);
-    let deadline = Instant::now() + budget;
-    for (index, command) in config.bootstrap.iter().enumerate() {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(PrepareError::Bootstrap {
-                index,
-                status: format!(
-                    "not started: bootstrap used its {} minute budget",
-                    config.gate.quick_timeout_minutes
-                ),
-            });
-        }
-        let out = exec.run(&req.command.shell(req.worktree, left, command, &[]))?;
-        req.run
-            .write_gate_output(&format!("bootstrap-{index}"), &output_log(&out))?;
-        if out.status == ExecStatus::Exited(SANDBOX_FAILED) {
-            return Err(PrepareError::SandboxStart);
-        }
-        if !out.status.success() {
-            return Err(PrepareError::Bootstrap {
-                index,
-                status: status_text(out.status),
-            });
-        }
-    }
+    run_bootstrap(
+        exec,
+        req.worktree,
+        config,
+        req.command,
+        req.run,
+        "bootstrap",
+    )?;
 
     let baseline = run_quick_gate(exec, req.worktree, config, req.command)?;
     req.run.write_gate_output("baseline-quick", &baseline.log)?;
@@ -206,6 +186,46 @@ fn prepare_worktree(
         });
     }
     Ok(baseline)
+}
+
+/// Runs `config.bootstrap` in `worktree` through the sandbox, in order, stopping at the first
+/// command that fails. The tree must already be the slot's. Each command's output is stored as
+/// `<log_prefix>-<index>`. All of bootstrap shares one budget, `gate.quick_timeout_minutes`, so a
+/// long command list can't hold the slot for `len` times the gate timeout.
+pub fn run_bootstrap(
+    exec: &Executor,
+    worktree: &Path,
+    config: &RunnerConfig,
+    command: &SandboxCommand,
+    run: &Run,
+    log_prefix: &str,
+) -> Result<(), PrepareError> {
+    let budget = Duration::from_secs(u64::from(config.gate.quick_timeout_minutes) * 60);
+    let deadline = Instant::now() + budget;
+    for (index, line) in config.bootstrap.iter().enumerate() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(PrepareError::Bootstrap {
+                index,
+                status: format!(
+                    "not started: bootstrap used its {} minute budget",
+                    config.gate.quick_timeout_minutes
+                ),
+            });
+        }
+        let out = exec.run(&command.shell(worktree, left, line, &[]))?;
+        run.write_gate_output(&format!("{log_prefix}-{index}"), &output_log(&out))?;
+        if out.status == ExecStatus::Exited(SANDBOX_FAILED) {
+            return Err(PrepareError::SandboxStart);
+        }
+        if !out.status.success() {
+            return Err(PrepareError::Bootstrap {
+                index,
+                status: status_text(out.status),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// An absolute path with no `..`.

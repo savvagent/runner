@@ -110,7 +110,10 @@ pub struct ReportEscalation {
 pub enum ReportError {
     #[error("no report.json was written in the root of the working directory")]
     Missing,
-    #[error("report.json is not a regular file (a symlink, directory or special file)")]
+    #[error(
+        "report.json is not a plain file of its own (a symlink, hard link, directory or special \
+         file)"
+    )]
     NotRegular,
     #[error("report.json is larger than {MAX_REPORT_BYTES} bytes")]
     TooLarge,
@@ -182,6 +185,11 @@ pub fn read_report(root: &Path) -> Result<Vec<u8>, ReportError> {
     })?;
     let stat = rustix::fs::fstat(&fd).map_err(unreadable)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(ReportError::NotRegular);
+    }
+    // The tree was reclaimed, so a report the agent wrote is the runner's with one link; a hard
+    // link to some other file (or one the reclaim skipped) is refused.
+    if stat.st_nlink != 1 || stat.st_uid != rustix::process::geteuid().as_raw() {
         return Err(ReportError::NotRegular);
     }
     let mut bytes = Vec::new();

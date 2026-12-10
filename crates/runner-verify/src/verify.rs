@@ -22,8 +22,8 @@ use crate::report::{Evidence, FollowUp, Report, ReportError, parse_report, read_
 use crate::sandbox::{GateSandbox, status_text};
 use crate::tree::{Diff, VerifyTree};
 use crate::triage::{
-    FileTarget, check_escalation, do_now, escalation_request, follow_up_issue,
-    spec_ambiguous_request,
+    FileTarget, MAX_FILED_FOLLOW_UPS, check_escalation, do_now, escalation_request,
+    follow_up_issue, normalized_title, spec_ambiguous_request,
 };
 
 /// The issue a job works on, as verify needs it. Check ids come from the claim's bundle.
@@ -37,6 +37,40 @@ pub struct IssueRef {
     pub parent_epic: Option<String>,
     /// The ids of its acceptance checks.
     pub checks: Vec<String>,
+}
+
+impl IssueRef {
+    /// Checks what goes into the runner's own text (commit messages, notes, the agent's resume
+    /// instructions) unquoted: the key is `PROJECT-123` and every check id is
+    /// [`is_check_id`](crate::report::is_check_id), the same rule a report's ids follow.
+    pub fn validate(&self) -> Result<(), VerifyError> {
+        let key_ok = self.key.split_once('-').is_some_and(|(project, number)| {
+            !project.is_empty()
+                && project.len() <= 16
+                && project.starts_with(|c: char| c.is_ascii_uppercase())
+                && project
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                && !number.is_empty()
+                && number.len() <= 12
+                && number.bytes().all(|b| b.is_ascii_digit())
+        });
+        if !key_ok {
+            return Err(VerifyError::Invalid(
+                "the issue key is not PROJECT-123".to_owned(),
+            ));
+        }
+        if let Some(i) = self
+            .checks
+            .iter()
+            .position(|id| !crate::report::is_check_id(id))
+        {
+            return Err(VerifyError::Invalid(format!(
+                "acceptance check {i} has an id the runner can't use (1 to 64 of A-Z a-z 0-9 _ . -)"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Everything one verify pass works with.
@@ -108,13 +142,15 @@ pub enum Verdict {
     /// Resume the same session with `message` (built with `resume_message`). Phase `working`;
     /// the tree is the slot's.
     Resume { message: String, note: VerifyNote },
-    /// Send `escalation` (`escalate_issue`), then fail the job `kind`. Phase `escalated`.
+    /// Send `escalation` (`escalate_issue`), then fail the job `kind`. Phase `escalated`; the
+    /// tree is the runner's.
     Escalate {
         escalation: Escalation,
         kind: FailureKind,
         note: VerifyNote,
     },
     /// Fail the job `kind`. Phase `failed` (or `escalated`, when the supervisor ended the run).
+    /// The tree is the runner's.
     Fail { kind: FailureKind, note: VerifyNote },
 }
 
@@ -140,6 +176,9 @@ pub struct Verifier {
     /// Follow-up titles already handled (done, in progress or queued to file).
     seen: BTreeSet<String>,
     to_file: Vec<NewIssue>,
+    /// Follow-ups queued to file so far, and those dropped past the cap.
+    filed: usize,
+    dropped_follow_ups: usize,
 }
 
 /// What evidence commands proved, by name.
@@ -153,6 +192,7 @@ impl Verifier {
     /// Verifies the agent's work after it exited (the supervisor's `Outcome::Exited`), and
     /// decides what happens next. Errors are the runner's own failures (RUN-11: `TOOL_ERROR`).
     pub fn verify(&mut self, cx: &mut VerifyContext<'_>) -> Result<Verdict, VerifyError> {
+        cx.issue.validate()?;
         self.pass += 1;
         if cx.run.summary()?.current != Phase::Verifying {
             cx.run.set_phase(Phase::Verifying, cx.now)?;
@@ -163,10 +203,10 @@ impl Verifier {
             ScopeCheck::Clean => {}
             ScopeCheck::Reverted { rules, paths, .. } => {
                 let instruction = format!(
-                    "The runner reverted your changes to the files listed below, because they \
-                     broke this repository's scope rules:\n\n- {}\n\nDon't change them again: a \
-                     second out-of-scope change ends the run. Finish within scope, then write \
-                     report.json again.",
+                    "The runner reverted your changes to the files in the block below, because \
+                     they broke these scope rules of this repository:\n\n- {}\n\nDon't change \
+                     them again: a second out-of-scope change ends the run. Finish within scope, \
+                     then write report.json again.",
                     rules.join("\n- ")
                 );
                 return self.resume(
@@ -178,11 +218,8 @@ impl Verifier {
                 );
             }
             ScopeCheck::Escalated { note: why } => {
-                record(cx, "scope_escalated", why.as_str())?;
-                return Ok(Verdict::Fail {
-                    kind: FailureKind::Other,
-                    note: VerifyNote(why.as_str().to_owned()),
-                });
+                // The supervisor has already ended the run `escalated`.
+                return self.fail(cx, FailureKind::Other, VerifyNote(why.as_str().to_owned()));
             }
         }
 
@@ -199,22 +236,36 @@ impl Verifier {
         // 4. A follow-up done on the branch must stay within twice the fix allowance.
         if let Some(pending) = self.pending.take() {
             let lines = cx.tree.diff(&pending.checkpoint, &commit)?.lines();
-            let limit = 2 * u64::from(cx.config.policy.fix_allowance_lines);
+            let limit = follow_up_limit(cx.config);
             if lines > limit {
                 cx.tree.reset_to(&pending.checkpoint)?;
-                record(
-                    cx,
-                    "follow_up_reset",
-                    &format!("{lines} lines against a limit of {limit}"),
-                )?;
                 self.file(
                     cx,
                     &pending.follow_up,
                     "the agent's change for it grew past twice the fix allowance, so the branch \
                      was reset to before it",
                 );
+                // The pass that verified the checkpoint stands; of this report, only new
+                // follow-ups are kept (filed). An escalation in it is dropped with the change.
+                let mut dropped_escalation = false;
+                if let Ok(report) = &report {
+                    for f in &report.follow_ups {
+                        if !self.seen.contains(&normalized_title(&f.title)) {
+                            self.file(cx, f, "the agent proposed it as a follow-up");
+                        }
+                    }
+                    dropped_escalation = report.escalation.is_some();
+                }
+                record(
+                    cx,
+                    "follow_up_reset",
+                    &format!(
+                        "{lines} lines against a limit of {limit}; escalation dropped: \
+                         {dropped_escalation}"
+                    ),
+                )?;
                 let mut delivery = pending.delivery;
-                delivery.follow_ups = std::mem::take(&mut self.to_file);
+                delivery.follow_ups = self.take_follow_ups();
                 return Ok(Verdict::Deliver(delivery));
             }
         }
@@ -275,8 +326,23 @@ impl Verifier {
             };
         }
 
-        // 6. The quick gate and the named evidence commands, in the slot's sandbox.
-        let (gate, commands) = self.run_sandboxed(cx, &report, &commit)?;
+        // 6. Bootstrap again (step 3 removed what it installed), then the quick gate and the
+        // named evidence commands, in the slot's sandbox.
+        let (gate, commands) = match self.run_sandboxed(cx, &report, &commit)? {
+            Sandboxed::Ran(gate, commands) => (gate, commands),
+            Sandboxed::BootstrapFailed(why) => {
+                return self.retry(
+                    cx,
+                    RetryReason::GateFailed,
+                    format!(
+                        "With your change, this repository's bootstrap no longer succeeds: \
+                         {why}. Fix it so bootstrap and the quick gate pass."
+                    ),
+                    FailureKind::GateFailed,
+                    note("bootstrap failed with the agent's change; retrying"),
+                );
+            }
+        };
         cx.run
             .write_gate_output(&format!("verify-{}", self.pass), &gate.log)?;
         let blame = attribute(cx.baseline, &gate);
@@ -294,7 +360,8 @@ impl Verifier {
         }
 
         // 7. Runnable guardrails beyond scope: the diff size limit.
-        let diff = cx.tree.diff(cx.tree.base().to_owned().as_str(), &commit)?;
+        let base = cx.tree.base().to_owned();
+        let diff = cx.tree.diff(&base, &commit)?;
         if let Some(max) = cx.config.policy.max_diff_lines {
             let lines = diff.lines();
             if lines > u64::from(max) {
@@ -343,7 +410,7 @@ impl Verifier {
         // 9. Follow-ups: one small related one at a time is done now; the rest are filed.
         let mut now: Option<FollowUp> = None;
         for f in &report.follow_ups {
-            if !self.seen.insert(f.title.clone()) {
+            if !self.seen.insert(normalized_title(&f.title)) {
                 continue;
             }
             if now.is_none() && do_now(f, cx.config.policy.fix_allowance_lines) {
@@ -353,35 +420,40 @@ impl Verifier {
             }
         }
         if let Some(f) = now {
-            if cx.supervisor.ledger_mut().take_resume().is_ok() {
-                cx.handoff.hand_over(cx.root)?;
-                cx.run.set_phase(Phase::Working, cx.now)?;
+            let instruction = format!(
+                "Everything else verified. Do the follow-up below now, on this branch: it is \
+                 related and small, so it is in scope. It may change at most {} lines; past that \
+                 the runner undoes it and files it instead. Then write report.json again.",
+                follow_up_limit(cx.config)
+            );
+            let resumed = self.try_resume(
+                cx,
+                &instruction,
+                &format!("{}\n\n{}", f.title, f.why),
+                note("resumed the agent to do a small related follow-up on the branch"),
+            )?;
+            if let Some(verdict) = resumed {
                 self.pending = Some(Pending {
-                    follow_up: f.clone(),
+                    follow_up: f,
                     checkpoint: commit,
                     delivery,
                 });
-                let instruction = format!(
-                    "Everything else verified. Do the follow-up below now, on this branch: it is \
-                     related and small, so it is in scope. It may change at most {} lines; past \
-                     that the runner undoes it and files it instead. Then write report.json again.",
-                    2 * cx.config.policy.fix_allowance_lines
-                );
-                let message = resume_message(
-                    &instruction,
-                    &format!("{}\n\n{}", f.title, f.why),
-                    cx.config.budget.retry_context_bytes as usize,
-                );
-                record(cx, "resume", "follow-up")?;
-                return Ok(Verdict::Resume {
-                    message,
-                    note: note("resumed the agent to do a small related follow-up on the branch"),
-                });
+                return Ok(verdict);
             }
             self.file(cx, &f, "no resume was left to do it on the branch");
         }
         let mut delivery = delivery;
-        delivery.follow_ups = std::mem::take(&mut self.to_file);
+        delivery.follow_ups = self.take_follow_ups();
+        if self.dropped_follow_ups > 0 {
+            record(
+                cx,
+                "follow_ups_dropped",
+                &format!(
+                    "{} past the cap of {MAX_FILED_FOLLOW_UPS}",
+                    self.dropped_follow_ups
+                ),
+            )?;
+        }
         record(cx, "verified", &commit)?;
         Ok(Verdict::Deliver(delivery))
     }
@@ -391,29 +463,32 @@ impl Verifier {
         &mut self,
         cx: &mut VerifyContext<'_>,
     ) -> Result<Result<Report, ReportError>, VerifyError> {
-        let parsed = match read_report(cx.root) {
+        let read = read_report(cx.root);
+        // Removed whatever happens next, so it is never committed.
+        let removed = crate::report::remove_report(cx.root).map_err(|source| VerifyError::Io {
+            action: "remove report.json",
+            source,
+        });
+        let parsed = match read {
             Ok(bytes) => {
                 cx.run.write_report(&bytes)?;
                 parse_report(&bytes)
             }
             Err(err) => Err(err),
         };
-        crate::report::remove_report(cx.root).map_err(|source| VerifyError::Io {
-            action: "remove report.json",
-            source,
-        })?;
+        removed?;
         Ok(parsed)
     }
 
-    /// Hands the tree to the slot, runs the gate (and, when it has no new failures, the
-    /// evidence commands the report names), takes the tree back and resets it to `commit`, so
-    /// nothing a gate wrote reaches what is delivered.
+    /// Hands the tree to the slot, runs bootstrap and the gate (and, when it has no new
+    /// failures, the evidence commands the report names), takes the tree back and resets it to
+    /// `commit`, so nothing they wrote reaches what is delivered.
     fn run_sandboxed(
         &mut self,
         cx: &mut VerifyContext<'_>,
         report: &Report,
         commit: &str,
-    ) -> Result<(GateRun, CommandResults), VerifyError> {
+    ) -> Result<Sandboxed, VerifyError> {
         cx.handoff.hand_over(cx.root)?;
         let ran = self.gate_and_commands(cx, report);
         let reclaimed = cx.handoff.reclaim(cx.root);
@@ -427,11 +502,15 @@ impl Verifier {
         &mut self,
         cx: &mut VerifyContext<'_>,
         report: &Report,
-    ) -> Result<(GateRun, CommandResults), VerifyError> {
+    ) -> Result<Sandboxed, VerifyError> {
+        let prefix = format!("verify-{}-bootstrap", self.pass);
+        if let Some(why) = cx.sandbox.bootstrap(cx.root, cx.config, cx.run, &prefix)? {
+            return Ok(Sandboxed::BootstrapFailed(why));
+        }
         let gate = cx.sandbox.quick_gate(cx.root, cx.config)?;
         let mut commands = CommandResults::new();
         if !attribute(cx.baseline, &gate).job.is_empty() {
-            return Ok((gate, commands));
+            return Ok(Sandboxed::Ran(gate, commands));
         }
         let timeout = Duration::from_secs(u64::from(cx.config.gate.quick_timeout_minutes) * 60);
         for entry in &report.acceptance {
@@ -457,7 +536,7 @@ impl Verifier {
             )?;
             commands.insert(name.clone(), run.status.success());
         }
-        Ok((gate, commands))
+        Ok(Sandboxed::Ran(gate, commands))
     }
 
     fn check_evidence(
@@ -580,16 +659,19 @@ impl Verifier {
         self.evidence_send_backs += 1;
         let ids: Vec<&str> = unverified.iter().map(|(id, _)| id.as_str()).collect();
         record(cx, "unverified_checks", &ids.join(", "))?;
-        if self.evidence_send_backs >= 2 {
+        let escalate = |cx: &mut VerifyContext<'_>, why: &str| -> Result<Verdict, VerifyError> {
             cx.run.set_phase(Phase::Escalated, cx.now)?;
-            return Ok(Verdict::Escalate {
+            Ok(Verdict::Escalate {
                 escalation: spec_ambiguous_request(&cx.issue.key, unverified),
                 kind: FailureKind::SpecAmbiguous,
                 note: note(format!(
-                    "no verifiable evidence for {} after a send-back; asked a person",
+                    "no verifiable evidence for {} {why}; asked a person",
                     ids.join(", ")
                 )),
-            });
+            })
+        };
+        if self.evidence_send_backs >= 2 {
+            return escalate(cx, "after a send-back");
         }
         let lines: Vec<String> = unverified
             .iter()
@@ -605,21 +687,30 @@ impl Verifier {
              report.json again.",
             lines.join("\n")
         );
-        self.resume(
-            cx,
-            &instruction,
-            "",
-            FailureKind::SpecAmbiguous,
-            note(format!(
-                "no verifiable evidence for {}; resumed the agent once",
-                ids.join(", ")
-            )),
-        )
+        let why = note(format!(
+            "no verifiable evidence for {}; resumed the agent once",
+            ids.join(", ")
+        ));
+        match self.try_resume(cx, &instruction, "", why)? {
+            Some(verdict) => Ok(verdict),
+            // No resume left to send it back: a person decides now.
+            None => escalate(cx, "and no resume left to send the agent back"),
+        }
     }
 
-    /// Queues a follow-up to file.
+    /// The follow-ups queued to file, for a delivery.
+    fn take_follow_ups(&mut self) -> Vec<NewIssue> {
+        std::mem::take(&mut self.to_file)
+    }
+
+    /// Queues a follow-up to file, up to [`MAX_FILED_FOLLOW_UPS`] per job.
     fn file(&mut self, cx: &VerifyContext<'_>, f: &FollowUp, reason: &str) {
-        self.seen.insert(f.title.clone());
+        self.seen.insert(normalized_title(&f.title));
+        if self.filed >= MAX_FILED_FOLLOW_UPS {
+            self.dropped_follow_ups += 1;
+            return;
+        }
+        self.filed += 1;
         let target = FileTarget {
             key: cx.issue.key.clone(),
             repo: cx.issue.repo.clone(),
@@ -639,27 +730,43 @@ impl Verifier {
         exhausted_kind: FailureKind,
         why: VerifyNote,
     ) -> Result<Verdict, VerifyError> {
-        if cx.supervisor.ledger_mut().take_resume().is_err() {
-            return self.fail(
+        match self.try_resume(cx, instruction, details, why)? {
+            Some(verdict) => Ok(verdict),
+            None => self.fail(
                 cx,
                 exhausted_kind,
                 note(format!(
                     "resumes exhausted ({} allowed)",
                     cx.config.policy.max_resumes
                 )),
-            );
+            ),
+        }
+    }
+
+    /// A resume, when the ledger has one left; `None` (and nothing changed) when it doesn't.
+    /// Order, shared with [`Self::retry`]: charge the ledger, hand the tree to the slot, write
+    /// the phase, record. On an error the tree is the runner's unless the hand-over succeeded.
+    fn try_resume(
+        &mut self,
+        cx: &mut VerifyContext<'_>,
+        instruction: &str,
+        details: &str,
+        why: VerifyNote,
+    ) -> Result<Option<Verdict>, VerifyError> {
+        if cx.supervisor.ledger_mut().take_resume().is_err() {
+            return Ok(None);
         }
         cx.handoff.hand_over(cx.root)?;
         cx.run.set_phase(Phase::Working, cx.now)?;
         record(cx, "resume", why.as_str())?;
-        Ok(Verdict::Resume {
+        Ok(Some(Verdict::Resume {
             message: resume_message(
                 instruction,
                 details,
                 cx.config.budget.retry_context_bytes as usize,
             ),
             note: why,
-        })
+        }))
     }
 
     /// A retry from the ledger: phase `retrying n`, tree handed to the slot. Out of retries:
@@ -682,8 +789,8 @@ impl Verifier {
                 )),
             );
         };
-        cx.run.set_phase(Phase::Retrying { attempt: n }, cx.now)?;
         cx.handoff.hand_over(cx.root)?;
+        cx.run.set_phase(Phase::Retrying { attempt: n }, cx.now)?;
         record(cx, "retry", why.as_str())?;
         Ok(Verdict::Retry {
             context: RetryContext {
@@ -707,6 +814,19 @@ impl Verifier {
         record(cx, "fail", why.as_str())?;
         Ok(Verdict::Fail { kind, note: why })
     }
+}
+
+/// What the sandboxed part of a verify pass found.
+enum Sandboxed {
+    /// A bootstrap command failed with the agent's change.
+    BootstrapFailed(String),
+    /// The gate ran, and the evidence commands when it had no new failures.
+    Ran(GateRun, CommandResults),
+}
+
+/// The most lines a follow-up done on the branch may change: twice the fix allowance.
+fn follow_up_limit(config: &RunnerConfig) -> u64 {
+    u64::from(config.policy.fix_allowance_lines).saturating_mul(2)
 }
 
 /// Appends a `{"kind": "verify", ...}` record to the run's events.
