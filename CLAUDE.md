@@ -29,13 +29,18 @@ Savvagent only over the public MCP endpoint.
   `chore(workspace): bootstrap the cargo workspace (RUN-2)`
 - PR body must contain: `Refs <issue>` as its first line. Never a closing keyword: Tracker closes
   the issue through `close_issue`.
-- merge: `gh pr merge <pr> --repo savvagent/runner --squash --delete-branch`. Agents may merge
-  their own PR once CI is green on the head and the review loop is done.
+- author: commits and squash merges carry the owner's project address, `rob@savvagent.com`. Set
+  it once in the main checkout (`git -C <main checkout> config user.email rob@savvagent.com`;
+  worktrees share it) and pass it on every merge.
+- merge: `gh pr merge <pr> --repo savvagent/runner --squash --delete-branch --author-email
+  rob@savvagent.com`. Agents may merge their own PR once CI is green on the head and the review
+  loop is done.
 - after merge: `git branch -D <branch>`
 
 ### Worktree
-- path: `/home/robhicks/dev/runner.worktrees/<branch>`
-- create: `git -C /home/robhicks/dev/runner worktree add <worktree> -b <branch> origin/main`
+Paths are relative to the main checkout (the directory holding this repo's primary clone).
+- path: `../runner.worktrees/<branch>`
+- create: `git -C <main checkout> worktree add ../runner.worktrees/<branch> -b <branch> origin/main`
 - bootstrap: none
 - teardown: none
 
@@ -87,7 +92,7 @@ After merge: record evidence on each acceptance check (at least one `merge_sha`)
 - none for code changes. Repo settings, secrets and branch protection are human-only (below).
 
 ### Human-only
-Hand these to Rob Hicks with the exact command or statement; never perform them:
+Hand these to the repo owner with the exact command or statement; never perform them:
 - creating secrets, API keys or tokens
 - changing GitHub repo settings or branch protection
 - publishing releases or crates
