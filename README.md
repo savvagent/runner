@@ -316,8 +316,10 @@ pull request as the final check. A gate that exits 0 without a usable JUnit file
 4. The PR is opened, or the branch's open PR updated, through `gh api`: the title and body (which
    carry the issue's and the agent's words) go as JSON on stdin, never as arguments; the GitHub
    token reaches gh only as `GH_TOKEN` in an environment built from nothing. The body starts
-   `Refs <issue>`; agent text sits in a fenced block with `#`, `@` and `://` defanged, so it
-   can't close, link or mention anything.
+   `Refs <issue>`; agent text sits in a fenced block with `#`, `@`, `://` and `GH-<n>` defanged,
+   so it can't close, link or mention anything. Only an open PR from the repository's own branch
+   into the trunk is adopted. gh and git run with a fixed system `PATH`, and the GitHub token is
+   registered with the run store's redactor when the client is built.
 5. `gate.full` runs on the pushed commit in the sandbox. Red sends the job back to the agent
    (charged as a retry); the fix is pushed to the same branch and PR. Green enters `in_review`,
    freeing the slot.
@@ -328,7 +330,9 @@ pull request as the final check. A gate that exits 0 without a usable JUnit file
    each check, the run is `done`, and the job is handed on by `handoff.after_merge`
    (`await_deploy`, or `close_issue`). Closed unmerged: the job fails `OTHER`, "PR closed by
    reviewer". With `handoff.merge = "auto"`, the runner merges only while the PR's head is the
-   gated commit. The runner never calls `confirm_merge_sha`.
+   gated commit and its base is the trunk, with its own commit message (`Refs <issue>`), never the
+   PR's text. A PR merged at any other commit gets no evidence: the runner escalates it to a
+   person and fails the job `BLOCKED_ON_HUMAN`. The runner never calls `confirm_merge_sha`.
 
 ## License
 

@@ -31,6 +31,19 @@ pub use record::DeliveryRecord;
 pub use send::send_delivery;
 pub use watch::{WatchEnd, watch_pr};
 
+/// Whether `key` is an issue key, `PROJECT-123`.
+pub(crate) fn is_issue_key(key: &str) -> bool {
+    key.split_once('-').is_some_and(|(project, number)| {
+        (1..=16).contains(&project.len())
+            && project.starts_with(|c: char| c.is_ascii_uppercase())
+            && project
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && (1..=12).contains(&number.len())
+            && number.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
 /// The runner's own failures while delivering (RUN-11 fails the job `TOOL_ERROR`). What the
 /// agent's change caused (a red gate, a secret, a refused push) is a [`DeliverStep`], not an
 /// error.

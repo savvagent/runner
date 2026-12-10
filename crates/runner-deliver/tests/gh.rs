@@ -7,6 +7,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
+use savvagent_run_store::RunStore;
 use savvagent_runner_deliver::{Forge, GhCli, GhSettings, NewPr, PrState};
 use savvagent_runner_mcp::Secret;
 
@@ -42,15 +43,22 @@ impl FakeGh {
         self.dir.path()
     }
 
+    fn store(&self) -> RunStore {
+        RunStore::open(self.path().join("runs"))
+    }
+
     fn cli(&self, author: Option<&str>) -> GhCli {
-        GhCli::new(GhSettings {
-            program: self.path().join("gh"),
-            repo: "acme/widgets".to_owned(),
-            host: "github.com".to_owned(),
-            token: Secret::new(TOKEN.to_owned()),
-            config_dir: self.path().join("config"),
-            merge_author_email: author.map(str::to_owned),
-        })
+        GhCli::new(
+            GhSettings {
+                program: self.path().join("gh"),
+                repo: "acme/widgets".to_owned(),
+                host: "github.com".to_owned(),
+                token: Secret::new(TOKEN.to_owned()),
+                config_dir: self.path().join("config"),
+                merge_author_email: author.map(str::to_owned),
+            },
+            &self.store(),
+        )
         .unwrap()
     }
 
@@ -74,7 +82,8 @@ fn pull(state: &str, merged: bool) -> serde_json::Value {
         "state": state,
         "merged": merged,
         "merge_commit_sha": if merged { Some(MERGE) } else { None },
-        "head": { "sha": HEAD },
+        "head": { "sha": HEAD, "repo": { "full_name": "acme/widgets" } },
+        "base": { "ref": "main" },
     })
 }
 
@@ -168,8 +177,11 @@ fn pr_states_are_read() {
 #[test]
 fn an_existing_pr_is_found_by_branch() {
     let gh = FakeGh::new();
-    gh.answer(serde_json::json!([pull("open", false)]));
-    let found = gh.cli(None).find_pr("feat/RUN-9-thing").unwrap();
+    let mut other_base = pull("open", false);
+    other_base["number"] = 6.into();
+    other_base["base"]["ref"] = "release/1".into();
+    gh.answer(serde_json::json!([other_base, pull("open", false)]));
+    let found = gh.cli(None).find_pr("feat/RUN-9-thing", "main").unwrap();
     assert_eq!(found.map(|p| p.number), Some(7));
     assert_eq!(
         gh.argv(),
@@ -185,8 +197,11 @@ fn an_existing_pr_is_found_by_branch() {
         ]
     );
     gh.answer(serde_json::json!([]));
-    assert_eq!(gh.cli(None).find_pr("feat/RUN-9-thing").unwrap(), None);
-    assert!(gh.cli(None).find_pr("--exec=x").is_err());
+    assert_eq!(
+        gh.cli(None).find_pr("feat/RUN-9-thing", "main").unwrap(),
+        None
+    );
+    assert!(gh.cli(None).find_pr("--exec=x", "main").is_err());
 }
 
 #[test]
@@ -212,7 +227,9 @@ fn a_body_update_goes_on_stdin() {
 #[test]
 fn an_auto_merge_names_the_head_it_was_gated_on() {
     let gh = FakeGh::new();
-    gh.cli(Some("rob@example.com")).merge(7, HEAD).unwrap();
+    gh.cli(Some("rob@example.com"))
+        .merge(7, HEAD, "RUN-9")
+        .unwrap();
     assert_eq!(
         gh.argv(),
         [
@@ -225,11 +242,16 @@ fn an_auto_merge_names_the_head_it_was_gated_on() {
             "--delete-branch",
             "--match-head-commit",
             HEAD,
+            "--subject",
+            "RUN-9: merge the runner's delivery (PR 7)",
+            "--body",
+            "Refs RUN-9",
             "--author-email",
             "rob@example.com"
         ]
     );
-    assert!(gh.cli(None).merge(7, "HEAD").is_err());
+    assert!(gh.cli(None).merge(7, "HEAD", "RUN-9").is_err());
+    assert!(gh.cli(None).merge(7, HEAD, "x; y").is_err());
 }
 
 #[test]
@@ -253,9 +275,33 @@ fn settings_are_checked() {
         merge_author_email: email.map(str::to_owned),
     };
     let gh_path = gh.path().join("gh");
-    assert!(GhCli::new(settings("acme", gh_path.clone(), None)).is_err());
-    assert!(GhCli::new(settings("acme/-x", gh_path.clone(), None)).is_err());
-    assert!(GhCli::new(settings("acme/w", PathBuf::from("gh"), None)).is_err());
-    assert!(GhCli::new(settings("acme/w", gh_path.clone(), Some("--x@y"))).is_err());
-    assert!(GhCli::new(settings("acme/w", gh_path, Some("a@b.c"))).is_ok());
+    let store = gh.store();
+    let new = |s| GhCli::new(s, &store);
+    assert!(new(settings("acme", gh_path.clone(), None)).is_err());
+    assert!(new(settings("acme/-x", gh_path.clone(), None)).is_err());
+    assert!(new(settings("acme/w", PathBuf::from("gh"), None)).is_err());
+    assert!(new(settings("acme/w", gh_path.clone(), Some("--x@y"))).is_err());
+    assert!(new(settings("acme/w", gh_path, Some("a@b.c"))).is_ok());
+}
+
+#[test]
+fn the_token_is_registered_with_the_run_store() {
+    let gh = FakeGh::new();
+    let store = gh.store();
+    let _cli = GhCli::new(
+        GhSettings {
+            program: gh.path().join("gh"),
+            repo: "acme/widgets".to_owned(),
+            host: "github.com".to_owned(),
+            token: Secret::new(TOKEN.to_owned()),
+            config_dir: gh.path().join("config"),
+            merge_author_email: None,
+        },
+        &store,
+    )
+    .unwrap();
+    let run = store
+        .create_run("job-9", "RUN-9", time::OffsetDateTime::UNIX_EPOCH)
+        .unwrap();
+    assert!(!run.redact_text(&format!("token {TOKEN}")).contains(TOKEN));
 }

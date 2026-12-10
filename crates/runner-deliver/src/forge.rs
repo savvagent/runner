@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
+use savvagent_run_store::RunStore;
 use savvagent_runner_mcp::Secret;
 use serde::Deserialize;
 
@@ -56,6 +57,8 @@ pub enum PrState {
 pub struct PrStatus {
     pub state: PrState,
     pub head_sha: String,
+    /// The branch it merges (or merged) into.
+    pub base: String,
 }
 
 /// A forge call that failed. `detail` is the tool's output, printable and trimmed; redact it
@@ -77,14 +80,16 @@ fn forge_error(action: &'static str, detail: impl Into<String>) -> ForgeError {
 /// The forge operations delivery and the watcher need. Calls block; the watcher runs them on a
 /// blocking thread.
 pub trait Forge: Send + Sync {
-    /// The open PR from `head` (a branch of the same repository), if there is one.
-    fn find_pr(&self, head: &str) -> Result<Option<PrRef>, ForgeError>;
+    /// The open PR from `head` (a branch of the same repository) into `base`, if there is one.
+    fn find_pr(&self, head: &str, base: &str) -> Result<Option<PrRef>, ForgeError>;
     fn open_pr(&self, pr: &NewPr) -> Result<PrRef, ForgeError>;
     /// Replaces an open PR's body (after a retry, the evidence changed).
     fn update_body(&self, number: u64, body: &str) -> Result<(), ForgeError>;
     fn pr_status(&self, number: u64) -> Result<PrStatus, ForgeError>;
-    /// Merges the PR (`merge = auto`), only if its head is still `head_sha`.
-    fn merge(&self, number: u64, head_sha: &str) -> Result<(), ForgeError>;
+    /// Merges the PR (`merge = auto`) for issue `key`, only if its head is still `head_sha`. The
+    /// squash commit's message is the runner's own (`<key>: ...`, `Refs <key>`), never the PR's
+    /// title or body, so no agent text reaches the trunk's history.
+    fn merge(&self, number: u64, head_sha: &str, key: &str) -> Result<(), ForgeError>;
 }
 
 /// The real [`Forge`]: the `gh` CLI.
@@ -116,8 +121,8 @@ pub struct GhSettings {
     pub repo: String,
     /// The forge host, `github.com` by default.
     pub host: String,
-    /// The token gh acts with; passed only as `GH_TOKEN`. Register it with the run store's
-    /// redactor too.
+    /// The token gh acts with; passed only as `GH_TOKEN`, and registered with the run store's
+    /// redactor by [`GhCli::new`].
     pub token: Secret,
     /// A directory only the runner can read, used as gh's configuration directory.
     pub config_dir: PathBuf,
@@ -126,7 +131,15 @@ pub struct GhSettings {
 }
 
 impl GhCli {
-    pub fn new(settings: GhSettings) -> Result<Self, ForgeError> {
+    /// Registers the token with `store`'s redactor (every run's record is redacted of it), then
+    /// checks the settings.
+    pub fn new(settings: GhSettings, store: &RunStore) -> Result<Self, ForgeError> {
+        if !store.register_secret(settings.token.expose()) {
+            return Err(forge_error(
+                "gh settings",
+                "the token is too short to be one",
+            ));
+        }
         let name_ok = |s: &str| {
             !s.is_empty()
                 && s.len() <= 100
@@ -188,12 +201,14 @@ impl GhCli {
         // Not in any repository: `gh pr merge --delete-branch` would otherwise act on a local
         // checkout it found in the working directory.
         cmd.current_dir(&self.config_dir).env_clear();
-        for name in ["PATH", "LANG", "LC_ALL", "TZ"] {
+        for name in ["LANG", "LC_ALL", "TZ"] {
             if let Some(value) = std::env::var_os(name) {
                 cmd.env(name, value);
             }
         }
-        cmd.env("GH_TOKEN", self.token.expose())
+        // A fixed PATH: gh runs git itself, with the token in its environment.
+        cmd.env("PATH", crate::git::SAFE_PATH)
+            .env("GH_TOKEN", self.token.expose())
             .env("GH_HOST", &self.host)
             .env("GH_CONFIG_DIR", &self.config_dir)
             .env("GH_PROMPT_DISABLED", "1")
@@ -247,11 +262,25 @@ struct PullOut {
     #[serde(default)]
     merge_commit_sha: Option<String>,
     head: HeadOut,
+    base: BaseOut,
 }
 
 #[derive(Deserialize)]
 struct HeadOut {
     sha: String,
+    #[serde(default)]
+    repo: Option<RepoOut>,
+}
+
+#[derive(Deserialize)]
+struct BaseOut {
+    #[serde(rename = "ref")]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct RepoOut {
+    full_name: String,
 }
 
 fn pr_ref(action: &'static str, pull: &PullOut) -> Result<PrRef, ForgeError> {
@@ -268,9 +297,20 @@ fn pr_ref(action: &'static str, pull: &PullOut) -> Result<PrRef, ForgeError> {
     })
 }
 
+impl GhCli {
+    /// Whether the PR's head branch is in this repository (a fork's PR never is the runner's).
+    fn same_repo(&self, pull: &PullOut) -> bool {
+        pull.head
+            .repo
+            .as_ref()
+            .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&self.repo))
+    }
+}
+
 impl Forge for GhCli {
-    fn find_pr(&self, head: &str) -> Result<Option<PrRef>, ForgeError> {
+    fn find_pr(&self, head: &str, base: &str) -> Result<Option<PrRef>, ForgeError> {
         savvagent_runner_prepare::validate_branch_name(head)
+            .and_then(|()| savvagent_runner_prepare::validate_branch_name(base))
             .map_err(|err| forge_error("find the PR", err.to_string()))?;
         let owner = self.repo.split_once('/').map_or("", |(o, _)| o);
         let path = format!("repos/{}/pulls", self.repo);
@@ -289,7 +329,12 @@ impl Forge for GhCli {
             ],
             None,
         )?;
-        pulls.first().map(|p| pr_ref("find the PR", p)).transpose()
+        // Only a PR from this repository's branch into `base` is the runner's to adopt.
+        pulls
+            .iter()
+            .find(|p| p.base.name == base && self.same_repo(p))
+            .map(|p| pr_ref("find the PR", p))
+            .transpose()
     }
 
     fn open_pr(&self, pr: &NewPr) -> Result<PrRef, ForgeError> {
@@ -328,6 +373,12 @@ impl Forge for GhCli {
                 "the PR's head is not a commit id",
             ));
         }
+        if !self.same_repo(&pull) {
+            return Err(forge_error(
+                "read the PR",
+                "the PR's head is in another repository",
+            ));
+        }
         let state = match (pull.state.as_str(), pull.merged) {
             (_, true) => {
                 let sha = pull.merge_commit_sha.unwrap_or_default();
@@ -346,17 +397,26 @@ impl Forge for GhCli {
         Ok(PrStatus {
             state,
             head_sha: pull.head.sha,
+            base: pull.base.name,
         })
     }
 
-    fn merge(&self, number: u64, head_sha: &str) -> Result<(), ForgeError> {
+    fn merge(&self, number: u64, head_sha: &str, key: &str) -> Result<(), ForgeError> {
         if !is_full_sha(head_sha) {
             return Err(forge_error(
                 "merge the PR",
                 "the head must be a full commit id",
             ));
         }
+        if !crate::is_issue_key(key) {
+            return Err(forge_error(
+                "merge the PR",
+                "the issue key is not PROJECT-123",
+            ));
+        }
         let number = number.to_string();
+        let subject = format!("{key}: merge the runner's delivery (PR {number})");
+        let body = format!("Refs {key}");
         let mut args = vec![
             "pr",
             "merge",
@@ -367,6 +427,10 @@ impl Forge for GhCli {
             "--delete-branch",
             "--match-head-commit",
             head_sha,
+            "--subject",
+            subject.as_str(),
+            "--body",
+            body.as_str(),
         ];
         if let Some(email) = &self.merge_author_email {
             args.extend(["--author-email", email.as_str()]);

@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use savvagent_run_store::{Phase, Run};
 use savvagent_runner_config::{AfterMerge, MergeMode, RunnerConfig};
-use savvagent_runner_mcp::tower::{Evidence, EvidenceKind};
+use savvagent_runner_mcp::tower::{Escalation, EscalationKind, Evidence, EvidenceKind};
 use savvagent_runner_mcp::{
     DispatchError, Dispatcher, FailureKind, HandOff, LostSignal, Resolution,
 };
-use savvagent_runner_verify::triage::outbound;
+use savvagent_runner_verify::triage::{Prefixes, outbound};
 use time::OffsetDateTime;
 
 use crate::DeliverError;
@@ -32,6 +32,10 @@ pub enum WatchEnd {
     Closed,
     /// The claim was lost while in review; phase `failed`. Nothing more is sent for the job.
     Lost,
+    /// Merged at a commit the full gate never passed on (or into another branch): no evidence
+    /// is recorded, a person is asked to check it, and the job fails `BLOCKED_ON_HUMAN`. Phase
+    /// `escalated`.
+    MergedUngated { merge_sha: String },
 }
 
 /// Watches `job`'s PR (from `delivery.json`) until it ends. `lost` is the claim's signal from
@@ -96,6 +100,12 @@ pub async fn watch_pr(
             }
         };
         match status.state {
+            PrState::Merged { merge_sha }
+                if status.head_sha != gated || !on_trunk(&record, &status) =>
+            {
+                return merged_ungated(dispatcher, job, run, config, &record, merge_sha, &now)
+                    .await;
+            }
             PrState::Merged { merge_sha } => {
                 record.merge_sha = Some(merge_sha.clone());
                 record.save(run)?;
@@ -124,13 +134,14 @@ pub async fn watch_pr(
                 };
             }
             PrState::Open => {
-                if status.head_sha != gated {
+                if status.head_sha != gated || !on_trunk(&record, &status) {
                     if !record.head_moved_noted {
                         api.add_issue_note(
                             &record.key,
                             &format!(
                                 "runner: {} moved off the commit the full gate passed on \
-                                 ({gated}); the runner will not merge it",
+                                 ({gated}) or its target branch; the runner will not merge it, \
+                                 and records no evidence if it is merged",
                                 pr.url
                             ),
                         )
@@ -140,7 +151,10 @@ pub async fn watch_pr(
                     }
                 } else if config.handoff.merge == MergeMode::Auto {
                     let head = gated.clone();
-                    if let Err(err) = blocking(&forge, move |f| f.merge(pr.number, &head)).await {
+                    let merge_key = record.key.clone();
+                    if let Err(err) =
+                        blocking(&forge, move |f| f.merge(pr.number, &head, &merge_key)).await
+                    {
                         tracing::warn!(job, error = %run.redact_text(&err.to_string()), "cannot merge the PR");
                         if !record.merge_failed_noted {
                             api.add_issue_note(
@@ -161,6 +175,81 @@ pub async fn watch_pr(
             }
         }
     }
+}
+
+/// Whether the PR still targets the branch it was delivered to.
+fn on_trunk(record: &DeliveryRecord, status: &PrStatus) -> bool {
+    record.trunk.is_empty() || status.base == record.trunk
+}
+
+/// The PR was merged, but not at the gated commit: nothing proves the merged code, so a person
+/// decides.
+async fn merged_ungated(
+    dispatcher: &Dispatcher,
+    job: &str,
+    run: &Run,
+    config: &RunnerConfig,
+    record: &DeliveryRecord,
+    merge_sha: String,
+    now: &impl Fn() -> OffsetDateTime,
+) -> Result<WatchEnd, DeliverError> {
+    let prefixes = Prefixes::from_config(config);
+    let url = record
+        .pr
+        .as_ref()
+        .map(|pr| pr.url.clone())
+        .unwrap_or_default();
+    dispatcher
+        .api()
+        .escalate_issue(&Escalation {
+            key: record.key.clone(),
+            reason: format!(
+                "{} Check the merged code: {url} was merged at {merge_sha}, not at the commit \
+                 the full gate passed on",
+                prefixes.action
+            ),
+            kind: EscalationKind::Action,
+            options: Vec::new(),
+            why: Some(format!(
+                "The runner's evidence is for commit {}; the PR was merged after its head or \
+                 target branch changed, so the runner recorded no evidence for the merge.",
+                record.gated.as_deref().unwrap_or("?")
+            )),
+            steps: Some(vec![
+                "Review what was merged against the issue's acceptance checks".to_owned(),
+                "Record evidence and close the issue, or reopen the work".to_owned(),
+            ]),
+            check: Some("The issue's evidence matches the merged commit".to_owned()),
+            cost: None,
+        })
+        .await?;
+    if !run.summary()?.current.is_terminal() {
+        run.set_phase(Phase::Escalated, now())?;
+    }
+    let failed = dispatcher
+        .resolve(
+            job,
+            Resolution::Fail {
+                kind: FailureKind::BlockedOnHuman,
+                error: "PR merged at a commit the full gate did not pass on".to_owned(),
+            },
+        )
+        .await;
+    match failed {
+        Ok(()) | Err(DispatchError::NotHeld(_)) => {}
+        // Tower refuses `fail_job` once it has confirmed a merge: the escalation stands, and the
+        // claim is released either way.
+        Err(DispatchError::Mcp(err)) => {
+            tracing::warn!(job, error = %err, "the ungated merge's job could not be failed");
+            dispatcher.keeper().release(job);
+            dispatcher
+                .state()
+                .remove(job)
+                .map_err(DispatchError::from)?;
+        }
+        Err(err) => return Err(err.into()),
+    }
+    Ok(WatchEnd::MergedUngated { merge_sha })
 }
 
 /// Records the merge SHA on each check, writes `done` and hands the job on.

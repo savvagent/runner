@@ -21,6 +21,9 @@ pub struct DeliveryRecord {
     pub branch: String,
     /// The commit the branch started from.
     pub base: String,
+    /// The branch the PR merges into.
+    #[serde(default)]
+    pub trunk: String,
     /// The last commit pushed (the remote branch is there).
     pub pushed: Option<String>,
     /// The PR.
@@ -61,6 +64,7 @@ impl DeliveryRecord {
             key: key.to_owned(),
             branch: branch.to_owned(),
             base: base.to_owned(),
+            trunk: String::new(),
             pushed: None,
             pr: None,
             gated: None,

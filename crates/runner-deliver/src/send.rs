@@ -53,7 +53,9 @@ pub async fn send_delivery(
         let answer = api.file_issue(issue).await?;
         let filed = &answer["filed"];
         let ours = filed["result"].as_str() == Some("created") || resumed;
-        let new_key = filed["issue"]["key"].as_str().filter(|k| is_issue_key(k));
+        let new_key = filed["issue"]["key"]
+            .as_str()
+            .filter(|k| crate::is_issue_key(k));
         if let (true, Some(new_key)) = (ours, new_key) {
             api.escalate_issue(&triage_escalation(new_key, &key, &prefixes))
                 .await?;
@@ -102,15 +104,4 @@ fn triage_escalation(new_key: &str, from: &str, prefixes: &Prefixes) -> Escalati
         check: None,
         cost: None,
     }
-}
-
-fn is_issue_key(key: &str) -> bool {
-    key.split_once('-').is_some_and(|(project, number)| {
-        (1..=16).contains(&project.len())
-            && project
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-            && (1..=12).contains(&number.len())
-            && number.bytes().all(|b| b.is_ascii_digit())
-    })
 }

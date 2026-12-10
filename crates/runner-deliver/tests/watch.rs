@@ -63,6 +63,7 @@ async fn in_review(extra: &str, follow_ups: Vec<NewIssue>) -> Watched {
         run.set_phase(phase, T0).unwrap();
     }
     let mut record = DeliveryRecord::new("RUN-9", BRANCH, GATED);
+    record.trunk = "main".to_owned();
     record.pushed = Some(GATED.to_owned());
     record.gated = Some(GATED.to_owned());
     record.pr = Some(PrRef {
@@ -138,6 +139,7 @@ fn merged() -> PrStatus {
             merge_sha: MERGE.to_owned(),
         },
         head_sha: GATED.to_owned(),
+        base: "main".to_owned(),
     }
 }
 
@@ -247,6 +249,7 @@ async fn a_pr_closed_unmerged_fails_the_job_other() {
     w.forge.answer(Ok(PrStatus {
         state: PrState::Closed,
         head_sha: GATED.to_owned(),
+        base: "main".to_owned(),
     }));
     assert_eq!(w.watch().await, WatchEnd::Closed);
     assert_eq!(
@@ -327,6 +330,7 @@ async fn a_restart_after_a_closed_pr_still_fails_the_job() {
     w.forge.answer(Ok(PrStatus {
         state: PrState::Closed,
         head_sha: GATED.to_owned(),
+        base: "main".to_owned(),
     }));
     assert_eq!(w.watch().await, WatchEnd::Closed);
     assert_eq!(
@@ -368,4 +372,49 @@ async fn a_follow_up_filed_before_a_crash_is_still_held_for_triage() {
     let record = DeliveryRecord::load(&w.run).unwrap().unwrap();
     assert!(!record.follow_up_in_flight);
     assert_eq!(record.follow_ups_filed, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_merge_at_an_ungated_head_records_no_evidence_and_asks_a_person() {
+    let w = in_review("", Vec::new()).await;
+    w.forge.answer(Ok(PrStatus {
+        state: PrState::Merged {
+            merge_sha: MERGE.to_owned(),
+        },
+        head_sha: MERGE.to_owned(),
+        base: "main".to_owned(),
+    }));
+    assert_eq!(
+        w.watch().await,
+        WatchEnd::MergedUngated {
+            merge_sha: MERGE.to_owned()
+        }
+    );
+    assert!(w.fake.calls_named("record_evidence").is_empty());
+    assert!(w.fake.calls_named("await_deploy").is_empty());
+    let escalations = w.fake.calls_named("escalate_issue");
+    assert_eq!(escalations.len(), 1);
+    assert_eq!(escalations[0].args["kind"], "action");
+    assert_eq!(w.phase(), Phase::Escalated);
+    assert_eq!(
+        w.fake.failure_of("job-9").map(|f| f.0),
+        Some("BLOCKED_ON_HUMAN".to_owned())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pr_retargeted_to_another_branch_is_not_merged() {
+    let w = in_review("[handoff]\nmerge = \"auto\"\n", Vec::new()).await;
+    w.forge.answer(Ok(PrStatus {
+        state: PrState::Open,
+        head_sha: GATED.to_owned(),
+        base: "release/1".to_owned(),
+    }));
+    w.forge.answer(Ok(PrStatus {
+        state: PrState::Closed,
+        head_sha: GATED.to_owned(),
+        base: "release/1".to_owned(),
+    }));
+    assert_eq!(w.watch().await, WatchEnd::Closed);
+    assert!(w.forge.log.lock().unwrap().merges.is_empty());
 }

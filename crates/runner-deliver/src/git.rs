@@ -17,6 +17,9 @@ use std::time::Duration;
 
 use crate::proc::{self, Output, printable_tail};
 
+/// The `PATH` git and gh run with: system directories only, never the runner's own `PATH`.
+pub(crate) const SAFE_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+
 /// How long a push may take.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long a local git command may take.
@@ -90,20 +93,17 @@ impl GitPusher {
     fn command(&self) -> Command {
         let mut cmd = Command::new("git");
         cmd.env_clear();
-        for name in [
-            "PATH",
-            "HOME",
-            "LANG",
-            "LC_ALL",
-            "LC_CTYPE",
-            "TZ",
-            "SSH_AUTH_SOCK",
-        ] {
+        cmd.env("PATH", SAFE_PATH);
+        for name in ["HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "SSH_AUTH_SOCK"] {
             if let Some(value) = std::env::var_os(name) {
                 cmd.env(name, value);
             }
         }
-        cmd.env("GIT_TERMINAL_PROMPT", "0")
+        // Replace refs and grafts would make `git log` (the committer check) read history other
+        // than what is pushed; `scan_push` turns them off the same way.
+        cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_GRAFT_FILE", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")

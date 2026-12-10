@@ -2,9 +2,11 @@
 //!
 //! The issue's title and the agent's summary and evidence names are untrusted. Where they go to
 //! GitHub they are redacted ([`outbound`]), `#`, `@` and `://` are replaced by look-alikes so the
-//! text can't close or link an issue or mention anyone (a squash merge can carry the body into a
-//! commit message on the trunk, where GitHub acts on those too), and the summary sits in a fenced
-//! block longer than any backtick run inside it, under the "agent-written" header. The body
+//! text can't close or link an issue or mention anyone (a person's squash merge can carry the body
+//! into a commit message on the trunk, where GitHub acts on those too), and the summary sits in a fenced
+//! block longer than any backtick run inside it, under the "agent-written" header. (`GH-123` is
+//! defanged too.) A runner merge (`merge = auto`) writes its own commit message, so the body
+//! never reaches the trunk's history from the runner. The body
 //! starts `Refs <issue>` and never has a closing keyword: Tracker closes the issue.
 
 use savvagent_run_store::Run;
@@ -22,9 +24,22 @@ const MAX_CELL_CHARS: usize = 200;
 /// Untrusted text with `#`, `@` and `://` replaced by look-alikes (fullwidth `＃` and `＠`, and
 /// `:⁄⁄` with fraction slashes), so GitHub finds no issue reference, mention or link in it.
 pub fn neutralize(text: &str) -> String {
-    text.replace("://", ":\u{2044}\u{2044}")
+    let text = text
+        .replace("://", ":\u{2044}\u{2044}")
         .replace('#', "\u{FF03}")
-        .replace('@', "\u{FF20}")
+        .replace('@', "\u{FF20}");
+    // `GH-123` is an issue reference too: its hyphen becomes a non-breaking one.
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (i, &c) in chars.iter().enumerate() {
+        let gh_ref = c == '-'
+            && i >= 2
+            && chars[i - 2].eq_ignore_ascii_case(&'g')
+            && chars[i - 1].eq_ignore_ascii_case(&'h')
+            && chars.get(i + 1).is_some_and(char::is_ascii_digit);
+        out.push(if gh_ref { '\u{2011}' } else { c });
+    }
+    out
 }
 
 /// One line of untrusted text, at most `max` characters.

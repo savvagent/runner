@@ -63,10 +63,27 @@ pub(crate) fn run(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .process_group(0);
-    let mut child = cmd.spawn().map_err(|source| ProcError::Spawn {
-        program: program.clone(),
-        source,
-    })?;
+    // ETXTBSY: another thread of this process was writing the executable when a fork inherited
+    // the descriptor; it goes away once that child execs, so try again shortly.
+    let mut tries = 0;
+    let mut child = loop {
+        match cmd.spawn() {
+            Ok(child) => break child,
+            Err(err)
+                if err.raw_os_error() == Some(rustix::io::Errno::TXTBSY.raw_os_error())
+                    && tries < 20 =>
+            {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(source) => {
+                return Err(ProcError::Spawn {
+                    program: program.clone(),
+                    source,
+                });
+            }
+        }
+    };
     // The writer is never joined: a grandchild holding the pipe open must not hang the runner.
     // It ends when the pipe's last reader goes, which the group kill below ensures.
     if let Some(bytes) = stdin {

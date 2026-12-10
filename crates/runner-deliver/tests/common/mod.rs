@@ -195,11 +195,12 @@ pub fn open(head: &str) -> PrStatus {
     PrStatus {
         state: PrState::Open,
         head_sha: head.to_owned(),
+        base: "main".to_owned(),
     }
 }
 
 impl Forge for FakeForge {
-    fn find_pr(&self, _head: &str) -> Result<Option<PrRef>, ForgeError> {
+    fn find_pr(&self, _head: &str, _base: &str) -> Result<Option<PrRef>, ForgeError> {
         Ok(self.existing.lock().unwrap().clone())
     }
 
@@ -236,7 +237,7 @@ impl Forge for FakeForge {
         }
     }
 
-    fn merge(&self, number: u64, head_sha: &str) -> Result<(), ForgeError> {
+    fn merge(&self, number: u64, head_sha: &str, _key: &str) -> Result<(), ForgeError> {
         self.log
             .lock()
             .unwrap()

@@ -88,12 +88,46 @@ pub fn deliver(
     cx: &mut DeliverContext<'_>,
     delivery: &Delivery,
 ) -> Result<DeliverStep, DeliverError> {
+    // Tool output in an error (gh's or git's stderr) leaves here redacted, wherever the caller
+    // sends it.
+    deliver_pass(cx, delivery).map_err(|err| match err {
+        DeliverError::Forge(mut e) => {
+            e.detail = cx.run.redact_text(&e.detail);
+            DeliverError::Forge(e)
+        }
+        DeliverError::Push(PushError::Git(text)) => {
+            DeliverError::Push(PushError::Git(cx.run.redact_text(&text)))
+        }
+        DeliverError::Push(PushError::Rejected(text)) => {
+            DeliverError::Push(PushError::Rejected(cx.run.redact_text(&text)))
+        }
+        other => other,
+    })
+}
+
+fn deliver_pass(
+    cx: &mut DeliverContext<'_>,
+    delivery: &Delivery,
+) -> Result<DeliverStep, DeliverError> {
     cx.issue
         .validate()
         .map_err(|err| DeliverError::Invalid(err.to_string()))?;
     savvagent_runner_prepare::validate_branch_name(cx.branch)
         .and_then(|()| savvagent_runner_prepare::validate_branch_name(cx.trunk))
         .map_err(|err| DeliverError::Invalid(err.to_string()))?;
+    if cx.branch == cx.trunk {
+        return Err(DeliverError::Invalid(
+            "the job's branch can't be the trunk".to_owned(),
+        ));
+    }
+    let job_ok = (1..=64).contains(&cx.job.len())
+        && cx
+            .job
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !job_ok {
+        return Err(DeliverError::Invalid("the job id is not plain".to_owned()));
+    }
     let commit = delivery.commit.as_str();
     let base = cx.tree.base().to_owned();
     if !is_full_sha(commit) || !is_full_sha(&base) {
@@ -121,6 +155,7 @@ pub fn deliver(
         }
         None => DeliveryRecord::new(&cx.issue.key, cx.branch, &base),
     };
+    record.trunk = cx.trunk.to_owned();
     record.save(cx.run)?;
 
     // 1. Every commit pushed is the runner's.
@@ -220,7 +255,7 @@ pub fn deliver(
             cx.forge.update_body(pr.number, &body)?;
             pr
         }
-        None => match cx.forge.find_pr(cx.branch)? {
+        None => match cx.forge.find_pr(cx.branch, cx.trunk)? {
             Some(pr) => {
                 cx.forge.update_body(pr.number, &body)?;
                 pr
