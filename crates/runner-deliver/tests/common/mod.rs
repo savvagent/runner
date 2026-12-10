@@ -2,6 +2,7 @@
 //! and a scripted full gate. Nothing here reaches GitHub.
 
 #![allow(dead_code)] // Each test binary uses a different part of this module.
+#![allow(clippy::unwrap_used)]
 
 use std::collections::VecDeque;
 use std::fs;

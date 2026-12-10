@@ -1,5 +1,7 @@
 //! Sending the delivery to Tracker and watching the PR, against the fake Tower, on paused time.
 
+#![allow(clippy::unwrap_used)]
+
 mod common;
 
 use std::sync::Arc;
@@ -44,7 +46,7 @@ async fn in_review(extra: &str, follow_ups: Vec<NewIssue>) -> Watched {
             host: "host-a".into(),
             name_prefix: "runner".into(),
         },
-        StateDir::open(&tmp.path().join("state")).unwrap(),
+        StateDir::open(tmp.path().join("state")).unwrap(),
         RunStore::open(tmp.path().join("runs")),
     )
     .await

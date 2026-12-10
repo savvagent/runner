@@ -1,6 +1,8 @@
 //! `GhCli` against a fake `gh`: a script that records its argv, environment and stdin and
 //! answers from a file. Nothing reaches GitHub.
 
+#![allow(clippy::unwrap_used)]
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};

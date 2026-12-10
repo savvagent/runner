@@ -1,6 +1,8 @@
 //! The deliver step against a local bare remote: what is pushed, the PR, the full gate on the
 //! pushed commit, and every way it stops.
 
+#![allow(clippy::unwrap_used)]
+
 mod common;
 
 use std::fs;
