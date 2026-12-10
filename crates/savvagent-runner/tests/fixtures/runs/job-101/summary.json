@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "job": "job-101",
+  "issue": "RUN-3",
+  "current": {"phase": "done"},
+  "started_at": "2026-12-10T09:00:00Z",
+  "updated_at": "2026-12-10T11:02:30Z",
+  "retries": 0,
+  "cost_usd": 1.25,
+  "timeline": [
+    {"phase": "claimed", "at": "2026-12-10T09:00:00Z"},
+    {"phase": "preparing", "at": "2026-12-10T09:01:00Z"},
+    {"phase": "working", "at": "2026-12-10T09:03:00Z"},
+    {"phase": "verifying", "at": "2026-12-10T09:40:00Z"},
+    {"phase": "delivering", "at": "2026-12-10T09:45:00Z"},
+    {"phase": "in_review", "at": "2026-12-10T09:52:00Z"},
+    {"phase": "done", "at": "2026-12-10T11:02:30Z"}
+  ],
+  "detector_hits": []
+}

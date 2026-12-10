@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "job": "job-102",
+  "issue": "RUN-7",
+  "current": {"phase": "failed"},
+  "started_at": "2026-12-10T10:00:00Z",
+  "updated_at": "2026-12-10T10:47:05Z",
+  "retries": 2,
+  "cost_usd": 7.5,
+  "timeline": [
+    {"phase": "claimed", "at": "2026-12-10T10:00:00Z"},
+    {"phase": "preparing", "at": "2026-12-10T10:00:30Z"},
+    {"phase": "working", "at": "2026-12-10T10:02:00Z"},
+    {"phase": "retrying", "attempt": 1, "at": "2026-12-10T10:17:00Z"},
+    {"phase": "verifying", "at": "2026-12-10T10:30:00Z"},
+    {"phase": "retrying", "attempt": 2, "at": "2026-12-10T10:33:00Z"},
+    {"phase": "failed", "at": "2026-12-10T10:47:05Z"}
+  ],
+  "detector_hits": [
+    {"detector": "stall", "at": "2026-12-10T10:17:00Z", "detail": "no change for 15 minutes after editing src/lib.rs"},
+    {"detector": "loop", "at": "2026-12-10T10:47:00Z", "detail": "same failing test after 3 edits: store::tests::modes\u001b[31m"}
+  ]
+}

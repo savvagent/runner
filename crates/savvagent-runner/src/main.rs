@@ -1,20 +1,53 @@
 //! `savvagent-runner`: takes Savvagent Tracker jobs and runs a headless coding agent on each one
 //! in a sandbox, with the protocol, verification and done decision owned by code.
 //!
-//! This is the bootstrap binary: it only prints its version and help.
+//! So far it reads the run store: `status`, `show <job>` and `logs <job>`.
 
+mod commands;
+
+use std::io::{self, IsTerminal as _, Write as _};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{CommandFactory, Parser};
+use clap::{CommandFactory, Parser, Subcommand};
+use savvagent_run_store::RunStore;
+use time::OffsetDateTime;
+
+use commands::CommandError;
 
 /// Runs a headless coding agent on Savvagent Tracker jobs, one sandbox per job.
 #[derive(Debug, Parser)]
 #[command(name = "savvagent-runner", version, about, long_about = None)]
-struct Cli {}
+struct Cli {
+    /// The run store directory. Default: $XDG_DATA_HOME/savvagent-runner/runs, else
+    /// ~/.local/share/savvagent-runner/runs.
+    #[arg(long, global = true, value_name = "DIR")]
+    runs_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// One line per job: issue, phase, elapsed time, retries and cost.
+    Status,
+    /// A job's phase timeline and detector hits.
+    Show {
+        /// The job id, for example job-42.
+        job: String,
+    },
+    /// A job's raw events, as recorded.
+    Logs {
+        /// The job id, for example job-42.
+        job: String,
+    },
+}
 
 fn main() -> ExitCode {
-    // With no arguments there is nothing to run yet, so show the help rather than doing nothing.
-    if std::env::args_os().len() <= 1 {
+    let cli = Cli::parse();
+    // With no command there is nothing to run, so show the help rather than doing nothing.
+    let Some(command) = cli.command else {
         return match Cli::command().print_help() {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -22,9 +55,38 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    };
+    match run(cli.runs_dir, command) {
+        Ok(()) => ExitCode::SUCCESS,
+        // `savvagent-runner logs <job> | head` closing the pipe early is not an error.
+        Err(CommandError::Io(err)) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(err) => {
+            // An error can carry text from the store (a path, a reason): escape it like output.
+            eprintln!(
+                "savvagent-runner: {}",
+                commands::printable(&err.to_string())
+            );
+            ExitCode::FAILURE
+        }
     }
-    let _cli = Cli::parse();
-    ExitCode::SUCCESS
+}
+
+fn run(runs_dir: Option<PathBuf>, command: Command) -> Result<(), CommandError> {
+    let root = match runs_dir {
+        Some(dir) => dir,
+        None => RunStore::default_root()?,
+    };
+    let store = RunStore::open(root);
+    let now = OffsetDateTime::now_utc();
+    let to_terminal = io::stdout().is_terminal();
+    let mut out = io::stdout().lock();
+    match command {
+        Command::Status => commands::status(&store, now, &mut out)?,
+        Command::Show { job } => commands::show(&store, &job, now, &mut out)?,
+        Command::Logs { job } => commands::logs(&store, &job, to_terminal, &mut out)?,
+    }
+    out.flush()?;
+    Ok(())
 }
 
 #[cfg(test)]
