@@ -90,6 +90,17 @@ on a command line.
 
    A set, non-blank variable wins over the keyring. The runner registers all three with the run
    store's redactor at startup, so none of them is written to a run record or a log.
+
+   **Prefer the keyring (or a systemd credential) to environment variables.** A variable lives in
+   the runner's process environment, where `/proc/<pid>/environ` shows it to anything running as
+   the same user, and where every child process the runner starts inherits it unless it is
+   scrubbed. The runner scrubs the environment of the processes it starts (git, gh, the sandbox
+   and `secret-tool` get a bare one), but it cannot remove a variable from its own environment.
+   Under systemd, do not put the secrets in `Environment=`: they are visible in the unit file and
+   in `systemctl show`. `LoadCredential=` keeps them out of both, but the runner reads only the
+   environment and the keyring, so a wrapper that exports a credential from
+   `$CREDENTIALS_DIRECTORY` puts it back in the process environment. The keyring is the better
+   home for all three.
 4. **A clone per repository** that the runner owns, with push access set up in the clone's own
    configuration: an SSH remote whose key is in the runner's `ssh-agent` (`SSH_AUTH_SOCK` is
    passed to git; a deploy key with write access is enough), or a `credential.helper` in the
@@ -145,6 +156,9 @@ sandbox's socket paths fit) and keeps these under the runner's user:
 | `.../slots/<n>/` | 0711 | slot `n`'s home; each job's agent home is made inside it and handed to the slot |
 | `.../gh/<repo slug>/` | 0700 | gh's configuration directory for that repository |
 | `$XDG_RUNTIME_DIR/savvagent-runner/<n>/` | 0700 | slot `n`'s sandbox sockets |
+
+Before it claims anything, the runner takes back and empties every slot's home, so no agent home
+a crashed runner (or an agent that could not be stopped) left behind is seen by a later job.
 
 `savvagent-runner status`, `show <job>` and `logs <job>` read the run store while it runs.
 Gates and bootstrap commands run with no network egress and no directory under the runner's home

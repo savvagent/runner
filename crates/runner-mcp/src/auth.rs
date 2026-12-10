@@ -119,13 +119,32 @@ pub fn token_from(
     }
 }
 
+/// The only variables of the runner's own environment `secret-tool` gets.
+const KEYRING_ENV_PASSED: [&str; 3] = ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "HOME"];
+
+/// `program` with an environment built from nothing: the keyring helper needs only the session
+/// bus, the runtime directory and `HOME`, and must not see the runner's other secrets (the
+/// environment may hold the very tokens the keyring is meant to replace).
+fn keyring_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear().env("PATH", "/usr/bin:/bin");
+    for name in KEYRING_ENV_PASSED {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
+}
+
 /// `secret-tool lookup service savvagent-runner kind <kind>`, killed after [`KEYRING_TIMEOUT`].
-/// No `secret-tool` installed, or no entry (a non-zero exit), is `Ok(None)`.
+/// No `secret-tool` installed, or no entry (a non-zero exit), is `Ok(None)`. It runs with an
+/// environment built from nothing ([`KEYRING_ENV_PASSED`] and a fixed `PATH`).
 fn keyring_lookup(kind: &str) -> Result<Option<String>, AuthError> {
     let Some(program) = SECRET_TOOL_PATHS.iter().find(|p| Path::new(p).is_file()) else {
         return Ok(None);
     };
-    let mut child = Command::new(program)
+    let mut command = keyring_command(program);
+    let mut child = command
         .arg("lookup")
         .args([
             KEYRING_ATTRIBUTES[0],
@@ -174,7 +193,25 @@ fn keyring_lookup(kind: &str) -> Result<Option<String>, AuthError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AuthError, token_from};
+    use super::{AuthError, KEYRING_ENV_PASSED, keyring_command, token_from};
+
+    #[test]
+    fn the_keyring_helper_gets_a_bare_environment() {
+        let out = keyring_command("/usr/bin/env").output().expect("env runs");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let names: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+            .collect();
+        assert!(names.contains(&"PATH"), "{names:?}");
+        for name in &names {
+            assert!(
+                *name == "PATH" || KEYRING_ENV_PASSED.contains(name),
+                "{name} leaked into the keyring helper's environment"
+            );
+        }
+        assert!(text.contains("PATH=/usr/bin:/bin"), "{text}");
+    }
 
     #[test]
     fn env_wins_over_the_keyring() {
