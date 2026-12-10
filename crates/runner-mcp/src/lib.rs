@@ -32,9 +32,9 @@ pub mod tower;
 pub mod transport;
 
 pub use client::{McpClient, McpError};
-pub use dispatch::{ClaimHandle, DispatchConfig, DispatchError, Dispatcher, Resolution};
+pub use dispatch::{ClaimHandle, DispatchConfig, DispatchError, Dispatcher, HandOff, Resolution};
 pub use keeper::{ClaimKeeper, LostReason, LostSignal};
 pub use recovery::{RecoveryReport, recover};
 pub use secret::Secret;
-pub use tower::{ClaimRef, FailureKind, TowerApi};
+pub use tower::{AwaitDeploy, ClaimRef, FailureKind, TowerApi};
 pub use transport::{HttpTransport, Transport, TransportError};

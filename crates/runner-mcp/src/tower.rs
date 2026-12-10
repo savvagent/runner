@@ -185,6 +185,31 @@ pub struct Check {
     pub text: String,
 }
 
+/// What `await_deploy` did with the issue's job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AwaitDeploy {
+    /// The job is (now) awaiting its deploy and holds no claim.
+    Moved,
+    /// Another session's claim, or ours without its token: nothing moved.
+    HeldByOther,
+    /// The job had already finished, with this status.
+    AlreadyFinished(String),
+    /// An answer this runner doesn't know (`gone`, or a newer one).
+    Other(String),
+}
+
+#[derive(Deserialize)]
+struct AwaitDeployOut {
+    job: AwaitDeployJob,
+}
+
+#[derive(Deserialize)]
+struct AwaitDeployJob {
+    job: String,
+    #[serde(default)]
+    status: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct JobsOut<T> {
     jobs: Vec<T>,
@@ -384,6 +409,28 @@ impl TowerApi {
     /// Tracker's `file_issue`.
     pub async fn file_issue(&self, issue: &NewIssue) -> Result<Value, McpError> {
         self.call("file_issue", json!(issue)).await
+    }
+
+    /// Tracker's `await_deploy`: hand a merged issue's job to whoever ships its deploy. The job
+    /// then holds no claim. Tower confirms the issue's recorded merge SHAs itself; the runner
+    /// never calls `confirm_merge_sha` (design §6.8).
+    pub async fn await_deploy(
+        &self,
+        key: &str,
+        claim_token: &Secret,
+    ) -> Result<AwaitDeploy, McpError> {
+        let out: AwaitDeployOut = self
+            .call(
+                "await_deploy",
+                json!({ "key": key, "claim_token": claim_token.expose() }),
+            )
+            .await?;
+        Ok(match out.job.job.as_str() {
+            "moved" | "already" => AwaitDeploy::Moved,
+            "held_by_other" => AwaitDeploy::HeldByOther,
+            "already_finished" => AwaitDeploy::AlreadyFinished(out.job.status.unwrap_or_default()),
+            other => AwaitDeploy::Other(other.chars().take(64).collect()),
+        })
     }
 
     /// Tracker's `close_issue`, for the claim whose token is given.

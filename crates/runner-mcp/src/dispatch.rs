@@ -19,7 +19,7 @@ use time::OffsetDateTime;
 use crate::backoff::Backoff;
 use crate::keeper::{CLAIM_TTL_SECS, ClaimKeeper, LostSignal, claim_ref};
 use crate::state::{ClaimRecord, StateDir, StateError};
-use crate::tower::{ClaimRef, ClaimedJob, FailureKind, Job, TowerApi};
+use crate::tower::{AwaitDeploy, ClaimRef, ClaimedJob, FailureKind, Job, TowerApi};
 use crate::{McpError, Secret};
 
 /// How long a slot waits before looking again when no job is claimable.
@@ -404,6 +404,81 @@ impl Dispatcher {
         .await;
         match outcome {
             Ok(_) => {
+                self.state.remove(job)?;
+                Ok(())
+            }
+            Err(err) => {
+                if err.is_claim_refusal() {
+                    self.keeper.release(job);
+                    self.state.remove(job)?;
+                }
+                Err(err.into())
+            }
+        }
+    }
+}
+
+/// How a merged job is handed on (design §6.8 step 6): Tower refuses `complete_job` and
+/// `fail_job` once a merge is confirmed, so the job ends through one of these instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandOff {
+    /// `await_deploy`: whoever ships the deploy closes the issue.
+    AwaitDeploy,
+    /// `close_issue`, which completes the job (a repository with no deploy step).
+    Close,
+}
+
+impl Dispatcher {
+    /// What a call acting for `job`'s claim needs now (`record_evidence` takes its token), from
+    /// the keeper, else the state file.
+    pub fn claim(&self, job: &str) -> Option<ClaimRef> {
+        self.keeper
+            .claim_ref(job)
+            .or_else(|| self.state.record(job).map(|r| claim_ref(&r)))
+    }
+
+    /// Hands a merged job on for issue `key`, retrying while the endpoint is unreachable, under
+    /// the claim's gate like [`Dispatcher::resolve`]. When the server took it (`await_deploy`
+    /// moved the job, or `close_issue` closed the issue), or refused because the claim is no
+    /// longer ours, the claim is released and its record removed: nothing renews it after this.
+    /// `await_deploy` answering anything but moved is returned as a protocol error, and the
+    /// claim stays held.
+    pub async fn hand_off(&self, job: &str, key: &str, how: HandOff) -> Result<(), DispatchError> {
+        if self.claim(job).is_none() {
+            return Err(DispatchError::NotHeld(job.to_owned()));
+        }
+        let outcome = retry_transient(|| async {
+            let gate = self.keeper.gate(job);
+            let _guard = match &gate {
+                Some(gate) => Some(gate.lock().await),
+                None => None,
+            };
+            let claim = self
+                .claim(job)
+                .ok_or_else(|| McpError::Protocol(format!("no claim is held for job {job}")))?;
+            let result = match how {
+                HandOff::AwaitDeploy => {
+                    match self.api.await_deploy(key, &claim.claim_token).await? {
+                        AwaitDeploy::Moved => Ok(()),
+                        other => Err(McpError::Protocol(format!(
+                            "await_deploy did not move job {job}: {other:?}"
+                        ))),
+                    }
+                }
+                HandOff::Close => self
+                    .api
+                    .close_issue(key, &claim.claim_token)
+                    .await
+                    .map(drop),
+            };
+            if result.is_ok() {
+                self.keeper.release(job);
+            }
+            result
+        })
+        .await;
+        match outcome {
+            Ok(()) => {
                 self.state.remove(job)?;
                 Ok(())
             }

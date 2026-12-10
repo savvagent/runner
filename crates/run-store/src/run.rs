@@ -17,6 +17,7 @@ const CONTRACT_FILE: &str = "contract.md";
 const REPORT_FILE: &str = "report.json";
 const TRANSCRIPT_FILE: &str = "transcript.jsonl";
 const BASELINE_FILE: &str = "baseline.json";
+const DELIVERY_FILE: &str = "delivery.json";
 
 /// Where and what kind of JSON error, without serde_json's message: that can quote the stored
 /// value (an unknown phase name, say), which is untrusted text that would reach a terminal.
@@ -225,6 +226,25 @@ impl Run {
     /// Writes `baseline.json`: the quick gate's results on the base commit (design §6.3).
     pub fn write_baseline(&self, bytes: &[u8]) -> Result<(), StoreError> {
         self.write_file(BASELINE_FILE, bytes)
+    }
+
+    /// Writes `delivery.json`: the deliver step's record of the branch it pushed and the PR it
+    /// opened, which a restarted runner reads to resume watching (design §6.8, §6.9).
+    pub fn write_delivery(&self, bytes: &[u8]) -> Result<(), StoreError> {
+        self.write_file(DELIVERY_FILE, bytes)
+    }
+
+    /// The contents of `delivery.json`; `None` before the deliver step wrote it. A symlink in
+    /// its place is refused.
+    pub fn delivery(&self) -> Result<Option<Vec<u8>>, StoreError> {
+        let path = self.dir.join(DELIVERY_FILE);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(StoreError::NotRegularFile { path }),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(io_error(&path)(err)),
+        }
+        std::fs::read(&path).map(Some).map_err(io_error(&path))
     }
 
     /// Writes a gate's output to `gate-<name>.log`. `name` is 1 to 64 of `[a-z0-9_-]`.
