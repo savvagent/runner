@@ -1186,6 +1186,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "savvagent-runner-slot"
+version = "0.1.0"
+dependencies = [
+ "savvagent-run-store",
+ "savvagent-runner-agent",
+ "savvagent-runner-config",
+ "savvagent-runner-deliver",
+ "savvagent-runner-mcp",
+ "savvagent-runner-prepare",
+ "savvagent-runner-supervisor",
+ "savvagent-runner-verify",
+ "savvagent-sandbox",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "savvagent-runner-supervisor"
 version = "0.1.0"
 dependencies = [

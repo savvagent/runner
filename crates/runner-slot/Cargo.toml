@@ -1,0 +1,34 @@
+[package]
+name = "savvagent-runner-slot"
+description = "savvagent-runner's slots: each claimed job run end to end (prepare, agent, supervise, verify, deliver, watch) and always resolved, with a phase note on every transition."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+savvagent-run-store = { path = "../run-store" }
+savvagent-runner-agent = { path = "../runner-agent" }
+savvagent-runner-config = { path = "../runner-config" }
+savvagent-runner-deliver = { path = "../runner-deliver" }
+savvagent-runner-mcp = { path = "../runner-mcp" }
+savvagent-runner-prepare = { path = "../runner-prepare" }
+savvagent-runner-supervisor = { path = "../runner-supervisor" }
+savvagent-runner-verify = { path = "../runner-verify" }
+savvagent-sandbox = { path = "../savvagent-sandbox" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+savvagent-runner-mcp = { path = "../runner-mcp", features = ["testkit"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

@@ -171,13 +171,13 @@ impl FakeTower {
         self.lock().duplicate_titles.push(title.to_owned());
     }
 
-    /// Every `tools/call` so far, in order.
     /// The context bundle `claim_jobs` returns for `job`, instead of the default
     /// `{"issue": {"key": <ticket>}}`.
     pub fn set_context(&self, job: &str, context: Value) {
         self.lock().contexts.insert(job.to_owned(), context);
     }
 
+    /// Every `tools/call` so far, in order.
     pub fn calls(&self) -> Vec<Call> {
         self.lock().calls.clone()
     }
