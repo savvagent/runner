@@ -50,6 +50,26 @@ or, with [just](https://github.com/casey/just), `just ci`. The dependency check 
 `cargo install --locked cargo-deny@0.22.2`. Its policy (advisories, licenses, bans, sources) is in
 `deny.toml`.
 
+## Savvagent token and claims
+
+The runner talks to Savvagent's unified MCP endpoint (`https://mcp.savvagent.com/mcp`) through
+`crates/runner-mcp`. It authenticates with a Savvagent API token, read from the
+`SAVVAGENT_TOKEN` environment variable or, when that is unset, from the desktop keyring:
+
+```sh
+secret-tool store --label=savvagent-runner service savvagent-runner kind api-token
+```
+
+The token is never passed on a command line or logged. Tower ties a claim to the token's session,
+so keep using the same token across restarts: a rotated token can no longer renew or resolve
+claims taken with the old one (they lapse within an hour).
+
+Each slot registers its own agent identity, `runner@<host>.<slot>`. The claims the runner holds,
+with their tokens, are kept in `$XDG_STATE_HOME/savvagent-runner/claims.json` (by default
+`~/.local/state/savvagent-runner/`), mode 0600 in a 0700 directory owned by the runner's user; a
+lock beside it keeps a second runner off the same state. After a restart the runner fails each job
+that was mid-run (`OTHER`: runner restarted) and resumes watching each job that was in review.
+
 ## Sandbox
 
 Everything that executes repo code (bootstrap, gates, evidence commands and the agent itself) runs
