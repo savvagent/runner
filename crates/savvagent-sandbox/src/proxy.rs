@@ -10,7 +10,7 @@
 //! the runner's uid on the host.
 
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -21,10 +21,10 @@ use std::time::Duration;
 
 use crate::egress::{EgressAllowlist, split_host_port};
 use crate::error::{Error, Result};
+use crate::relay::{Slot, relay};
 
 pub(crate) const SOCKET_NAME: &str = "egress.sock";
 const MAX_HEADER: usize = 8 * 1024;
-const MAX_CONNECTIONS: usize = 256;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Denied destinations kept for the caller; older ones are dropped past this many.
@@ -119,26 +119,23 @@ fn accept_loop(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let Ok(conn) = conn else { continue };
-        if active.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
-            continue; // dropping the stream refuses it
-        }
-        active.fetch_add(1, Ordering::SeqCst);
-        let (allow, denials, active) = (
-            Arc::clone(&allow),
-            Arc::clone(&denials),
-            Arc::clone(&active),
-        );
-        let spawned = thread::Builder::new()
+        let Ok(conn) = conn else {
+            // A persistent error (EMFILE) must not become a busy loop.
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        // Past the cap the stream is dropped, which refuses it.
+        let Some(slot) = Slot::take(&active) else {
+            continue;
+        };
+        let (allow, denials) = (Arc::clone(&allow), Arc::clone(&denials));
+        // If the thread can't start, the closure (and with it the slot) is dropped.
+        let _ = thread::Builder::new()
             .name("sandbox-egress-conn".into())
             .spawn(move || {
+                let _slot = slot;
                 let _ = handle(conn, &allow, &denials);
-                active.fetch_sub(1, Ordering::SeqCst);
             });
-        if spawned.is_err() {
-            // The closure (and its counter decrement) was dropped with the error.
-            continue;
-        }
     }
 }
 
@@ -173,7 +170,55 @@ fn record_denial(denials: &Mutex<Vec<String>>, target: &str) {
         if d.len() >= MAX_DENIALS {
             d.remove(0);
         }
-        d.push(target.chars().take(300).collect());
+        // The text came from inside the sandbox: keep it printable so it can't carry terminal
+        // escapes into a log or UI.
+        d.push(
+            target
+                .chars()
+                .take(300)
+                .map(|c| {
+                    if c.is_ascii_graphic() || c == ' ' {
+                        c
+                    } else {
+                        '?'
+                    }
+                })
+                .collect(),
+        );
+    }
+}
+
+fn is_public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || a == 0
+        || (a == 100 && (64..128).contains(&b)) // shared address space (CGNAT)
+        || (a == 192 && b == 0 && ip.octets()[2] == 0) // IETF protocol assignments
+        || (a == 198 && (b == 18 || b == 19)) // benchmarking
+        || a >= 240)
+}
+
+/// Whether `ip` is a public unicast address, the only kind a name may resolve to.
+pub(crate) fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_v4(v4);
+            }
+            let first = v6.segments()[0];
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || (first & 0xfe00) == 0xfc00 // unique local
+                || (first & 0xffc0) == 0xfe80) // link local
+        }
     }
 }
 
@@ -202,31 +247,37 @@ fn handle(
         record_denial(denials, target);
         return respond(&mut conn, "403 Forbidden");
     }
-    let upstream = (host.as_str(), port)
+    // A name is only trusted to mean a public host: an allowed name (or a wildcard the sandbox can
+    // mint subdomains under) that resolves to loopback, a private range or a metadata address
+    // would otherwise reach the runner's own network. A literal address is dialled only when the
+    // allowlist names that literal, so it needs no filter.
+    let literal = host.parse::<IpAddr>().is_ok();
+    let addrs: Vec<SocketAddr> = (host.as_str(), port)
         .to_socket_addrs()
-        .ok()
-        .and_then(|addrs| {
-            addrs
-                .into_iter()
-                .find_map(|a| TcpStream::connect_timeout(&a, CONNECT_TIMEOUT).ok())
-        });
+        .map(|a| a.filter(|a| literal || is_public(a.ip())).collect())
+        .unwrap_or_default();
+    if addrs.is_empty() && !literal {
+        let resolves = (host.as_str(), port)
+            .to_socket_addrs()
+            .is_ok_and(|mut a| a.next().is_some());
+        if resolves {
+            record_denial(
+                denials,
+                &format!("{target} (resolves to a non-public address)"),
+            );
+            return respond(&mut conn, "403 Forbidden");
+        }
+    }
+    let upstream = addrs
+        .iter()
+        .find_map(|a| TcpStream::connect_timeout(a, CONNECT_TIMEOUT).ok());
     let Some(mut upstream) = upstream else {
         return respond(&mut conn, "502 Bad Gateway");
     };
     conn.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")?;
     conn.set_read_timeout(None)?;
     upstream.write_all(&early)?;
-    let mut to_upstream = (conn.try_clone()?, upstream.try_clone()?);
-    let forward = thread::Builder::new()
-        .name("sandbox-egress-up".into())
-        .spawn(move || {
-            let _ = io::copy(&mut to_upstream.0, &mut to_upstream.1);
-            let _ = to_upstream.1.shutdown(Shutdown::Write);
-        })?;
-    let _ = io::copy(&mut upstream, &mut conn);
-    let _ = conn.shutdown(Shutdown::Write);
-    let _ = forward.join();
-    Ok(())
+    relay(conn, upstream)
 }
 
 #[cfg(test)]
@@ -285,6 +336,46 @@ mod tests {
         let (_s, head) = connect(&proxy, "example.com:443");
         assert!(head.starts_with("HTTP/1.1 403"), "{head}");
         assert_eq!(proxy.denials().len(), 2);
+    }
+
+    #[test]
+    fn names_resolving_to_internal_addresses_are_refused() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (port, _server) = echo_server();
+        let allow = EgressAllowlist::new()
+            .allow(&format!("localhost:{port}"))
+            .expect("rule");
+        let proxy = EgressProxy::start(tmp.path(), allow).expect("start");
+        let (_s, head) = connect(&proxy, &format!("localhost:{port}"));
+        assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+        assert!(
+            proxy.denials()[0].contains("non-public"),
+            "{:?}",
+            proxy.denials()
+        );
+    }
+
+    #[test]
+    fn classifies_addresses() {
+        for internal in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:127.0.0.1",
+            "224.0.0.1",
+        ] {
+            assert!(!is_public(internal.parse().expect("ip")), "{internal}");
+        }
+        for public in ["1.1.1.1", "140.82.112.3", "2606:4700::1111"] {
+            assert!(is_public(public.parse().expect("ip")), "{public}");
+        }
     }
 
     #[test]

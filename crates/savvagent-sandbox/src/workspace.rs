@@ -16,10 +16,11 @@
 //!
 //! Callers run it only while no sandboxed command is running for the tree.
 
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
+use std::rc::Rc;
 
 use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat};
 
@@ -55,9 +56,22 @@ pub(crate) fn walk(
         Mode::empty(),
     )?;
     let root_dev = rustix::fs::fstat(&root_fd)?.st_dev;
-    let mut stack: Vec<(OwnedFd, bool)> = vec![(root_fd, true)];
-    while let Some((dir_fd, is_root)) = stack.pop() {
-        let mut dir = Dir::read_from(&dir_fd)?;
+    // Directories are opened when popped, not when found, so open descriptors stay bounded by
+    // the tree's depth rather than its width (a wide `node_modules` would otherwise hit EMFILE).
+    // A pending entry holds only its parent's descriptor and its own name.
+    let mut stack: Vec<(Rc<OwnedFd>, CString)> = Vec::new();
+    let mut current: Option<(Rc<OwnedFd>, bool)> = Some((Rc::new(root_fd), true));
+    loop {
+        let (dir_fd, is_root) = if let Some(root) = current.take() {
+            root
+        } else if let Some((parent, name)) = stack.pop() {
+            // Opened with O_NOFOLLOW: a directory swapped for a symlink since it was found is an
+            // error, never followed.
+            (Rc::new(open_dir_at(&*parent, &name)?), false)
+        } else {
+            break;
+        };
+        let mut dir = Dir::read_from(&*dir_fd)?;
         while let Some(entry) = dir.read() {
             let entry = entry?;
             let name = entry.file_name();
@@ -68,7 +82,7 @@ pub(crate) fn walk(
             if is_root && skip_top.iter().any(|s| s.as_bytes() == bytes) {
                 continue;
             }
-            let stat = rustix::fs::statat(&dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let stat = rustix::fs::statat(&*dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
             if stat.st_dev != root_dev || stat.st_uid != from_uid {
                 continue;
             }
@@ -78,7 +92,7 @@ pub(crate) fn walk(
                 stat: &stat,
             })?;
             if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
-                stack.push((open_dir_at(&dir_fd, name)?, false));
+                stack.push((Rc::clone(&dir_fd), name.to_owned()));
             }
         }
     }
@@ -179,6 +193,34 @@ mod tests {
         let err = chown_tree(root, me, me, &[], false, true).expect_err("hard link refused");
         assert!(err.to_string().contains("hard links"), "{err}");
         chown_tree(root, me, me, &[], false, false).expect("allowed when taking back");
+    }
+
+    #[test]
+    fn wide_trees_do_not_exhaust_file_descriptors() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        for i in 0..3000 {
+            fs::create_dir(tmp.path().join(format!("d{i}"))).expect("dir");
+        }
+        let open_fds = || {
+            fs::read_dir("/proc/self/fd")
+                .map(|d| d.count())
+                .unwrap_or(0)
+        };
+        let baseline = open_fds();
+        let mut peak = 0;
+        let mut count = 0;
+        let uid = rustix::process::getuid().as_raw();
+        walk(tmp.path(), uid, &[], &mut |_| {
+            count += 1;
+            if count % 100 == 0 {
+                peak = peak.max(open_fds());
+            }
+            Ok(())
+        })
+        .expect("walk");
+        assert_eq!(count, 3000);
+        // Other tests run in parallel and open a few descriptors; 3000 siblings must not add 3000.
+        assert!(peak < baseline + 100, "peak {peak} vs baseline {baseline}");
     }
 
     #[test]

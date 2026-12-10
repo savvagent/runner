@@ -26,6 +26,7 @@ mod executor;
 #[doc(hidden)]
 pub mod helper;
 mod proxy;
+mod relay;
 mod subid;
 mod workspace;
 

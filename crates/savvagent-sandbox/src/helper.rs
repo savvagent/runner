@@ -22,13 +22,15 @@
 
 use std::ffi::OsString;
 use std::io::{self, Read};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::thread;
 
 use rustix::fs::{CWD, Mode, OFlags};
@@ -36,6 +38,7 @@ use rustix::mount::{MountFlags, MoveMountFlags, OpenTreeFlags};
 
 use crate::env::decode_block;
 use crate::proxy::SOCKET_NAME;
+use crate::relay::{Slot, relay};
 
 pub(crate) const HELPER_FAILED: i32 = 125;
 const EXEC_FAILED: i32 = 127;
@@ -58,6 +61,7 @@ struct Args {
     skip: Vec<String>,
     include_root: bool,
     refuse_hard_links: bool,
+    root_group: Option<u32>,
     rest: Vec<OsString>,
 }
 
@@ -104,6 +108,7 @@ fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Args, String> {
             "--from" => a.from = Some(parse_pair(&text).ok_or("--from: want uid:gid")?),
             "--to" => a.to = Some(parse_pair(&text).ok_or("--to: want uid:gid")?),
             "--skip" => a.skip.push(text),
+            "--root-group" => a.root_group = Some(num(&text)?),
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -149,6 +154,16 @@ fn chown(a: Args) -> Result<i32, String> {
         a.refuse_hard_links,
     )
     .map_err(|e| format!("chown {}: {e}", root.display()))?;
+    if let Some(gid) = a.root_group {
+        rustix::fs::chownat(
+            CWD,
+            &root,
+            None,
+            Some(rustix::fs::Gid::from_raw(gid)),
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(os_err(format_args!("chgrp {}", root.display())))?;
+    }
     Ok(0)
 }
 
@@ -177,6 +192,17 @@ fn init(a: Args) -> Result<i32, String> {
     .map_err(os_err(format_args!("open {}", socket_dir.display())))?;
     let mut exposes: Vec<(PathBuf, OwnedFd)> = Vec::new();
     for path in &a.expose {
+        // Every component must be a real directory: a symlinked parent (which a slot could plant
+        // in a tree it writes) would otherwise mount some other runner directory back in.
+        let canonical =
+            std::fs::canonicalize(path).map_err(|e| format!("resolve {}: {e}", path.display()))?;
+        if &canonical != path {
+            return Err(format!(
+                "{} is not a canonical path (it resolves to {}); refusing to expose it",
+                path.display(),
+                canonical.display()
+            ));
+        }
         let fd = rustix::mount::open_tree(
             CWD,
             path,
@@ -215,16 +241,22 @@ fn init(a: Args) -> Result<i32, String> {
         .map_err(os_err(format_args!("mount tmpfs on {}", path.display())))
     };
     for path in &a.hide {
-        tmpfs(path, c"mode=0755")?;
+        tmpfs(path, c"mode=0755,size=1m,nr_inodes=4096")?;
     }
     for path in &a.private {
-        tmpfs(path, c"mode=1777")?;
+        tmpfs(path, c"mode=1777,size=1g,nr_inodes=262144")?;
     }
     for (path, fd) in &exposes {
         std::fs::create_dir_all(path).map_err(|e| format!("create {}: {e}", path.display()))?;
         rustix::mount::move_mount(fd, c"", CWD, path, MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH)
             .map_err(os_err(format_args!("mount {} back", path.display())))?;
     }
+
+    // Nested user namespaces would let the slot become root of a namespace of its own: more
+    // kernel surface, nothing a build needs. The limit is per user namespace, so this binds the
+    // sandbox only.
+    std::fs::write("/proc/sys/user/max_user_namespaces", "0")
+        .map_err(|e| format!("limit nested user namespaces: {e}"))?;
 
     let listener =
         TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("bind bridge: {e}"))?;
@@ -267,30 +299,27 @@ fn init(a: Args) -> Result<i32, String> {
 }
 
 fn bridge(listener: TcpListener, upstream: PathBuf) {
+    // This runs as the runner's uid on the host, so its threads count against the runner's
+    // process limit: connections are capped and relays always end (see `relay`).
+    let active = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
-        let Ok(conn) = conn else { continue };
+        let Ok(conn) = conn else {
+            thread::sleep(std::time::Duration::from_millis(50));
+            continue;
+        };
+        let Some(slot) = Slot::take(&active) else {
+            continue;
+        };
         let upstream = upstream.clone();
         let _ = thread::Builder::new()
             .name("bridge-conn".into())
-            .spawn(move || splice(conn, &upstream));
+            .spawn(move || {
+                let _slot = slot;
+                if let Ok(server) = UnixStream::connect(&upstream) {
+                    let _ = relay(conn, server);
+                }
+            });
     }
-}
-
-fn splice(client: TcpStream, upstream: &Path) {
-    let Ok(server) = UnixStream::connect(upstream) else {
-        return;
-    };
-    let (Ok(mut c_read), Ok(mut s_write)) = (client.try_clone(), server.try_clone()) else {
-        return;
-    };
-    let up = thread::spawn(move || {
-        let _ = io::copy(&mut c_read, &mut s_write);
-        let _ = s_write.shutdown(std::net::Shutdown::Write);
-    });
-    let (mut s_read, mut c_write) = (server, client);
-    let _ = io::copy(&mut s_read, &mut c_write);
-    let _ = c_write.shutdown(std::net::Shutdown::Write);
-    let _ = up.join();
 }
 
 /// Unbuffered reads from fd 0, so nothing past the environment block is consumed.
@@ -318,6 +347,10 @@ fn drop_and_exec(a: Args) -> Result<i32, String> {
     // Whatever the runner's umask, files the slot creates must stay readable to the runner, which
     // stages and commits them after reclaiming the tree.
     rustix::process::umask(Mode::from_raw_mode(0o022));
+    let groups = rustix::process::getgroups().map_err(os_err("read groups"))?;
+    if !groups.is_empty() {
+        return Err("supplementary groups survived the privilege drop".into());
+    }
     if rustix::process::getuid().as_raw() != uid
         || rustix::process::geteuid().as_raw() != uid
         || rustix::process::getgid().as_raw() != gid

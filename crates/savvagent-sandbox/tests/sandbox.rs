@@ -443,3 +443,58 @@ fn stdin_reaches_the_command_after_the_environment_block() {
     assert!(out.status.success());
     assert_eq!(stdout(&out), "contract text\n");
 }
+
+#[test]
+fn paths_with_a_symlinked_parent_are_refused() {
+    let f = fixture(23);
+    let real = f.root.join("real");
+    fs::create_dir_all(real.join("sub")).expect("real");
+    std::os::unix::fs::symlink(&real, f.root.join("alias")).expect("alias");
+    let via_link = f.root.join("alias").join("sub");
+    let req = ExecRequest::new("true", &via_link, Duration::from_secs(5));
+    assert!(matches!(
+        f.exec.run(&req),
+        Err(savvagent_sandbox::Error::Invalid(_))
+    ));
+    let req = ExecRequest::new("true", &f.workspace, Duration::from_secs(5)).expose(&via_link);
+    assert!(matches!(
+        f.exec.run(&req),
+        Err(savvagent_sandbox::Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn the_workspace_root_is_closed_to_other_users() {
+    let f = fixture(24);
+    let meta = fs::metadata(&f.workspace).expect("workspace");
+    assert_eq!(meta.mode() & 0o7777, 0o1770);
+    assert_eq!(meta.gid(), f.exec.config().slot.gid);
+    assert_eq!(meta.uid(), rustix::process::getuid().as_raw());
+    let home = fs::metadata(&f.exec.config().slot_home).expect("home");
+    assert_eq!(home.mode() & 0o777, 0o700);
+    assert_eq!(home.uid(), f.exec.config().slot.uid);
+}
+
+#[test]
+fn nested_user_namespaces_are_not_available_to_the_slot() {
+    let f = fixture(25);
+    let out = run(
+        &f,
+        &sh(
+            &f,
+            "unshare --user true && echo NESTED-OK; cat /proc/sys/user/max_user_namespaces",
+        ),
+    );
+    let text = stdout(&out);
+    assert!(!text.contains("NESTED-OK"), "{text}");
+    assert!(text.trim_end().ends_with('0'), "{text}");
+}
+
+#[test]
+fn debug_output_of_a_request_hides_secrets() {
+    let req = ExecRequest::new("true", "/", Duration::from_secs(1))
+        .env(EnvPolicy::new().set("ANTHROPIC_API_KEY", "sk-planted-secret"))
+        .stdin("contract with sk-planted-secret");
+    let text = format!("{req:?}");
+    assert!(!text.contains("sk-planted-secret"), "{text}");
+}

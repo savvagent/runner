@@ -55,15 +55,33 @@ const FORBIDDEN_EXACT: &[(&str, &str)] = &[
     ("XDG_RUNTIME_DIR", "the runner's private runtime directory"),
 ];
 
-/// Upper bound on the encoded environment block, so a corrupt length can't make the helper
-/// allocate without limit.
-pub(crate) const MAX_BLOCK_BYTES: usize = 1 << 20;
+/// Upper bound on the encoded environment block. It keeps a corrupt length from making the helper
+/// allocate without limit, and it stays under the default 64 KiB pipe buffer so `spawn` writes the
+/// whole block without waiting for the sandbox to read it.
+pub(crate) const MAX_BLOCK_BYTES: usize = 60 * 1024;
 
 /// Which variables a sandboxed command gets, beyond the fixed base.
-#[derive(Clone, Debug, Default)]
+///
+/// Its `Debug` output names variables but never prints a value: `set` is how credentials are
+/// passed, and a request may well end up in a log line.
+#[derive(Clone, Default)]
 pub struct EnvPolicy {
     inherit: Vec<String>,
     set: Vec<(String, OsString)>,
+}
+
+impl std::fmt::Debug for EnvPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let set: Vec<String> = self
+            .set
+            .iter()
+            .map(|(name, _)| format!("{name}=<redacted>"))
+            .collect();
+        f.debug_struct("EnvPolicy")
+            .field("inherit", &self.inherit)
+            .field("set", &set)
+            .finish()
+    }
 }
 
 impl EnvPolicy {
@@ -366,6 +384,18 @@ mod tests {
         let mut rest = String::new();
         cursor.read_to_string(&mut rest).expect("rest");
         assert_eq!(rest, "stdin data");
+    }
+
+    #[test]
+    fn debug_output_never_shows_values() {
+        let policy = EnvPolicy::new()
+            .inherit("TERM")
+            .set("ANTHROPIC_API_KEY", "sk-planted");
+        let text = format!("{policy:?}");
+        assert!(
+            text.contains("ANTHROPIC_API_KEY") && !text.contains("sk-planted"),
+            "{text}"
+        );
     }
 
     #[test]

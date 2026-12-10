@@ -64,8 +64,8 @@ gets fresh Linux user, network, mount, PID, IPC and UTS namespaces:
   available inside; the proxy resolves names.
 - **A narrow view of the filesystem.** The runner's `$HOME` and `/run` (which holds the host's
   resolver and bus sockets) are covered with empty tmpfs; `/tmp`, `/var/tmp` and `/dev/shm` are
-  private. The working directory, the slot's home and directories the request exposes are mounted
-  back at the same paths; Unix permissions still apply inside them. Toolchains under the runner's
+  private. The working directory, the slot's home and directories the request exposes (canonical
+  paths only, no symlinked components) are mounted back at the same paths; Unix permissions still apply inside them. Toolchains under the runner's
   home (`~/.cargo`, `~/.rustup`) must be exposed explicitly.
 - **An allowlisted environment.** It starts empty: `PATH`, `HOME` (the slot's), `LANG`, `TMPDIR`
   and the proxy variables, plus names the request inherits or sets. `SAVVAGENT_*`, `GH_TOKEN`,
@@ -82,6 +82,17 @@ gets fresh Linux user, network, mount, PID, IPC and UTS namespaces:
   points at the main repository's gitdir, which is under the hidden home unless exposed.
 - **A timeout.** On timeout the runner kills the sandbox's process group; `unshare --kill-child`
   and the PID namespace take every process inside down too, including ones that called `setsid`.
+- **Hardening.** Nested user namespaces are disabled inside the sandbox; the private tmpfs mounts
+  are capped at 1 GiB each; the egress proxy refuses names that resolve to loopback, private,
+  link-local or other non-public addresses (a literal address is allowed only when the allowlist
+  names it); relays are capped at 256 connections and time out after 15 idle minutes. The
+  worktree root is `1770` with the slot's group, and the slot's home is `0700`.
+
+Known limits, tracked in RUN-14: no cgroup memory, CPU or process limits yet; if the runner
+process itself dies abruptly, a running sandbox is not killed with it; file descriptors the runner
+leaked without close-on-exec (only possible from foreign code) would reach the command. Keep
+credentials out of `.git/config` (the slot can read `.git`), and give the runner's subordinate id
+range to the runner alone (not shared with rootless containers).
 
 ### Sandbox host setup
 
@@ -95,7 +106,8 @@ The sandbox needs no root at run time, but the host must provide (one-time, by a
 - A subordinate uid and gid range for the user the runner runs as, one id per slot. Most
   distributions create one with the user; otherwise
   `sudo usermod --add-subuids 200000-265535 --add-subgids 200000-265535 <runner-user>`.
-- `fs.protected_hardlinks=1` (the default on mainstream distributions).
+- `fs.protected_hardlinks=1` and `fs.protected_symlinks=1` (the defaults on mainstream
+  distributions; `Executor::new` refuses to start without them).
 
 Slot `n` runs as `start + n` of the user's first range (`SubordinateIds::slot`). The sandbox's
 integration tests (`cargo test -p savvagent-sandbox`) need the same setup and fail, rather than
