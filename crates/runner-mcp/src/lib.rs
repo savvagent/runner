@@ -22,8 +22,10 @@ pub mod auth;
 pub mod backoff;
 pub mod client;
 pub mod secret;
+pub mod tower;
 pub mod transport;
 
 pub use client::{McpClient, McpError};
 pub use secret::Secret;
+pub use tower::{ClaimRef, FailureKind, TowerApi};
 pub use transport::{HttpTransport, Transport, TransportError};

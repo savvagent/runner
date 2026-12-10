@@ -1,0 +1,439 @@
+//! The Tower and Tracker tools the runner calls, typed after the live tool schemas of
+//! Savvagent's unified MCP endpoint. Argument names are exactly the server's: camelCase for
+//! Tower's tools, snake_case for Tracker's. This crate depends on no savvagent-services crate
+//! (repo invariant); these types are the runner's own copy of the published contract.
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{McpClient, McpError, Secret};
+
+/// Why a job failed: `fail_job`'s closed `failureKind` taxonomy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FailureKind {
+    /// The agent lacked information it needed to do the work.
+    ContextMissing,
+    /// A tool or command it relied on errored.
+    ToolError,
+    /// It used an API, flag or symbol that does not exist.
+    HallucinatedApi,
+    /// It was going round in circles without progress.
+    InfiniteLoop,
+    /// The task could be read more than one way and it could not choose.
+    SpecAmbiguous,
+    /// A required gate (tests, lint, CI) did not pass.
+    GateFailed,
+    /// It needs a decision or action only a human can give.
+    BlockedOnHuman,
+    /// None of the above.
+    Other,
+}
+
+/// A job as Tower returns it; only the fields the runner reads.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Job {
+    pub id: String,
+    /// The claim generation (not a retry count).
+    #[serde(default)]
+    pub attempts: i32,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub ticket_ref: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub claim_expires_at: Option<String>,
+    #[serde(default)]
+    pub cancel_requested_at: Option<String>,
+    #[serde(default)]
+    pub ticket_stale: bool,
+}
+
+/// One job `claim_jobs` took: the job, the issue's context bundle, and the claim's token.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimedJob {
+    #[serde(flatten)]
+    pub job: Job,
+    /// The issue's context bundle (untrusted text inside is data, not instructions).
+    #[serde(default)]
+    pub context: Option<Value>,
+    #[serde(default)]
+    pub context_error: Option<String>,
+    #[serde(default)]
+    pub claim_token: Option<Secret>,
+}
+
+/// What every call acting for a claim needs: the job, the generation the runner holds, and the
+/// claim's token.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaimRef {
+    pub job: String,
+    pub attempts: i32,
+    pub claim_token: Secret,
+}
+
+/// `register_agent`'s answer.
+#[derive(Debug, Clone)]
+pub struct AgentRegistration {
+    pub name: String,
+    pub agent_token: Secret,
+}
+
+/// One piece of `record_evidence` evidence.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Evidence {
+    pub check: String,
+    pub kind: EvidenceKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ci_context: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ci_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceKind {
+    LocalCiStatus,
+    MergeSha,
+    Note,
+}
+
+/// An `escalate_issue` request: a decision (with optional `options`) or an action.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Escalation {
+    pub key: String,
+    pub reason: String,
+    pub kind: EscalationKind,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EscalationKind {
+    Decision,
+    Action,
+}
+
+/// A `file_issue` request (an issue, not an epic or chore: the runner files follow-ups).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NewIssue {
+    pub title: String,
+    #[serde(rename = "type")]
+    pub issue_type: IssueType,
+    pub priority: Priority,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_epic: Option<String>,
+    pub repo: String,
+    pub spec: IssueSpec,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueType {
+    Defect,
+    Feature,
+    Task,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Priority {
+    Urgent,
+    High,
+    Normal,
+    Low,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct IssueSpec {
+    pub goal: String,
+    pub acceptance_checks: Vec<Check>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub guardrails: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub non_goals: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Check {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub text: String,
+}
+
+#[derive(Deserialize)]
+struct JobsOut<T> {
+    jobs: Vec<T>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobOut {
+    job: Job,
+    /// `renew_claim` only, when it bound a token to a pre-token claim.
+    #[serde(default)]
+    claim_token: Option<Secret>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegisteredOut {
+    agent: RegisteredAgent,
+    agent_token: Secret,
+}
+
+#[derive(Deserialize)]
+struct RegisteredAgent {
+    name: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaimArgs<'a> {
+    job: &'a str,
+    expected_attempts: i32,
+    #[serde(with = "crate::secret::expose")]
+    claim_token: &'a Secret,
+}
+
+/// The typed calls. Cheap to share behind an `Arc`.
+#[derive(Debug)]
+pub struct TowerApi {
+    client: McpClient,
+}
+
+impl TowerApi {
+    pub fn new(client: McpClient) -> Self {
+        Self { client }
+    }
+
+    async fn call<T: DeserializeOwned>(&self, tool: &str, args: Value) -> Result<T, McpError> {
+        let value = self.client.call_tool(tool, args).await?;
+        serde_json::from_value(value)
+            .map_err(|err| McpError::Protocol(format!("{tool}: unexpected result: {err}")))
+    }
+
+    /// `register_agent`: create or resume the identity `name` on `host`. `takeover` resumes it
+    /// even if another process presented its token in the last 120 s.
+    pub async fn register_agent(
+        &self,
+        name: &str,
+        host: &str,
+        takeover: bool,
+    ) -> Result<AgentRegistration, McpError> {
+        let out: RegisteredOut = self
+            .call(
+                "register_agent",
+                json!({ "name": name, "host": host, "takeover": takeover }),
+            )
+            .await?;
+        Ok(AgentRegistration {
+            name: out.agent.name,
+            agent_token: out.agent_token,
+        })
+    }
+
+    /// `ready` for one repo: the jobs claimable now, in the order to take them.
+    pub async fn ready(&self, repo: &str, agent_token: &Secret) -> Result<Vec<Job>, McpError> {
+        let out: JobsOut<Job> = self
+            .call(
+                "ready",
+                json!({ "repo": repo, "agentToken": agent_token.expose() }),
+            )
+            .await?;
+        Ok(out.jobs)
+    }
+
+    /// `claim_jobs` for `jobs` with `ttl` seconds, labelled `agent`.
+    pub async fn claim_jobs(
+        &self,
+        jobs: &[&str],
+        ttl: i64,
+        agent: &str,
+        agent_token: &Secret,
+    ) -> Result<Vec<ClaimedJob>, McpError> {
+        let out: JobsOut<ClaimedJob> = self
+            .call(
+                "claim_jobs",
+                json!({
+                    "jobs": jobs,
+                    "ttl": ttl,
+                    "agent": agent,
+                    "agentToken": agent_token.expose(),
+                }),
+            )
+            .await?;
+        Ok(out.jobs)
+    }
+
+    /// `renew_claim` for `ttl` seconds from now. Returns the job and, when this renewal bound
+    /// one, the claim's new token.
+    pub async fn renew_claim(
+        &self,
+        claim: &ClaimRef,
+        ttl: i64,
+        agent_token: &Secret,
+    ) -> Result<(Job, Option<Secret>), McpError> {
+        let mut args = claim_args(claim);
+        args["ttl"] = json!(ttl);
+        args["agentToken"] = json!(agent_token.expose());
+        let out: JobOut = self.call("renew_claim", args).await?;
+        Ok((out.job, out.claim_token))
+    }
+
+    /// `complete_job` with a summary of what was done.
+    pub async fn complete_job(&self, claim: &ClaimRef, result: &str) -> Result<Job, McpError> {
+        let mut args = claim_args(claim);
+        args["result"] = json!(result);
+        let out: JobOut = self.call("complete_job", args).await?;
+        Ok(out.job)
+    }
+
+    /// `fail_job` with its `failureKind` and the reason.
+    pub async fn fail_job(
+        &self,
+        claim: &ClaimRef,
+        kind: FailureKind,
+        error: &str,
+    ) -> Result<Job, McpError> {
+        let mut args = claim_args(claim);
+        args["failureKind"] = json!(kind);
+        args["error"] = json!(error);
+        let out: JobOut = self.call("fail_job", args).await?;
+        Ok(out.job)
+    }
+
+    /// `get_job`.
+    pub async fn get_job(&self, job: &str) -> Result<Job, McpError> {
+        let out: JobOut = self.call("get_job", json!({ "job": job })).await?;
+        Ok(out.job)
+    }
+
+    /// Tracker's `record_evidence` on issue `key`, for the claim whose token is given.
+    pub async fn record_evidence(
+        &self,
+        key: &str,
+        evidence: &Evidence,
+        claim_token: &Secret,
+    ) -> Result<Value, McpError> {
+        self.call(
+            "record_evidence",
+            json!({ "key": key, "evidence": evidence, "claim_token": claim_token.expose() }),
+        )
+        .await
+    }
+
+    /// Tracker's `escalate_issue`.
+    pub async fn escalate_issue(&self, escalation: &Escalation) -> Result<Value, McpError> {
+        self.call("escalate_issue", json!(escalation)).await
+    }
+
+    /// Tracker's `add_issue_note`.
+    pub async fn add_issue_note(&self, key: &str, text: &str) -> Result<Value, McpError> {
+        self.call("add_issue_note", json!({ "key": key, "text": text }))
+            .await
+    }
+
+    /// Tracker's `file_issue`.
+    pub async fn file_issue(&self, issue: &NewIssue) -> Result<Value, McpError> {
+        self.call("file_issue", json!(issue)).await
+    }
+
+    /// Tracker's `close_issue`, for the claim whose token is given.
+    pub async fn close_issue(&self, key: &str, claim_token: &Secret) -> Result<Value, McpError> {
+        self.call(
+            "close_issue",
+            json!({ "key": key, "claim_token": claim_token.expose() }),
+        )
+        .await
+    }
+}
+
+fn claim_args(claim: &ClaimRef) -> Value {
+    json!(ClaimArgs {
+        job: &claim.job,
+        expected_attempts: claim.attempts,
+        claim_token: &claim.claim_token,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{ClaimRef, ClaimedJob, FailureKind, claim_args};
+    use crate::Secret;
+
+    #[test]
+    fn failure_kinds_use_the_server_spelling() {
+        let all = [
+            (FailureKind::ContextMissing, "CONTEXT_MISSING"),
+            (FailureKind::ToolError, "TOOL_ERROR"),
+            (FailureKind::HallucinatedApi, "HALLUCINATED_API"),
+            (FailureKind::InfiniteLoop, "INFINITE_LOOP"),
+            (FailureKind::SpecAmbiguous, "SPEC_AMBIGUOUS"),
+            (FailureKind::GateFailed, "GATE_FAILED"),
+            (FailureKind::BlockedOnHuman, "BLOCKED_ON_HUMAN"),
+            (FailureKind::Other, "OTHER"),
+        ];
+        for (kind, text) in all {
+            assert_eq!(json!(kind), json!(text));
+        }
+    }
+
+    #[test]
+    fn claim_args_carry_generation_and_token() {
+        let claim = ClaimRef {
+            job: "job-1".into(),
+            attempts: 2,
+            claim_token: Secret::new("sav_clm_abcdefghijklmnop"),
+        };
+        assert_eq!(
+            claim_args(&claim),
+            json!({"job": "job-1", "expectedAttempts": 2, "claimToken": "sav_clm_abcdefghijklmnop"})
+        );
+    }
+
+    #[test]
+    fn a_claimed_job_decodes_from_the_server_shape() {
+        let claimed: ClaimedJob = serde_json::from_value(json!({
+            "id": "job-9", "attempts": 3, "status": "in-progress", "ticketRef": "RUN-9",
+            "title": "RUN-9", "claimExpiresAt": "2026-12-10T19:00:00Z", "ticketStale": false,
+            "metadata": {}, "context": {"issue": {"key": "RUN-9"}},
+            "claimToken": "sav_clm_abcdefghijklmnop"
+        }))
+        .expect("decodes");
+        assert_eq!(claimed.job.id, "job-9");
+        assert_eq!(claimed.job.attempts, 3);
+        assert_eq!(claimed.job.ticket_ref.as_deref(), Some("RUN-9"));
+        assert_eq!(claimed.context, Some(json!({"issue": {"key": "RUN-9"}})));
+        assert_eq!(
+            claimed.claim_token.as_ref().map(Secret::expose),
+            Some("sav_clm_abcdefghijklmnop")
+        );
+    }
+}
