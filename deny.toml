@@ -14,13 +14,7 @@ yanked = "deny"
 unmaintained = "workspace"
 # Each entry needs a reason: { id = "RUSTSEC-YYYY-NNNN", reason = "..." }, and comes out as soon
 # as the fix can land.
-ignore = [
-    # time 0.3.45: stack exhaustion when parsing RFC 2822 input. The workspace only formats and
-    # parses RFC 3339 (`time::serde::rfc3339`, `well_known::Rfc3339`), so the vulnerable parser
-    # is unreachable. Every patched release (>= 0.3.47) needs Rust 1.88; drop this entry when the
-    # workspace's rust-version moves from 1.85 to 1.88 and `cargo update -p time` takes it.
-    { id = "RUSTSEC-2026-0009", reason = "RFC 2822 parsing is unused; the fix needs MSRV 1.88: remove once rust-version is 1.88 or later" },
-]
+ignore = []
 
 [licenses]
 # Permissive licenses compatible with shipping an Apache-2.0 binary. This baseline is wider than

@@ -376,14 +376,13 @@ impl RunnerConfig {
             non_empty(&key, command)?;
         }
 
-        // No let-chain here: the workspace's rust-version is 1.85.
-        if let Some(usd) = self.budget.per_job_usd {
-            if !(usd.is_finite() && usd > 0.0) {
-                return Err(ConfigError::at(
-                    "budget.per_job_usd",
-                    format!("must be a positive number of dollars, got {usd}"),
-                ));
-            }
+        if let Some(usd) = self.budget.per_job_usd
+            && !(usd.is_finite() && usd > 0.0)
+        {
+            return Err(ConfigError::at(
+                "budget.per_job_usd",
+                format!("must be a positive number of dollars, got {usd}"),
+            ));
         }
         in_range(
             "budget.retry_context_bytes",

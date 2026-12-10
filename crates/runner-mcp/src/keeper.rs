@@ -341,9 +341,7 @@ fn end(shared: &Shared, job: &str, reason: LostReason, remove_record: bool) {
         return;
     };
     held.lost.send_replace(Some(reason));
-    if remove_record {
-        if let Err(err) = shared.state.remove(job) {
-            tracing::error!(job, error = %err, "could not remove a lost claim from the state file");
-        }
+    if remove_record && let Err(err) = shared.state.remove(job) {
+        tracing::error!(job, error = %err, "could not remove a lost claim from the state file");
     }
 }

@@ -442,12 +442,11 @@ impl Executor {
         // The environment travels on stdin, ahead of the command's own input. It fits in the pipe
         // buffer (`MAX_BLOCK_BYTES`), so this doesn't wait for the sandbox. If the sandbox died
         // before reading it, the write fails; the status says why.
-        if let Some(stdin) = sandboxed.stdin.as_mut() {
-            if let Err(e) = stdin.write_all(&block) {
-                if e.kind() != io::ErrorKind::BrokenPipe {
-                    return Err(Error::io("send the environment to the sandbox", e));
-                }
-            }
+        if let Some(stdin) = sandboxed.stdin.as_mut()
+            && let Err(e) = stdin.write_all(&block)
+            && e.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(Error::io("send the environment to the sandbox", e));
         }
         Ok(sandboxed)
     }
