@@ -1,0 +1,318 @@
+//! Sending the delivery to Tracker and watching the PR, against the fake Tower, on paused time.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::*;
+use savvagent_run_store::{Phase, Run, RunStore};
+use savvagent_runner_config::RunnerConfig;
+use savvagent_runner_deliver::{
+    DeliveryRecord, ForgeError, PrRef, PrState, PrStatus, WatchEnd, send_delivery, watch_pr,
+};
+use savvagent_runner_mcp::state::StateDir;
+use savvagent_runner_mcp::testkit::FakeTower;
+use savvagent_runner_mcp::tower::{
+    Evidence, EvidenceKind, IssueSpec, IssueType, NewIssue, Priority,
+};
+use savvagent_runner_mcp::{ClaimHandle, DispatchConfig, Dispatcher, McpClient, TowerApi};
+
+const GATED: &str = "0123456789abcdef0123456789abcdef01234567";
+const MERGE: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+struct Watched {
+    _tmp: tempfile::TempDir,
+    fake: Arc<FakeTower>,
+    d: Dispatcher,
+    handle: ClaimHandle,
+    run: Run,
+    config: RunnerConfig,
+    forge: Arc<FakeForge>,
+}
+
+async fn in_review(extra: &str, follow_ups: Vec<NewIssue>) -> Watched {
+    let fake = FakeTower::new();
+    fake.add_job("job-9", "RUN-9", "runner");
+    let tmp = tempfile::tempdir().unwrap();
+    let api = Arc::new(TowerApi::new(McpClient::new(fake.transport())));
+    let d = Dispatcher::start(
+        api,
+        DispatchConfig {
+            repos: vec!["runner".into()],
+            slots: 1,
+            host: "host-a".into(),
+            name_prefix: "runner".into(),
+        },
+        StateDir::open(&tmp.path().join("state")).unwrap(),
+        RunStore::open(tmp.path().join("runs")),
+    )
+    .await
+    .unwrap();
+    let handle = d.next_claim(1).await.unwrap();
+    let run = d.store().create_run("job-9", "RUN-9", T0).unwrap();
+    for phase in [
+        Phase::Preparing,
+        Phase::Working,
+        Phase::Verifying,
+        Phase::Delivering,
+        Phase::InReview,
+    ] {
+        run.set_phase(phase, T0).unwrap();
+    }
+    let mut record = DeliveryRecord::new("RUN-9", BRANCH, GATED);
+    record.pushed = Some(GATED.to_owned());
+    record.gated = Some(GATED.to_owned());
+    record.pr = Some(PrRef {
+        number: 7,
+        url: PR_URL.to_owned(),
+    });
+    record.evidence = ["AC-1", "AC-2"]
+        .iter()
+        .map(|check| Evidence {
+            check: (*check).to_owned(),
+            kind: EvidenceKind::Note,
+            sha: None,
+            text: format!("savvagent-runner: proved {check}"),
+            url: Some(PR_URL.to_owned()),
+            ci_context: None,
+            ci_state: None,
+            repo: None,
+        })
+        .collect();
+    record.follow_ups = follow_ups;
+    record.save(&run).unwrap();
+    Watched {
+        _tmp: tmp,
+        fake,
+        d,
+        handle,
+        run,
+        config: config(extra),
+        forge: FakeForge::new(),
+    }
+}
+
+impl Watched {
+    async fn watch(&self) -> WatchEnd {
+        watch_pr(
+            &self.d,
+            "job-9",
+            &self.run,
+            &self.config,
+            self.forge.clone(),
+            self.handle.lost.clone(),
+            || T0,
+        )
+        .await
+        .expect("the watch ends")
+    }
+
+    fn phase(&self) -> Phase {
+        self.run.summary().unwrap().current
+    }
+}
+
+fn follow_up(title: &str) -> NewIssue {
+    NewIssue {
+        title: title.to_owned(),
+        issue_type: IssueType::Task,
+        priority: Priority::Low,
+        parent_epic: Some("RUN-1".to_owned()),
+        repo: "runner".to_owned(),
+        spec: IssueSpec {
+            goal: "Tidy the widget module".to_owned(),
+            acceptance_checks: Vec::new(),
+            non_goals: Vec::new(),
+            guardrails: Vec::new(),
+        },
+        body: String::new(),
+    }
+}
+
+fn merged() -> PrStatus {
+    PrStatus {
+        state: PrState::Merged {
+            merge_sha: MERGE.to_owned(),
+        },
+        head_sha: GATED.to_owned(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_delivery_is_sent_once_with_follow_ups_held_for_triage() {
+    let w = in_review(
+        "",
+        vec![follow_up("Tidy widgets"), follow_up("Already there")],
+    )
+    .await;
+    w.fake.duplicate_title("Already there");
+    send_delivery(&w.d, "job-9", &w.run, &w.config)
+        .await
+        .unwrap();
+
+    let token = w.fake.claim_of("job-9").unwrap().token;
+    let evidence = w.fake.calls_named("record_evidence");
+    assert_eq!(evidence.len(), 2);
+    assert_eq!(evidence[0].args["key"], "RUN-9");
+    assert_eq!(evidence[0].args["evidence"]["check"], "AC-1");
+    assert_eq!(evidence[1].args["evidence"]["check"], "AC-2");
+    assert_eq!(evidence[0].args["claim_token"], token.as_str());
+
+    assert_eq!(w.fake.calls_named("file_issue").len(), 2);
+    // Only the newly filed one is held for triage.
+    let escalations = w.fake.calls_named("escalate_issue");
+    assert_eq!(escalations.len(), 1);
+    assert_eq!(escalations[0].args["key"], "RUN-901");
+    assert_eq!(escalations[0].args["kind"], "decision");
+    assert!(
+        escalations[0].args["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("DECISION: Triage"),
+        "{}",
+        escalations[0].args["reason"]
+    );
+
+    let notes = w.fake.calls_named("add_issue_note");
+    assert_eq!(notes.len(), 1);
+    let text = notes[0].args["text"].as_str().unwrap();
+    assert!(text.contains(PR_URL) && text.contains(GATED), "{text}");
+    assert!(text.contains("every 5 minute"), "{text}");
+
+    // Sending again (a restart) sends nothing twice.
+    send_delivery(&w.d, "job-9", &w.run, &w.config)
+        .await
+        .unwrap();
+    assert_eq!(w.fake.calls_named("record_evidence").len(), 2);
+    assert_eq!(w.fake.calls_named("file_issue").len(), 2);
+    assert_eq!(w.fake.calls_named("add_issue_note").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_merge_is_recorded_and_the_job_awaits_its_deploy() {
+    let w = in_review("", Vec::new()).await;
+    w.forge.answer(Ok(open(GATED)));
+    w.forge.answer(Ok(open(GATED)));
+    w.forge.answer(Ok(merged()));
+
+    let end = w.watch().await;
+    assert_eq!(
+        end,
+        WatchEnd::Merged {
+            merge_sha: MERGE.to_owned()
+        }
+    );
+    // Polled every 5 minutes, the first at once.
+    let calls = w.forge.log.lock().unwrap().status_calls.clone();
+    assert_eq!(calls.len(), 3);
+    for pair in calls.windows(2) {
+        assert_eq!(pair[1] - pair[0], Duration::from_secs(300));
+    }
+    assert!(
+        w.forge.log.lock().unwrap().merges.is_empty(),
+        "a human merges"
+    );
+
+    let evidence = w.fake.calls_named("record_evidence");
+    assert_eq!(evidence.len(), 2);
+    for (piece, check) in evidence.iter().zip(["AC-1", "AC-2"]) {
+        assert_eq!(piece.args["evidence"]["kind"], "merge_sha");
+        assert_eq!(piece.args["evidence"]["sha"], MERGE);
+        assert_eq!(piece.args["evidence"]["check"], check);
+    }
+    assert_eq!(w.phase(), Phase::Done);
+    assert_eq!(w.fake.calls_named("await_deploy").len(), 1);
+    assert_eq!(w.fake.job_status("job-9"), Some("awaiting-deploy"));
+    assert!(w.d.claim("job-9").is_none(), "the claim is released");
+    assert!(w.fake.attempts_named("confirm_merge_sha").is_empty());
+    assert!(w.fake.calls_named("close_issue").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_merge_close_closes_the_issue() {
+    let w = in_review("[handoff]\nafter_merge = \"close\"\n", Vec::new()).await;
+    w.forge.answer(Ok(merged()));
+    assert!(matches!(w.watch().await, WatchEnd::Merged { .. }));
+    assert_eq!(w.fake.calls_named("close_issue").len(), 1);
+    assert!(w.fake.calls_named("await_deploy").is_empty());
+    assert_eq!(w.fake.job_status("job-9"), Some("completed"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pr_closed_unmerged_fails_the_job_other() {
+    let w = in_review("", Vec::new()).await;
+    w.forge.answer(Ok(PrStatus {
+        state: PrState::Closed,
+        head_sha: GATED.to_owned(),
+    }));
+    assert_eq!(w.watch().await, WatchEnd::Closed);
+    assert_eq!(
+        w.fake.failure_of("job-9"),
+        Some(("OTHER".to_owned(), "PR closed by reviewer".to_owned()))
+    );
+    assert_eq!(w.phase(), Phase::Failed);
+    assert!(w.fake.calls_named("record_evidence").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_merge_merges_the_gated_head_only() {
+    let w = in_review("[handoff]\nmerge = \"auto\"\n", Vec::new()).await;
+    w.forge.answer(Ok(open(GATED)));
+    w.forge.answer(Ok(open(MERGE))); // someone pushed on top
+    w.forge.answer(Ok(merged()));
+    assert!(matches!(w.watch().await, WatchEnd::Merged { .. }));
+    let merges = w.forge.log.lock().unwrap().merges.clone();
+    assert_eq!(merges, vec![(7, GATED.to_owned())]);
+    let notes = w.fake.calls_named("add_issue_note");
+    assert_eq!(notes.len(), 1);
+    assert!(
+        notes[0].args["text"]
+            .as_str()
+            .unwrap()
+            .contains("will not merge it")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_pr_is_noted_once_and_the_watch_goes_on() {
+    let w = in_review("", Vec::new()).await;
+    for _ in 0..8 {
+        w.forge.answer(Err(ForgeError {
+            action: "read the PR",
+            detail: format!("HTTP 502 {SECRET}"),
+        }));
+    }
+    w.forge.answer(Ok(merged()));
+    assert!(matches!(w.watch().await, WatchEnd::Merged { .. }));
+    let notes = w.fake.calls_named("add_issue_note");
+    assert_eq!(notes.len(), 1);
+    let text = notes[0].args["text"].as_str().unwrap();
+    assert!(text.contains("6 checks in a row"), "{text}");
+    assert!(text.contains("HTTP 502"), "{text}");
+}
+
+#[test]
+fn the_runner_never_confirms_a_merge_sha() {
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+    for entry in std::fs::read_dir(src).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let calls = text
+            .lines()
+            .filter(|l| l.contains("\"confirm_merge_sha\"") || l.contains(".confirm_merge_sha("))
+            .count();
+        assert_eq!(calls, 0, "{}", path.display());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_lost_in_review_ends_the_watch_failed() {
+    let w = in_review("", Vec::new()).await;
+    w.forge.answer(Ok(open(GATED)));
+    w.fake.refuse_renewals("job-9", "not_claim_holder");
+    assert_eq!(w.watch().await, WatchEnd::Lost);
+    assert_eq!(w.phase(), Phase::Failed);
+    assert!(w.fake.calls_named("record_evidence").is_empty());
+    assert!(w.fake.calls_named("await_deploy").is_empty());
+}

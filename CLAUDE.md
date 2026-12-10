@@ -34,6 +34,10 @@ Savvagent only over the public MCP endpoint.
   hostile `report.json` reader, the verify gate and evidence checks (tests, named
   `[evidence.commands]`, symbols in the diff), escalation and follow-up triage, and the verdict
   the orchestrator acts on.
+- `crates/runner-deliver/`: `savvagent-runner-deliver`, delivery (design §6.8): the commit check,
+  `scan_push` and the push from the runner's clone, the PR through `gh` (argv only, text on stdin,
+  the token only in `GH_TOKEN`), `gate.full` on the pushed commit, evidence and follow-ups, and the
+  PR watcher that hands a merged job on with `await_deploy` or `close_issue`.
 - `rust-toolchain.toml`: the pinned toolchain (stable). The workspace uses edition 2024.
 - `.github/workflows/ci.yml`: the CI gates (fmt, clippy, test, deny) on pull requests and pushes
   to `main`.

@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn printable_tail_keeps_the_end_without_control_characters() {
-        assert_eq!(printable_tail(b"abc\x1b[31mdef\n", 4), "mdef");
+        assert_eq!(printable_tail(b"abc\x1b[31mdef\n", 5), "mdef");
         assert_eq!(printable_tail(b"a\x07b", 10), "a b");
     }
 }
