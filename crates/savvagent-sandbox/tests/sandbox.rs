@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use savvagent_sandbox::{
     DEFAULT_MEMORY_BYTES, DEFAULT_TASKS, EgressAllowlist, EnvPolicy, ExecOutput, ExecRequest,
-    ExecStatus, Executor, SandboxConfig, SubordinateIds,
+    ExecStatus, Executor, LoopbackService, PROXY_PORT, SandboxConfig, SubordinateIds,
 };
 
 const SECRET: &str = "sav_clm_runner_state_secret";
@@ -328,6 +328,62 @@ fn ac3_egress_reaches_allowlisted_hosts_only() {
     let text = stdout(&out);
     assert!(!text.contains("-OK"), "{text}");
     drop(other);
+}
+
+/// A runner-side service that answers one HTTP request with what it was asked for.
+struct HttpService;
+
+impl LoopbackService for HttpService {
+    fn serve(&self, conn: std::os::unix::net::UnixStream) {
+        let mut reader = BufReader::new(&conn);
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line);
+        let body = format!("served {}", line.trim());
+        let _ = (&conn).write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
+    }
+}
+
+// RUN-16: a runner-side service is reached on its loopback port, directly: the proxy variables
+// are set, and only `NO_PROXY` keeps curl from sending the request to the egress proxy (which
+// would refuse plain HTTP).
+#[test]
+fn a_loopback_service_is_reached_from_inside() {
+    let f = fixture(33);
+    let svc: std::sync::Arc<dyn LoopbackService> = std::sync::Arc::new(HttpService);
+    let out = run(
+        &f,
+        &sh(
+            &f,
+            "test -n \"$HTTP_PROXY\" && test \"$NO_PROXY\" = localhost,127.0.0.1,::1 && \
+             curl -sS --max-time 20 http://127.0.0.1:3129/v1/ping",
+        )
+        .service(3129, svc),
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "served GET /v1/ping HTTP/1.1");
+    assert!(out.egress_denied.is_empty(), "{:?}", out.egress_denied);
+}
+
+#[test]
+fn loopback_service_ports_are_validated() {
+    let f = fixture(34);
+    let svc: std::sync::Arc<dyn LoopbackService> = std::sync::Arc::new(HttpService);
+    for ports in [vec![0], vec![PROXY_PORT], vec![3129, 3129]] {
+        let mut req = sh(&f, "true");
+        for p in &ports {
+            req = req.service(*p, std::sync::Arc::clone(&svc));
+        }
+        assert!(
+            matches!(f.exec.run(&req), Err(savvagent_sandbox::Error::Invalid(_))),
+            "{ports:?}"
+        );
+    }
 }
 
 #[test]

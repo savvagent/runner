@@ -7,7 +7,9 @@
 //!   ([`SubordinateIds`]), so it can't read the runner's 0600 state or touch its processes.
 //! - **Network.** Only loopback exists. A bridge on `127.0.0.1:3128` forwards to an HTTP CONNECT
 //!   proxy in the runner that dials only the request's [`EgressAllowlist`]; the proxy variables
-//!   point there. Nothing else, DNS included, can leave.
+//!   point there, and `NO_PROXY` exempts loopback. A request may also name runner-side
+//!   [`LoopbackService`]s, each reached on its own loopback port through the same kind of bridge.
+//!   Nothing else, DNS included, can leave.
 //! - **Mount.** The runner's home and `/run` are covered with empty tmpfs, `/tmp`, `/var/tmp` and
 //!   `/dev/shm` are private, and only the working directory, the slot's home and explicitly
 //!   exposed directories are mounted back.
@@ -31,6 +33,7 @@ pub mod helper;
 mod limits;
 mod proxy;
 mod relay;
+mod service;
 mod subid;
 mod workspace;
 
@@ -42,4 +45,5 @@ pub use executor::{
     SandboxedChild, default_helper_path,
 };
 pub use limits::{DEFAULT_MEMORY_BYTES, DEFAULT_TASKS, ResourceLimits};
+pub use service::LoopbackService;
 pub use subid::{IdRange, SlotIds, SubordinateIds};
