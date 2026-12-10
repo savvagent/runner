@@ -542,6 +542,32 @@ fn exit_codes_and_signals_are_reported() {
     assert_eq!(run(&f, &missing).status, ExecStatus::Exited(127));
 }
 
+// RUN-11 AC-3: a lost claim first asks the agent to stop. `terminate` sends SIGTERM, which a
+// command can handle; the sandbox then ends without a kill.
+#[test]
+fn terminate_asks_the_command_to_stop() {
+    let f = fixture(35);
+    let script = "trap 'echo got-term > term; exit 0' TERM; : > ready; \
+                  while :; do sleep 0.1; done";
+    let req = ExecRequest::new("sh", &f.workspace, Duration::from_secs(60)).args(["-c", script]);
+    let mut child = f.exec.spawn(&req).expect("spawn");
+    let ready = f.workspace.join("ready");
+    let started = Instant::now();
+    while !ready.exists() {
+        assert_eq!(child.try_wait().expect("poll"), None, "ended early");
+        assert!(started.elapsed() < Duration::from_secs(20), "never ready");
+        thread::sleep(Duration::from_millis(20));
+    }
+    child.terminate().expect("terminate");
+    let status = child
+        .wait_timeout(Duration::from_secs(10))
+        .expect("wait")
+        .expect("the command stopped within 10 s of SIGTERM");
+    assert_ne!(status, ExecStatus::TimedOut);
+    // Terminating a finished command is a no-op.
+    child.terminate().expect("terminate again");
+}
+
 #[test]
 fn stdin_reaches_the_command_after_the_environment_block() {
     let f = fixture(22);

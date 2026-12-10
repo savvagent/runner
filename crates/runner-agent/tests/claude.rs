@@ -266,6 +266,13 @@ impl LaunchedProcess for FakeProcess {
         let _ = self.child.kill();
         Ok(())
     }
+    fn terminate(&mut self) -> savvagent_sandbox::Result<()> {
+        // SIGTERM, as the sandbox sends it.
+        let _ = Command::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .status();
+        Ok(())
+    }
 }
 
 impl Launcher for FakeLauncher {
@@ -581,6 +588,28 @@ fn resume_is_refused_while_running_and_stop_kills() {
             code: None
         }]
     );
+}
+
+// RUN-11 AC-3: a lost claim terminates the agent first; the process gets SIGTERM and its Exit is
+// read like any other.
+#[test]
+fn terminate_sends_sigterm_to_the_running_agent() {
+    let s = setup();
+    let launcher = FakeLauncher::new(&s.root(), [Script::Hang]);
+    let mut run = s
+        .adapter(Arc::clone(&launcher))
+        .start(s.request("c"))
+        .expect("start");
+    run.terminate().expect("terminate");
+    assert_eq!(
+        until_exit(run.as_ref()),
+        [AgentEvent::Exit {
+            at: EPOCH,
+            code: None
+        }]
+    );
+    let status = run.stop().expect("stop after exit");
+    assert_eq!(status, ExecStatus::Signaled(15), "{status:?}");
 }
 
 #[test]

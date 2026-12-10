@@ -633,6 +633,15 @@ impl AgentRun for ClaudeRun {
         self.launch(false, message.as_bytes().to_vec())
     }
 
+    fn terminate(&mut self) -> Result<(), AgentError> {
+        if let Some(current) = &self.current {
+            lock(&current.proc)
+                .terminate()
+                .map_err(launch_err("terminate claude"))?;
+        }
+        Ok(())
+    }
+
     fn stop(&mut self) -> Result<ExecStatus, AgentError> {
         if let Some(current) = &self.current {
             lock(&current.proc)

@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use savvagent_run_store::{Phase, Run, StoreError};
@@ -47,6 +48,29 @@ impl SupervisorSettings {
     }
 }
 
+/// How often a supervisor with a [`StopFlag`] looks at it while it waits for events.
+pub const STOP_POLL: Duration = Duration::from_secs(1);
+
+/// Asks a running attempt to stop from another thread (the slot, when its claim is lost). Cheap
+/// to clone; every clone is the same flag.
+#[derive(Debug, Clone, Default)]
+pub struct StopFlag(Arc<AtomicBool>);
+
+impl StopFlag {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Asks the attempt to stop. It stops within [`STOP_POLL`] of this.
+    pub fn trip(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_tripped(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 /// How an attempt ended.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
@@ -61,6 +85,10 @@ pub enum Outcome {
     },
     /// The run is over and in `escalated`.
     Escalated { note: TrackerNote },
+    /// The [`StopFlag`] tripped: the agent was asked to stop (SIGTERM), given
+    /// `drain_timeout` (10 s) to exit, and killed (`killed`) if it hadn't. The phase is left as
+    /// it was; the caller ends the run.
+    Stopped { killed: bool },
 }
 
 /// What [`Supervisor::enforce_scope`] found: the authoritative scope check outside an attempt.
@@ -115,6 +143,7 @@ pub struct Supervisor {
     handoff: Arc<dyn Handoff>,
     clock: Arc<dyn Clock>,
     retry_context_bytes: usize,
+    stop: Option<StopFlag>,
 }
 
 /// What the supervisor watches and acts through, besides the run and the config.
@@ -198,7 +227,16 @@ impl Supervisor {
             handoff,
             clock,
             retry_context_bytes: config.budget.retry_context_bytes as usize,
+            stop: None,
         })
+    }
+
+    /// Stops every later attempt when `flag` trips: the agent gets SIGTERM
+    /// ([`AgentRun::terminate`]), then `drain_timeout` to exit, then SIGKILL
+    /// ([`AgentRun::stop`]), and the attempt returns [`Outcome::Stopped`]. While a flag is set the
+    /// supervisor waits for events at most [`STOP_POLL`] at a time.
+    pub fn stop_on(&mut self, flag: StopFlag) {
+        self.stop = Some(flag);
     }
 
     /// The job's counters.
@@ -315,6 +353,9 @@ impl Supervisor {
             poll_failures: 0,
         };
         loop {
+            if self.stop.as_ref().is_some_and(StopFlag::is_tripped) {
+                return self.stop_requested(agent, source, &mut attempt);
+            }
             if let Some(outcome) = self.due_checks(agent, source, &mut attempt)? {
                 return Ok(outcome);
             }
@@ -323,7 +364,10 @@ impl Supervisor {
                 .next_poll
                 .min(attempt.stall.deadline())
                 .min(self.budget.deadline(self.ledger.started()));
-            let wait = since(wake, now).max(Duration::from_millis(1));
+            let mut wait = since(wake, now).max(Duration::from_millis(1));
+            if self.stop.is_some() {
+                wait = wait.min(STOP_POLL);
+            }
             match source.next(agent, wait) {
                 Next::Timeout => {}
                 Next::Closed => {
@@ -813,6 +857,56 @@ impl Supervisor {
         Ok(Outcome::Escalated {
             note: self.end_escalated((reason, detail))?,
         })
+    }
+
+    /// The stop flag tripped: SIGTERM, up to `drain_timeout` for the `Exit`, then SIGKILL.
+    fn stop_requested(
+        &mut self,
+        agent: &mut dyn AgentRun,
+        source: &mut dyn EventSource,
+        attempt: &mut Attempt,
+    ) -> Result<Outcome, SupervisorError> {
+        if !attempt.running {
+            return Ok(Outcome::Stopped { killed: false });
+        }
+        attempt.running = false;
+        let asked = agent.terminate();
+        self.record_action("terminate", None, "")?;
+        if let Err(err) = asked {
+            self.record_action("terminate_failed", None, &err.to_string())?;
+        } else if self.drain(agent, source)? {
+            return Ok(Outcome::Stopped { killed: false });
+        }
+        if let Drain::StopFailed(detail) = self.stop_and_drain(agent, source)? {
+            self.record_action("stop_failed", None, &detail)?;
+        }
+        Ok(Outcome::Stopped { killed: true })
+    }
+
+    /// Reads events for up to `drain_timeout`; true once the process's `Exit` (or the end of the
+    /// stream) is read.
+    fn drain(
+        &mut self,
+        agent: &mut dyn AgentRun,
+        source: &mut dyn EventSource,
+    ) -> Result<bool, SupervisorError> {
+        let deadline = self.clock.now() + self.settings.drain_timeout;
+        loop {
+            let left = since(deadline, self.clock.now());
+            if left.is_zero() {
+                return Ok(false);
+            }
+            match source.next(agent, left) {
+                Next::Event(event) => {
+                    self.record_event(&event)?;
+                    if matches!(event, AgentEvent::Exit { .. }) {
+                        return Ok(true);
+                    }
+                }
+                Next::Timeout => {}
+                Next::Closed => return Ok(true),
+            }
+        }
     }
 
     /// Kills the agent's process and reads its remaining events, up to its `Exit`.

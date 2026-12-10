@@ -13,8 +13,8 @@ use savvagent_runner_agent::{AgentError, AgentEvent, AgentRun, ExecStatus};
 use savvagent_runner_config::RunnerConfig;
 use savvagent_runner_supervisor::{
     ChannelSource, Clock, Handoff, HandoffError, ManualClock, NoHandoff, Outcome, RepoPath,
-    ScopeCheck, ScriptedSource, Step, Supervisor, SupervisorParts, SupervisorSettings, Worktree,
-    WorktreeError,
+    ScopeCheck, ScriptedSource, Step, StopFlag, Supervisor, SupervisorParts, SupervisorSettings,
+    Worktree, WorktreeError,
 };
 use time::OffsetDateTime;
 use time::macros::datetime;
@@ -27,6 +27,7 @@ const SENTINEL: &str = "SENTINEL-7f3a";
 
 #[derive(Default)]
 struct AgentLog {
+    terminates: usize,
     stops: usize,
     resumes: Vec<String>,
 }
@@ -35,6 +36,8 @@ struct FakeAgent {
     rx: Receiver<AgentEvent>,
     log: Arc<Mutex<AgentLog>>,
     fail_stop: bool,
+    /// Where `terminate` sends the process's Exit, for an agent that obeys SIGTERM.
+    exit_on_terminate: Option<Sender<AgentEvent>>,
 }
 
 impl FakeAgent {
@@ -46,6 +49,7 @@ impl FakeAgent {
                 rx,
                 log: Arc::clone(&log),
                 fail_stop: false,
+                exit_on_terminate: None,
             },
             tx,
             log,
@@ -60,6 +64,14 @@ impl AgentRun for FakeAgent {
 
     fn resume(&mut self, message: &str) -> Result<(), AgentError> {
         self.log.lock().unwrap().resumes.push(message.to_owned());
+        Ok(())
+    }
+
+    fn terminate(&mut self) -> Result<(), AgentError> {
+        self.log.lock().unwrap().terminates += 1;
+        if let Some(tx) = &self.exit_on_terminate {
+            tx.send(AgentEvent::Exit { at: T0, code: None }).unwrap();
+        }
         Ok(())
     }
 
@@ -927,4 +939,87 @@ fn enforce_scope_escalates_when_the_tree_cannot_be_reclaimed() {
         panic!("expected escalation");
     };
     assert!(note.as_str().contains("could not be checked"), "{note}");
+}
+
+// ---- stop flag (RUN-11 AC-3) ----
+
+fn action_times(run: &Run) -> Vec<(String, String)> {
+    events(run)
+        .iter()
+        .filter(|e| e["kind"] == "supervisor")
+        .map(|e| {
+            (
+                e["action"].as_str().unwrap().to_owned(),
+                e["at"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_tripped_stop_flag_terminates_then_kills_after_ten_seconds() {
+    let mut h = harness(&config(""));
+    let flag = StopFlag::new();
+    h.sup.stop_on(flag.clone());
+    let (mut agent, _tx, log) = FakeAgent::new();
+    // The agent ignores SIGTERM: nothing but silence follows.
+    let mut source = ScriptedSource::new(h.clock.clone(), [wait(60 * MIN)]);
+    flag.trip();
+    let outcome = h.sup.run_attempt(&mut agent, &mut source).unwrap();
+    assert_eq!(outcome, Outcome::Stopped { killed: true });
+    assert_eq!(log.lock().unwrap().terminates, 1);
+    assert_eq!(log.lock().unwrap().stops, 1);
+    let times = action_times(&h.run);
+    assert_eq!(
+        times[0],
+        ("terminate".to_owned(), "2026-12-10T12:00:00Z".to_owned())
+    );
+    assert_eq!(
+        times[1],
+        ("stop".to_owned(), "2026-12-10T12:00:10Z".to_owned())
+    );
+    // The phase is the caller's to end.
+    assert_eq!(h.run.summary().unwrap().current, Phase::Working);
+}
+
+#[test]
+fn an_agent_that_exits_on_sigterm_is_not_killed() {
+    let mut h = harness(&config(""));
+    let flag = StopFlag::new();
+    h.sup.stop_on(flag.clone());
+    let (mut agent, _tx, log) = FakeAgent::new();
+    let mut source =
+        ScriptedSource::new(h.clock.clone(), [wait(Duration::from_secs(3)), exit(None)]);
+    flag.trip();
+    let outcome = h.sup.run_attempt(&mut agent, &mut source).unwrap();
+    assert_eq!(outcome, Outcome::Stopped { killed: false });
+    assert_eq!(log.lock().unwrap().terminates, 1);
+    assert_eq!(log.lock().unwrap().stops, 0);
+    assert_eq!(h.clock.now(), T0 + Duration::from_secs(3));
+}
+
+#[test]
+fn a_flag_tripped_mid_attempt_is_seen_within_a_second() {
+    let mut h = harness(&config(""));
+    let flag = StopFlag::new();
+    h.sup.stop_on(flag.clone());
+    let (mut agent, tx, log) = FakeAgent::new();
+    agent.exit_on_terminate = Some(tx.clone());
+    let tripper = flag.clone();
+    // Real time: the channel source waits at most STOP_POLL between looks at the flag.
+    let started = std::time::Instant::now();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        tripper.trip();
+    });
+    let outcome = h.sup.run_attempt(&mut agent, &mut ChannelSource).unwrap();
+    handle.join().unwrap();
+    drop(tx);
+    assert_eq!(outcome, Outcome::Stopped { killed: false });
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(log.lock().unwrap().terminates, 1);
 }
