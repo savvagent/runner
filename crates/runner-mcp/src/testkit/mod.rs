@@ -80,6 +80,7 @@ struct Inner {
     refuse_renewals: HashMap<String, String>,
     refuse_claims: HashMap<String, String>,
     refuse_finishes: HashMap<String, String>,
+    refuse_tools: HashMap<String, String>,
     omit_token: Vec<String>,
     rotate_tokens: bool,
     minted: u64,
@@ -153,6 +154,13 @@ impl FakeTower {
         self.lock()
             .refuse_finishes
             .insert(job.to_owned(), code.to_owned());
+    }
+
+    /// Refuse every call of tool `name` (for any job) with Tower code `code` (not retriable).
+    pub fn refuse_tool(&self, name: &str, code: &str) {
+        self.lock()
+            .refuse_tools
+            .insert(name.to_owned(), code.to_owned());
     }
 
     /// Answer every successful `renew_claim` with a fresh `claimToken`, which replaces the old
@@ -387,6 +395,9 @@ impl Inner {
     }
 
     fn call(&mut self, tool: &str, args: &Value) -> ToolResult {
+        if let Some(code) = self.refuse_tools.get(tool) {
+            return Err(refuse(code));
+        }
         match tool {
             "register_agent" => self.register_agent(args),
             "ready" => {
