@@ -42,8 +42,9 @@ pub enum AgentError {
     Busy,
 }
 
-/// A model API key. It is handed to the agent only through the sandbox's environment, never in
-/// argv; `Debug` never prints it.
+/// A model API key. It stays in the runner: the adapter's model endpoint adds it to the agent's
+/// requests ([`crate::model_proxy`]), so it never enters the sandbox, argv or a log; `Debug` never
+/// prints it.
 #[derive(Clone)]
 pub struct ApiKey(String);
 
@@ -60,7 +61,7 @@ impl ApiKey {
         Ok(Self(key))
     }
 
-    /// The key itself, to put in the sandbox environment.
+    /// The key itself, for the runner-side model endpoint to send upstream.
     pub fn expose(&self) -> &str {
         &self.0
     }
@@ -94,8 +95,9 @@ pub struct RunRequest {
     pub contract: String,
     /// Wall-clock limit for each agent process; the sandbox is killed when it passes.
     pub timeout: Duration,
-    /// Egress rules beyond the model API (package registries, the git remote), in
-    /// [`savvagent_sandbox::EgressAllowlist`] syntax.
+    /// Egress rules (package registries, the git remote), in
+    /// [`savvagent_sandbox::EgressAllowlist`] syntax. The model API needs none: the agent reaches
+    /// it through the runner's model endpoint.
     pub extra_egress: Vec<String>,
     /// A spend cap the agent enforces on itself, if it supports one.
     pub max_budget_usd: Option<f64>,

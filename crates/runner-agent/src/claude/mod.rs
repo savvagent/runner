@@ -13,10 +13,22 @@
 //! - **No outside settings.** `--setting-sources ""` loads no user, project or local settings
 //!   (their hooks, permissions and MCP servers), and `CLAUDE_CONFIG_DIR` points at the run's own
 //!   `agent_home`, so nothing an earlier job left in the slot's home is read.
-//! - **Credentials.** `ANTHROPIC_API_KEY` is set in the sandbox environment, which travels on the
-//!   sandbox helper's stdin, never in argv. It is the only credential the sandbox has.
-//! - **Egress.** `api.anthropic.com:443` plus the request's extra rules; the non-essential
-//!   traffic Claude Code would send elsewhere is switched off.
+//! - **Credentials.** The API key never enters the sandbox (RUN-16). Each run starts a
+//!   [`ModelProxy`] in the runner, reached inside the sandbox on `127.0.0.1:`[`MODEL_PORT`]:
+//!   `ANTHROPIC_BASE_URL` points there and `ANTHROPIC_API_KEY` holds the run's token, which only
+//!   that proxy accepts; it adds the real key on the runner side. The token travels in the
+//!   sandbox environment (on the helper's stdin, never in argv) and is redacted from the
+//!   transcript like the key. It is the only credential the sandbox has.
+//! - **Egress.** Only the request's extra rules: the model API is reached through the proxy, not
+//!   the egress allowlist. The non-essential traffic Claude Code would send elsewhere is switched
+//!   off.
+//! - **No `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`.** Checked live on 2.1.341 (RUN-16, AC-4): it does
+//!   hide `ANTHROPIC_API_KEY` from the Bash tool's children (and runs each shell under bubblewrap
+//!   in its own user and PID namespaces), but it also forces the permission mode to `default`,
+//!   leaves about 20 empty placeholder files and directories (`.env*`, `package.json`, lockfiles,
+//!   `.gitmodules`, `node_modules/.bin`, ...) in the working directory, which would be committed
+//!   into the job's branch, and needs the nested user namespaces this sandbox disables. With the
+//!   key kept out, what it would hide is the run's loopback token, which is not worth that.
 //!
 //! The flags were checked against `claude --help` of the versions [`version`] accepts; preflight
 //! refuses any other version (`--bare` was not usable: on 2.1.341 it removes the Glob, Grep and
@@ -41,6 +53,8 @@ use time::OffsetDateTime;
 use crate::adapter::{AdapterInfo, AgentAdapter, AgentError, AgentRun, ApiKey, RunRequest};
 use crate::event::AgentEvent;
 use crate::launch::{LaunchSpec, LaunchedProcess, Launcher};
+pub use crate::model_proxy::MODEL_HOST;
+use crate::model_proxy::ModelProxy;
 
 /// The adapter's id.
 pub const ID: &str = "claude-code";
@@ -48,8 +62,9 @@ pub const ID: &str = "claude-code";
 pub const TOOLS: &str = "Read,Edit,Write,Glob,Grep,Bash";
 /// The MCP configuration passed with `--strict-mcp-config`: no servers at all.
 pub const MCP_CONFIG: &str = r#"{"mcpServers":{}}"#;
-/// The model API, the only egress the agent always has.
-pub const API_EGRESS: &str = "api.anthropic.com:443";
+/// The loopback port the run's [`ModelProxy`] listens on inside the sandbox; `ANTHROPIC_BASE_URL`
+/// points there.
+pub const MODEL_PORT: u16 = 3129;
 /// Managed (policy) configuration an administrator can install on the host. It applies whatever
 /// `--setting-sources` and `--strict-mcp-config` say (MCP servers, hooks, environment, an API key
 /// helper), and `/etc` is visible in the sandbox, so the adapter refuses to run while any exists.
@@ -242,6 +257,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 .collect(),
             egress: Vec::new(),
             expose: self.install_dir().into_iter().collect(),
+            services: Vec::new(),
         };
         let mut proc = self
             .launcher
@@ -297,12 +313,15 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 "max_budget_usd must be positive".into(),
             ));
         }
-        if let Some(run) = &req.transcript
-            && !run.register_secret(self.config.api_key.expose())
-        {
-            return Err(AgentError::Invalid(
-                "the API key is too short to be redacted from the transcript".into(),
-            ));
+        let model = Arc::new(ModelProxy::new(self.config.api_key.clone())?);
+        if let Some(run) = &req.transcript {
+            if !run.register_secret(self.config.api_key.expose()) {
+                return Err(AgentError::Invalid(
+                    "the API key is too short to be redacted from the transcript".into(),
+                ));
+            }
+            // Long enough by construction; a false return can't happen.
+            let _ = run.register_secret(model.token());
         }
         let transcript = req.transcript.map(|run| Arc::new(Transcript::new(run)));
         let session = new_session_id()?;
@@ -317,6 +336,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
             extra_egress: req.extra_egress,
             max_budget_usd: req.max_budget_usd,
             transcript,
+            model,
             session,
             tx,
             rx,
@@ -415,6 +435,8 @@ pub struct ClaudeRun {
     extra_egress: Vec<String>,
     max_budget_usd: Option<f64>,
     transcript: Option<Arc<Transcript>>,
+    /// The run's model endpoint: one token for every process of the run, gone with the run.
+    model: Arc<ModelProxy>,
     session: String,
     tx: Sender<AgentEvent>,
     rx: Receiver<AgentEvent>,
@@ -463,9 +485,14 @@ impl ClaudeRun {
             Session::Resume(&self.session)
         };
         let mut env: Vec<(String, OsString)> = vec![
+            // The run's token, not the key: see the module docs.
             (
                 "ANTHROPIC_API_KEY".to_owned(),
-                OsString::from(self.config.api_key.expose()),
+                OsString::from(self.model.token()),
+            ),
+            (
+                "ANTHROPIC_BASE_URL".to_owned(),
+                OsString::from(format!("http://127.0.0.1:{MODEL_PORT}")),
             ),
             (
                 "CLAUDE_CONFIG_DIR".to_owned(),
@@ -477,16 +504,16 @@ impl ClaudeRun {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), OsString::from(v))),
         );
-        let mut egress = vec![API_EGRESS.to_owned()];
-        egress.extend(self.extra_egress.iter().cloned());
+        let model: Arc<dyn savvagent_sandbox::LoopbackService> = self.model.clone();
         LaunchSpec {
             program: self.config.program.clone(),
             args: args(session, self.config.model.as_deref(), self.max_budget_usd),
             cwd: self.worktree.clone(),
             timeout: self.timeout,
             env,
-            egress,
+            egress: self.extra_egress.clone(),
             expose: self.install_dir.iter().cloned().collect(),
+            services: vec![(MODEL_PORT, model)],
         }
     }
 
