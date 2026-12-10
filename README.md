@@ -5,7 +5,8 @@ agent (Claude Code first) on each one in a sandbox. The coordination protocol, v
 decision that a job is done and the delivery of its pull request are owned by the runner's code,
 not by the model. It talks to Savvagent only over the public MCP endpoint.
 
-The runner itself is still landing story by story. Today the binary reads its run store:
+v1 is complete on `main` (see [Status](#status)). `savvagent-runner run` is the long-running
+worker (see [Running the runner](#running-the-runner)); the other commands read its run store:
 
 ```sh
 savvagent-runner status          # one line per job: issue, phase, elapsed, retries, cost
@@ -448,6 +449,28 @@ pull request as the final check. A gate that exits 0 without a usable JUnit file
    gated commit and its base is the trunk, with its own commit message (`Refs <issue>`), never the
    PR's text. A PR merged at any other commit gets no evidence: the runner escalates it to a
    person and fails the job `BLOCKED_ON_HUMAN`. The runner never calls `confirm_merge_sha`.
+
+## Status
+
+v1 (Linux only, `merge = "human"` by default) is merged to `main`; there is no tagged release.
+Every piece is tested against a fake Tower, a fake `gh`, local bare remotes and a fake agent;
+nothing in CI talks to a real Savvagent, GitHub or model endpoint.
+
+| Area | Directory under `crates/` |
+|---|---|
+| Config, run store, `status`/`show`/`logs` | `runner-config`, `run-store`, `savvagent-runner` |
+| Sandbox (slot uids, namespaces, egress allowlist, limits) | `savvagent-sandbox` |
+| MCP client, dispatcher, claim keeper, restart recovery | `runner-mcp` |
+| Worktree prepare and base-commit blame | `runner-prepare` |
+| Agent contract and Claude Code adapter, model-key proxy | `runner-agent` |
+| Stall, loop, scope and budget detectors | `runner-supervisor` |
+| Verification and report triage | `runner-verify` |
+| Push, PR, full gate, watch and hand-off | `runner-deliver` |
+| N concurrent slots and the `run` command | `runner-slot`, `savvagent-runner` |
+
+Before a first live run, two open issues matter: the `run` command has no log subscriber yet, so
+library warnings and errors are dropped, and repos whose bootstrap or gates need network egress or
+a toolchain under the runner's home are not supported yet. Both are tracked in the RUN project.
 
 ## License
 
