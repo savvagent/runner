@@ -27,6 +27,10 @@ Savvagent only over the public MCP endpoint.
 - `crates/runner-supervisor/`: `savvagent-runner-supervisor`, the supervisor: records every agent
   event to `events.jsonl` and acts on the stall, loop, scope and budget detectors, counting retries
   and resumes separately; scope reverts walk the worktree without following symlinks.
+- `crates/runner-verify/`: `savvagent-runner-verify`, verify and triage (design §6.6, §6.7): the
+  hostile `report.json` reader, the verify gate and evidence checks (tests, named
+  `[evidence.commands]`, symbols in the diff), escalation and follow-up triage, and the verdict
+  the orchestrator acts on.
 - `rust-toolchain.toml`: the pinned toolchain (stable). The workspace uses edition 2024.
 - `.github/workflows/ci.yml`: the CI gates (fmt, clippy, test, deny) on pull requests and pushes
   to `main`.

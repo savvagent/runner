@@ -175,6 +175,9 @@ pub struct PolicyConfig {
     /// The only reasons an agent may stop to ask a person.
     pub human_only: Vec<String>,
     pub fix_allowance_lines: u32,
+    /// The most lines (added plus removed, against the base commit) a job's change may have.
+    /// A runnable guardrail that verify enforces (design §6.6.4). None: no limit.
+    pub max_diff_lines: Option<u32>,
     pub retries: u32,
     pub max_resumes: u32,
     pub stall_minutes: u32,
@@ -195,6 +198,7 @@ impl Default for PolicyConfig {
             .map(str::to_owned)
             .to_vec(),
             fix_allowance_lines: 20,
+            max_diff_lines: None,
             retries: 2,
             max_resumes: 3,
             stall_minutes: 15,
@@ -410,6 +414,9 @@ impl RunnerConfig {
             0,
             1000,
         )?;
+        if let Some(lines) = policy.max_diff_lines {
+            in_range("policy.max_diff_lines", lines, 1, 1_000_000)?;
+        }
         in_range("policy.retries", policy.retries, 0, 10)?;
         in_range("policy.max_resumes", policy.max_resumes, 0, 10)?;
         minutes("policy.stall_minutes", policy.stall_minutes)?;

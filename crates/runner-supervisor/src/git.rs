@@ -39,6 +39,61 @@ pub struct GitWorktree {
     base: String,
 }
 
+/// Who the runner commits the agent's work as (design §6.4: the agent never commits).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitIdentity {
+    name: String,
+    email: String,
+}
+
+impl CommitIdentity {
+    /// Refuses an empty name or email, and either holding a control character, `<` or `>`
+    /// (git would reject or misparse them in the commit header).
+    pub fn new(name: &str, email: &str) -> Result<Self, WorktreeError> {
+        let ok = |v: &str| {
+            !v.trim().is_empty()
+                && v.len() <= 256
+                && !v.chars().any(|c| c.is_control() || c == '<' || c == '>')
+        };
+        if !ok(name) || !ok(email) {
+            return Err(WorktreeError::Git {
+                action: "commit",
+                detail: "the commit identity must be a plain name and email".to_owned(),
+            });
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            email: email.to_owned(),
+        })
+    }
+}
+
+/// One file's line count in a diff (added plus removed; a binary file counts as one line).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffStat {
+    pub path: RepoPath,
+    pub lines: u64,
+}
+
+/// Whether `rev` is a full commit id (40 or 64 lowercase hex digits).
+fn is_full_id(rev: &str) -> bool {
+    (rev.len() == 40 || rev.len() == 64)
+        && rev
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn full_id(rev: &str) -> Result<&str, WorktreeError> {
+    if is_full_id(rev) {
+        Ok(rev)
+    } else {
+        Err(WorktreeError::Git {
+            action: "rev",
+            detail: "a revision must be a full commit id".to_owned(),
+        })
+    }
+}
+
 /// A base-commit tree entry: `<mode> <type> <oid>`.
 struct TreeEntry {
     mode: String,
@@ -50,11 +105,7 @@ impl GitWorktree {
     /// `base` must be a full commit id (40 or 64 lowercase hex digits) of a tree with no
     /// submodules. This runs git once (`ls-tree -r`) to check the latter.
     pub fn new(root: impl Into<PathBuf>, base: &str) -> Result<Self, WorktreeError> {
-        let valid = (base.len() == 40 || base.len() == 64)
-            && base
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if !valid {
+        if !is_full_id(base) {
             return Err(WorktreeError::Git {
                 action: "base",
                 detail: "the base must be a full commit id".to_owned(),
@@ -80,6 +131,162 @@ impl GitWorktree {
     /// The worktree root.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The base commit.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// Removes every file git ignores (`git clean -ffdX`), nested repositories in ignored
+    /// directories included, so nothing the agent planted out of git's sight feeds a gate. The
+    /// tree must be the runner's (reclaimed).
+    pub fn clean_ignored(&self) -> Result<(), WorktreeError> {
+        self.output("clean", &["clean", "-q", "-ffdX"]).map(drop)
+    }
+
+    /// Stages everything (`add -A`) and commits it as `identity`, with hooks off and no signing;
+    /// the new commit's full id. An unchanged tree still gets a commit, so every verify step has
+    /// its own. `message` is the runner's text.
+    pub fn commit_all(
+        &self,
+        identity: &CommitIdentity,
+        message: &str,
+    ) -> Result<String, WorktreeError> {
+        if message.contains('\0') {
+            return Err(WorktreeError::Git {
+                action: "commit",
+                detail: "the message contains NUL".to_owned(),
+            });
+        }
+        self.output("add", &["add", "-A"])?;
+        let envs = [
+            ("GIT_AUTHOR_NAME", identity.name.as_str()),
+            ("GIT_AUTHOR_EMAIL", identity.email.as_str()),
+            ("GIT_COMMITTER_NAME", identity.name.as_str()),
+            ("GIT_COMMITTER_EMAIL", identity.email.as_str()),
+        ];
+        self.output_with(
+            "commit",
+            &[
+                "commit",
+                "-q",
+                "--no-verify",
+                "--no-gpg-sign",
+                "--allow-empty",
+                "-m",
+                message,
+            ],
+            &envs,
+        )?;
+        self.head()
+    }
+
+    /// The full id of `HEAD`.
+    pub fn head(&self) -> Result<String, WorktreeError> {
+        let out = self.output("rev-parse", &["rev-parse", "--verify", "HEAD^{commit}"])?;
+        let id = String::from_utf8_lossy(&out).trim().to_owned();
+        full_id(&id)?;
+        Ok(id)
+    }
+
+    /// Puts the tree back to `commit` (a full id): `reset --hard`, then every untracked file
+    /// that isn't ignored is removed. Ignored files stay (build output); [`Self::clean_ignored`]
+    /// removes those.
+    pub fn reset_to(&self, commit: &str) -> Result<(), WorktreeError> {
+        let commit = full_id(commit)?;
+        self.output("reset", &["reset", "-q", "--hard", commit])?;
+        self.output("clean", &["clean", "-q", "-ffd"]).map(drop)
+    }
+
+    /// Each file that differs between commits `from` and `to`, with its line count.
+    pub fn diff_stat(&self, from: &str, to: &str) -> Result<Vec<DiffStat>, WorktreeError> {
+        let (from, to) = (full_id(from)?, full_id(to)?);
+        let out = self.output(
+            "diff",
+            &[
+                "diff",
+                "--numstat",
+                "-z",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=all",
+                from,
+                to,
+                "--",
+            ],
+        )?;
+        let unreadable = || WorktreeError::Git {
+            action: "diff",
+            detail: "unreadable output".to_owned(),
+        };
+        let mut stats = Vec::new();
+        for record in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            // `<added>\t<removed>\t<path>`, `-` for both counts on a binary file.
+            let mut fields = record.splitn(3, |b| *b == b'\t');
+            let (Some(added), Some(removed), Some(path)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                return Err(unreadable());
+            };
+            let count = |field: &[u8]| -> Result<Option<u64>, WorktreeError> {
+                if field == b"-" {
+                    return Ok(None);
+                }
+                std::str::from_utf8(field)
+                    .ok()
+                    .and_then(|t| t.parse().ok())
+                    .map(Some)
+                    .ok_or_else(unreadable)
+            };
+            let lines = match (count(added)?, count(removed)?) {
+                (Some(a), Some(r)) => a.saturating_add(r),
+                _ => 1,
+            };
+            stats.push(DiffStat {
+                path: RepoPath::parse_bytes(path)?,
+                lines,
+            });
+        }
+        Ok(stats)
+    }
+
+    /// The lines `to` adds to `path` relative to `from` (text after the `+`), from a
+    /// zero-context diff. Empty for a binary file or an unchanged one.
+    pub fn added_lines(
+        &self,
+        from: &str,
+        to: &str,
+        path: &RepoPath,
+    ) -> Result<Vec<String>, WorktreeError> {
+        let (from, to) = (full_id(from)?, full_id(to)?);
+        let out = self.output(
+            "diff",
+            &[
+                "diff",
+                "-U0",
+                "--no-color",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=all",
+                from,
+                to,
+                "--",
+                path.as_str(),
+            ],
+        )?;
+        let mut lines = Vec::new();
+        let mut in_hunk = false;
+        for line in out.split(|b| *b == b'\n') {
+            if line.starts_with(b"@@") {
+                in_hunk = true;
+            } else if in_hunk && let Some(added) = line.strip_prefix(b"+") {
+                lines.push(String::from_utf8_lossy(added).into_owned());
+            }
+        }
+        Ok(lines)
     }
 
     fn command(&self) -> Command {
@@ -128,8 +335,19 @@ impl GitWorktree {
         action: &'static str,
         args: &[S],
     ) -> Result<Vec<u8>, WorktreeError> {
+        self.output_with(action, args, &[])
+    }
+
+    /// [`Self::output`], with extra environment variables (the commit identity).
+    fn output_with<S: AsRef<OsStr>>(
+        &self,
+        action: &'static str,
+        args: &[S],
+        envs: &[(&str, &str)],
+    ) -> Result<Vec<u8>, WorktreeError> {
         let mut child = self
             .command()
+            .envs(envs.iter().copied())
             .args(args)
             .spawn()
             .map_err(|source| WorktreeError::Io {

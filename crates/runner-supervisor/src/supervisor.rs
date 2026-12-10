@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use savvagent_run_store::{Phase, Run, StoreError};
-use savvagent_runner_agent::contract::{RetryContext, RetryReason, resume_message};
+use savvagent_runner_agent::contract::{REPORT_FILE, RetryContext, RetryReason, resume_message};
 use savvagent_runner_agent::{AgentEvent, AgentRun};
 use savvagent_runner_config::RunnerConfig;
 use time::OffsetDateTime;
@@ -61,6 +61,31 @@ pub enum Outcome {
     },
     /// The run is over and in `escalated`.
     Escalated { note: TrackerNote },
+}
+
+/// What [`Supervisor::enforce_scope`] found: the authoritative scope check outside an attempt.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScopeCheck {
+    /// No out-of-scope change.
+    Clean,
+    /// A first offence: every violating path was reverted.
+    Reverted {
+        /// The broken rules, in the runner's words.
+        rules: Vec<&'static str>,
+        /// The reverted paths: the agent's names, for a data block, never for Tracker.
+        paths: Vec<String>,
+        note: TrackerNote,
+    },
+    /// A second offence, or a tree that could not be checked or reverted: the run is in
+    /// `escalated`.
+    Escalated { note: TrackerNote },
+}
+
+/// What a sweep did: nothing, a first offence reverted (rules, paths), or an escalation.
+enum Sweep {
+    Clean,
+    Reverted(Vec<&'static str>, Vec<String>),
+    Escalate(Escalation),
 }
 
 /// The supervisor could not keep its record. Detector decisions never surface as errors.
@@ -190,6 +215,86 @@ impl Supervisor {
     /// each gate run's failing test ids.
     pub fn observe_gate_failures(&mut self, failing: &[String]) -> Option<LoopHit> {
         self.loops.observe_gate_failures(failing)
+    }
+
+    /// The authoritative scope check (design §6.5) while no agent runs: for verify, and after a
+    /// detector stop. It reclaims the tree, reverts every violating path and counts the offence;
+    /// a second offence in the job ends the run escalated. The tree is left reclaimed (the
+    /// runner's): hand it back before an agent runs on it again.
+    pub fn enforce_scope(&mut self) -> Result<ScopeCheck, SupervisorError> {
+        match self.sweep_scope()? {
+            Sweep::Clean => Ok(ScopeCheck::Clean),
+            Sweep::Reverted(rules, paths) => Ok(ScopeCheck::Reverted {
+                note: TrackerNote::scope_reverted(paths.len()),
+                rules,
+                paths,
+            }),
+            Sweep::Escalate(escalation) => Ok(ScopeCheck::Escalated {
+                note: self.end_escalated(escalation)?,
+            }),
+        }
+    }
+
+    /// Reclaims the tree, then finds and reverts every out-of-scope change, counting an offence.
+    fn sweep_scope(&mut self) -> Result<Sweep, SupervisorError> {
+        if let Err(err) = self.handoff.reclaim(&self.root) {
+            return Ok(Sweep::Escalate((
+                EscalationReason::WorktreeUnreadable,
+                err.to_string(),
+            )));
+        }
+        let found = match self.all_violations(Vec::new()) {
+            Ok(found) => found,
+            Err(err) => {
+                return Ok(Sweep::Escalate((
+                    EscalationReason::WorktreeUnreadable,
+                    err.to_string(),
+                )));
+            }
+        };
+        if found.is_empty() {
+            return Ok(Sweep::Clean);
+        }
+        let offence = self.ledger.scope_offence();
+        let listing: Vec<String> = found
+            .iter()
+            .map(|v| format!("{} ({})", v.path, v.rule.name()))
+            .collect();
+        self.run.record_detector_hit(
+            Detector::Scope.name(),
+            &format!("offence {offence}: {}", listing.join(", ")),
+            self.clock.now(),
+        )?;
+        for violation in &found {
+            if let Err(err) = self.worktree.revert(&violation.path) {
+                return Ok(Sweep::Escalate((
+                    EscalationReason::RevertFailed,
+                    format!("{}: {err}", violation.path),
+                )));
+            }
+        }
+        self.record_action("revert", Some(Detector::Scope), &listing.join(", "))?;
+        if offence >= 2 {
+            return Ok(Sweep::Escalate((
+                EscalationReason::ScopeSecondOffence { files: found.len() },
+                listing.join(", "),
+            )));
+        }
+        let mut rules: Vec<&'static str> = found.iter().map(|v| v.rule.describe()).collect();
+        rules.sort_unstable();
+        rules.dedup();
+        let paths = found.iter().map(|v| v.path.to_string()).collect();
+        Ok(Sweep::Reverted(rules, paths))
+    }
+
+    /// Records an escalation decided while no agent runs, and ends the run escalated.
+    fn end_escalated(
+        &mut self,
+        (reason, detail): Escalation,
+    ) -> Result<TrackerNote, SupervisorError> {
+        self.record_action("escalate", None, &detail)?;
+        self.run.set_phase(Phase::Escalated, self.clock.now())?;
+        Ok(TrackerNote::escalated(reason))
     }
 
     /// Watches the agent `agent` just started (or resumed) until it exits with nothing left to
@@ -622,6 +727,51 @@ impl Supervisor {
                 );
             }
         }
+        // The stopped attempt's tree gets the authoritative scope check before the next attempt
+        // starts on it: the polls while it ran were best effort.
+        let mut details = details;
+        match self.sweep_scope()? {
+            Sweep::Clean => {}
+            Sweep::Reverted(rules, paths) => {
+                details.push_str(&format!(
+                    "\nThe runner also reverted your out-of-scope changes ({}):\n{}",
+                    rules.join("; "),
+                    paths.join("\n")
+                ));
+            }
+            Sweep::Escalate(escalation) => {
+                return self.escalate(agent, source, attempt, escalation);
+            }
+        }
+        // A report the stopped attempt left must not be read as the next attempt's. The tree is
+        // the runner's here (the sweep reclaimed it), and unlinking never follows a symlink.
+        match std::fs::remove_file(self.root.join(REPORT_FILE)) {
+            Ok(()) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory
+                ) => {}
+            Err(err) => {
+                return self.escalate(
+                    agent,
+                    source,
+                    attempt,
+                    (
+                        EscalationReason::AgentControlFailed,
+                        format!("cannot remove the stopped attempt's report.json: {err}"),
+                    ),
+                );
+            }
+        }
+        if let Err(err) = self.handoff.hand_over(&self.root) {
+            return self.escalate(
+                agent,
+                source,
+                attempt,
+                (EscalationReason::AgentControlFailed, err.to_string()),
+            );
+        }
         let n = match self.ledger.take_retry() {
             Ok(n) => n,
             Err(exhausted) => {
@@ -660,10 +810,8 @@ impl Supervisor {
                 self.record_action("stop_failed", None, &stop)?;
             }
         }
-        self.record_action("escalate", None, &detail)?;
-        self.run.set_phase(Phase::Escalated, self.clock.now())?;
         Ok(Outcome::Escalated {
-            note: TrackerNote::escalated(reason),
+            note: self.end_escalated((reason, detail))?,
         })
     }
 

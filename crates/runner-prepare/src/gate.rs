@@ -39,14 +39,9 @@ impl SandboxCommand {
         }
     }
 
-    /// A request to run `script` with `sh -c` in `cwd`; `args` become `$0`, `$1`, ...
-    pub(crate) fn shell(
-        &self,
-        cwd: &Path,
-        timeout: Duration,
-        script: &str,
-        args: &[&str],
-    ) -> ExecRequest {
+    /// A request to run `script` with `sh -c` in `cwd`; `args` become `$0`, `$1`, ... `script`
+    /// must be the runner's or the repository's configured text, never a report's.
+    pub fn shell(&self, cwd: &Path, timeout: Duration, script: &str, args: &[&str]) -> ExecRequest {
         let mut req = ExecRequest::new("sh", cwd, timeout)
             .arg("-c")
             .arg(script)

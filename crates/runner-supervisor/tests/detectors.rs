@@ -161,6 +161,28 @@ fn scope_allow() {
 }
 
 #[test]
+fn the_root_report_is_never_out_of_scope_but_nothing_else_named_like_it_is_exempt() {
+    let p = policy(&["crates/**"], &["*.json"], &[]);
+    assert_eq!(check(&p, "report.json", false), None);
+    assert_eq!(p.check_ignored(&path("report.json")), None);
+    assert_eq!(check(&p, "sub/report.json", false), Some(Rule::Denied));
+    assert_eq!(
+        check(&p, "report.json/inner", false),
+        Some(Rule::OutsideAllow)
+    );
+    assert_eq!(
+        p.check(&RepoPath::parse("report.json/").unwrap(), || Ok::<
+            _,
+            std::convert::Infallible,
+        >(
+            false
+        ))
+        .unwrap(),
+        Some(Rule::NestedRepo)
+    );
+}
+
+#[test]
 fn scope_deny_wins_over_allow() {
     let p = policy(&["**"], &[".github/**", "*.pem"], &[]);
     assert_eq!(

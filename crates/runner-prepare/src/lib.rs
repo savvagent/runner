@@ -29,4 +29,4 @@ pub use junit::{
     JunitError, MAX_JUNIT_BYTES, MAX_TEST_CASES, MAX_TEST_ID_BYTES, Outcome, TestResults,
     parse_junit, read_junit,
 };
-pub use prepare::{PrepareRequest, Prepared, discard, prepare};
+pub use prepare::{PrepareRequest, Prepared, discard, prepare, run_bootstrap};

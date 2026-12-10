@@ -1,0 +1,30 @@
+[package]
+name = "savvagent-runner-verify"
+description = "Verifies a coding agent's work in code and triages its report: gates, evidence, guardrails, escalations and follow-ups."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+rustix.workspace = true
+savvagent-run-store = { path = "../run-store" }
+savvagent-runner-agent = { path = "../runner-agent" }
+savvagent-runner-config = { path = "../runner-config" }
+savvagent-runner-mcp = { path = "../runner-mcp" }
+savvagent-runner-prepare = { path = "../runner-prepare" }
+savvagent-runner-supervisor = { path = "../runner-supervisor" }
+savvagent-sandbox = { path = "../savvagent-sandbox" }
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+thiserror.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

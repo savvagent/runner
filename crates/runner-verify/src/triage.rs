@@ -1,0 +1,256 @@
+//! Report triage (design §6.7): which escalations may reach a person, and which follow-ups the
+//! agent does now versus files.
+//!
+//! Text from the report that leaves the machine (an escalation's fields, a follow-up's title and
+//! why) is the agent's: it is redacted with the run's redactor and stripped of invisible
+//! formatting characters before it goes into a Tracker request.
+
+use savvagent_run_store::Run;
+use savvagent_runner_mcp::tower::{
+    Check, Escalation, EscalationKind as TowerKind, IssueSpec, IssueType, NewIssue, Priority,
+};
+
+use crate::report::{EscalationKind, FollowUp, ReportEscalation};
+
+/// The `reason` prefixes design §6.7 gives escalations, so the console shows who acts.
+pub const ACTION_PREFIX: &str = "ACTION FOR ROB:";
+pub const DECISION_PREFIX: &str = "DECISION FOR ROB:";
+
+/// Why an escalation is not allowed, in the runner's words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disallowed {
+    /// The reason is missing or not one of `policy.human_only`.
+    Reason,
+    /// A field the escalation's kind needs is missing or empty.
+    Missing(&'static str),
+}
+
+impl Disallowed {
+    pub fn describe(self) -> String {
+        match self {
+            Self::Reason => "its reason is not one of the reasons you may stop for".to_owned(),
+            Self::Missing(field) => format!("it has no `{field}`, which a person needs to act"),
+        }
+    }
+}
+
+/// Checks an escalation against `human_only` and the fields its kind needs: `title` and `why`
+/// always; `steps` and `check` for an action; at least two `options` for a decision; `cost` when
+/// the reason is `recurring_cost`.
+pub fn check_escalation(e: &ReportEscalation, human_only: &[String]) -> Result<(), Disallowed> {
+    let reason = e.reason.as_deref().unwrap_or_default();
+    if !human_only.iter().any(|r| r == reason) {
+        return Err(Disallowed::Reason);
+    }
+    let present = |v: &Option<String>| v.as_deref().is_some_and(|t| !t.trim().is_empty());
+    let kind = e.kind.ok_or(Disallowed::Missing("kind"))?;
+    if !present(&e.title) {
+        return Err(Disallowed::Missing("title"));
+    }
+    if !present(&e.why) {
+        return Err(Disallowed::Missing("why"));
+    }
+    match kind {
+        EscalationKind::Action => {
+            if e.steps.iter().all(|s| s.trim().is_empty()) {
+                return Err(Disallowed::Missing("steps"));
+            }
+            if !present(&e.check) {
+                return Err(Disallowed::Missing("check"));
+            }
+        }
+        EscalationKind::Decision => {
+            if e.options.iter().filter(|o| !o.trim().is_empty()).count() < 2 {
+                return Err(Disallowed::Missing("options"));
+            }
+        }
+    }
+    if reason == "recurring_cost" && !present(&e.cost) {
+        return Err(Disallowed::Missing("cost"));
+    }
+    Ok(())
+}
+
+/// The `escalate_issue` request for an allowed escalation on issue `key`.
+pub fn escalation_request(key: &str, e: &ReportEscalation, run: &Run) -> Escalation {
+    let clean = |t: &str| outbound(run, t);
+    let opt = |v: &Option<String>| v.as_deref().filter(|t| !t.trim().is_empty()).map(clean);
+    let (kind, prefix) = match e.kind {
+        Some(EscalationKind::Decision) => (TowerKind::Decision, DECISION_PREFIX),
+        _ => (TowerKind::Action, ACTION_PREFIX),
+    };
+    // The runner checked only that the reason is allowed and the fields are there: say so, and
+    // quote what the agent wrote.
+    let mut why = format!(
+        "{AGENT_WRITTEN}\n\n{}",
+        quote(&opt(&e.why).unwrap_or_default())
+    );
+    if let Some(tried) = opt(&e.tried) {
+        why.push_str(&format!(
+            "\n>\n> Tried: {}",
+            quote(&tried).trim_start_matches("> ")
+        ));
+    }
+    let list = |items: &[String]| -> Vec<String> {
+        items
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| clean(s))
+            .collect()
+    };
+    Escalation {
+        key: key.to_owned(),
+        reason: format!("{prefix} {}", opt(&e.title).unwrap_or_default()),
+        kind,
+        options: if kind == TowerKind::Decision {
+            list(&e.options)
+        } else {
+            Vec::new()
+        },
+        why: Some(why),
+        steps: (kind == TowerKind::Action).then(|| list(&e.steps)),
+        check: opt(&e.check),
+        cost: opt(&e.cost),
+    }
+}
+
+/// The `escalate_issue` request when checks still lack evidence after a send-back: a decision on
+/// the checks, named by their ids, in the runner's words.
+pub fn spec_ambiguous_request(key: &str, checks: &[(String, &'static str)]) -> Escalation {
+    let ids: Vec<&str> = checks.iter().map(|(id, _)| id.as_str()).collect();
+    let why = checks
+        .iter()
+        .map(|(id, why)| format!("- {id}: {why}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Escalation {
+        key: key.to_owned(),
+        reason: format!(
+            "{DECISION_PREFIX} acceptance check(s) {} have no evidence the runner can verify",
+            ids.join(", ")
+        ),
+        kind: TowerKind::Decision,
+        options: vec![
+            "Reword the check so a test, an [evidence.commands] entry or a symbol in the diff \
+             can prove it"
+                .to_owned(),
+            "Accept the check on human review of the PR".to_owned(),
+        ],
+        why: Some(format!(
+            "The agent was sent back once and still gave no verifiable evidence:\n{why}"
+        )),
+        steps: None,
+        check: None,
+        cost: None,
+    }
+}
+
+/// Whether the agent should do `f` now, on this branch: related and within the allowance.
+pub fn do_now(f: &FollowUp, fix_allowance_lines: u32) -> bool {
+    f.related && f.estimated_lines <= fix_allowance_lines
+}
+
+/// Where a filed follow-up goes, besides its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileTarget {
+    /// The issue the follow-up came from.
+    pub key: String,
+    /// The repository slug.
+    pub repo: String,
+    /// The issue's epic, if any.
+    pub parent_epic: Option<String>,
+}
+
+/// The most follow-ups one job files; the rest are dropped (and recorded).
+pub const MAX_FILED_FOLLOW_UPS: usize = 5;
+
+/// The header on agent text the runner passes to a person unverified.
+pub const AGENT_WRITTEN: &str = "Agent-written and unverified (the runner checked only its shape):";
+
+/// The `file_issue` request for a follow-up: a task, normal priority, under the issue's epic.
+///
+/// The spec (goal and check) is the runner's own text, asking a person to triage the proposal;
+/// the agent's words are only in the title and, quoted under [`AGENT_WRITTEN`], in the body, so
+/// an agent that later works the issue doesn't take them as its spec.
+pub fn follow_up_issue(f: &FollowUp, target: &FileTarget, run: &Run, reason: &str) -> NewIssue {
+    let title = outbound(run, &f.title);
+    NewIssue {
+        title: title.clone(),
+        issue_type: IssueType::Task,
+        priority: Priority::Normal,
+        parent_epic: target.parent_epic.clone(),
+        repo: target.repo.clone(),
+        spec: IssueSpec {
+            goal: format!(
+                "Triage a follow-up the agent working on {} proposed: decide whether it is \
+                 wanted, and rewrite this spec before anyone works on it.",
+                target.key
+            ),
+            acceptance_checks: vec![Check {
+                id: None,
+                text: "A person has reviewed the proposal in the body and replaced this spec."
+                    .to_owned(),
+            }],
+            guardrails: Vec::new(),
+            non_goals: Vec::new(),
+        },
+        body: format!(
+            "Filed by savvagent-runner from {}: {reason}. The agent estimated {} line(s); \
+             related to that change: {}.\n\n{AGENT_WRITTEN}\n\n{}\n>\n{}",
+            target.key,
+            f.estimated_lines,
+            f.related,
+            quote(&title),
+            quote(&outbound(run, &f.why)),
+        ),
+    }
+}
+
+/// A title for de-duplication: lowercase, whitespace collapsed.
+pub fn normalized_title(title: &str) -> String {
+    title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// `text` as a Markdown block quote.
+fn quote(text: &str) -> String {
+    text.lines()
+        .map(|l| format!("> {l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Agent text bound for Tracker: redacted, invisible formatting characters and control
+/// characters other than newline and tab replaced.
+pub fn outbound(run: &Run, text: &str) -> String {
+    run.redact_text(text)
+        .chars()
+        .map(|c| {
+            if is_invisible(c) || (c.is_control() && c != '\n' && c != '\t') {
+                '\u{FFFD}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Format characters that change how text reads without being seen: zero-width characters,
+/// bidirectional controls, line and paragraph separators, the soft hyphen and the tag block.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
