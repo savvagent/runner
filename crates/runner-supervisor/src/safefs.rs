@@ -181,10 +181,10 @@ fn temp_name() -> io::Result<CString> {
 /// removed.
 fn replace_with(dir: &OwnedFd, tmp: &CStr, name: &CStr) -> io::Result<()> {
     let result = (|| {
-        if let Ok(stat) = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-            if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
-                remove_entry(dir, name)?;
-            }
+        if let Ok(stat) = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+            && FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+        {
+            remove_entry(dir, name)?;
         }
         Ok(rustix::fs::renameat(dir, tmp, dir, name)?)
     })();

@@ -43,10 +43,10 @@ impl BudgetDetector {
         started: OffsetDateTime,
         now: OffsetDateTime,
     ) -> Option<BudgetHit> {
-        if let Some(cap_usd) = self.cap_usd {
-            if spent_usd > cap_usd {
-                return Some(BudgetHit::Cost { spent_usd, cap_usd });
-            }
+        if let Some(cap_usd) = self.cap_usd
+            && spent_usd > cap_usd
+        {
+            return Some(BudgetHit::Cost { spent_usd, cap_usd });
         }
         let elapsed = crate::clock::since(now, started);
         (elapsed >= self.max).then_some(BudgetHit::WallClock {
