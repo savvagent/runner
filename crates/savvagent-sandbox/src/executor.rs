@@ -563,6 +563,15 @@ impl Executor {
             &["--include-root", "--refuse-hard-links"],
         )
     }
+
+    /// Take the slot's home back (to remove it): the directory and everything in it become the
+    /// runner's again, mode `0700`. [`Executor::reclaim_workspace`] can't do this: it leaves the
+    /// root's owner alone, and [`Executor::prepare_home`] gave the root itself to the slot. Call
+    /// only while no sandboxed command is running.
+    pub fn reclaim_home(&self, path: &Path) -> Result<()> {
+        self.run_chown(path, self.slot_ns(), (0, 0), &["--include-root"])?;
+        Self::set_mode(path, 0o700)
+    }
 }
 
 fn collect(mut stream: impl Read + Send + 'static, max: usize) -> JoinHandle<(Vec<u8>, bool)> {

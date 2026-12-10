@@ -255,6 +255,10 @@ fn init(a: Args) -> Result<i32, String> {
     for path in &a.private {
         tmpfs(path, c"mode=1777,size=1g,nr_inodes=262144")?;
     }
+    // The parents recreated here (on the hide and private tmpfs mounts) must be traversable by
+    // the slot, or it can't reach its cwd or home by absolute path. They would inherit the
+    // runner's umask, which may well be 077; the command's own umask is set again below.
+    rustix::process::umask(Mode::from_raw_mode(0o022));
     for (path, tree) in &exposes {
         std::fs::create_dir_all(path).map_err(|e| format!("create {}: {e}", path.display()))?;
         let target = open_no_symlinks(path)?;

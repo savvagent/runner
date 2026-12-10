@@ -79,7 +79,7 @@ impl Drop for Fixture {
         // Slot-owned files can't be removed by the runner; take everything back first.
         let _ = self.exec.reclaim_workspace(&self.workspace);
         let home = self.exec.config().slot_home.clone();
-        let _ = self.exec.reclaim_workspace(&home);
+        let _ = self.exec.reclaim_home(&home);
     }
 }
 
@@ -497,4 +497,36 @@ fn debug_output_of_a_request_hides_secrets() {
         .stdin("contract with sk-planted-secret");
     let text = format!("{req:?}");
     assert!(!text.contains("sk-planted-secret"), "{text}");
+}
+
+#[test]
+fn reclaim_home_gives_the_home_and_its_contents_back_to_the_runner() {
+    let f = fixture(26);
+    let home = f.exec.config().slot_home.clone();
+    let out = run(
+        &f,
+        &sh(
+            &f,
+            "cd \"$HOME\" && mkdir -p .cache/x && echo hi > .cache/x/f",
+        ),
+    );
+    assert!(out.status.success());
+    f.exec.reclaim_home(&home).expect("reclaim home");
+    let me = rustix::process::getuid().as_raw();
+    for path in [
+        home.clone(),
+        home.join(".cache"),
+        home.join(".cache/x"),
+        home.join(".cache/x/f"),
+    ] {
+        assert_eq!(
+            fs::symlink_metadata(&path).expect("stat").uid(),
+            me,
+            "{}",
+            path.display()
+        );
+    }
+    assert_eq!(fs::metadata(&home).expect("home").mode() & 0o777, 0o700);
+    // The runner can now remove it.
+    fs::remove_dir_all(home.join(".cache")).expect("remove");
 }
