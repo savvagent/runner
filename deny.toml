@@ -16,8 +16,9 @@ unmaintained = "workspace"
 ignore = []
 
 [licenses]
-# Permissive licenses compatible with shipping an Apache-2.0 binary. Add a license here only in
-# the PR that introduces the crate needing it, naming that crate in the PR.
+# Permissive licenses compatible with shipping an Apache-2.0 binary. This baseline is wider than
+# today's tree on purpose; a license beyond it is added only in the PR that introduces the crate
+# needing it, naming that crate in the PR.
 allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
