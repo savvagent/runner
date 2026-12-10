@@ -11,6 +11,7 @@ Savvagent only over the public MCP endpoint.
 - `rust-toolchain.toml`: the pinned toolchain (stable). The workspace uses edition 2024.
 - `.github/workflows/ci.yml`: the CI gates (fmt, clippy, test) on pull requests and pushes to
   `main`.
+- `justfile`: `just ci` runs the same gates locally.
 
 ## Development Workflow
 
@@ -47,7 +48,9 @@ Run from the worktree root, before opening the PR and after every review fix.
 - evidence: report the test counts from `cargo test`; an ignored or skipped test is not a pass.
 - known red: none
 - toolchain: stable via `rust-toolchain.toml` (with rustfmt and clippy); CI installs the same
-  stable toolchain on ubuntu-latest and caches with `Swatinem/rust-cache`.
+  toolchain from that file with `rustup toolchain install` on ubuntu-latest and caches with
+  `Swatinem/rust-cache` (saved from `main` only). CI adds `--locked`, so a stale `Cargo.lock`
+  fails there. Third-party actions are pinned to commit SHAs.
 
 ### Design docs
 - mode: tracker (the spec and plan go in the PR body)
@@ -68,8 +71,8 @@ Run from the worktree root, before opening the PR and after every review fix.
 
 ### Ship
 - deploy: none (no service: a merge to `main` is the finish line)
-- merge gate: the `CI` workflow's checks (`CI / fmt`, `CI / clippy`, `CI / test`) green on the
-  PR's head SHA
+- merge gate: the `CI` workflow's check runs `fmt`, `clippy` and `test` (shown in the UI as
+  `CI / fmt` and so on) all green on the PR's head SHA
 - merge gate ignore: none
 - pre-merge checks: none
 - verify: the merge gate on the merge commit (`CI` on the push to `main`)
