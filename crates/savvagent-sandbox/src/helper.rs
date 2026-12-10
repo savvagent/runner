@@ -2,19 +2,21 @@
 //!
 //! The runner starts it through `unshare`, so it begins as namespace root: the runner's own uid on
 //! the host, with capabilities over the new namespaces only. Its environment is fixed and minimal;
-//! nothing the request chose reaches a process that runs with these privileges. It has three
+//! nothing the request chose reaches a process that runs with these privileges. Whatever the
+//! subcommand, it first closes every descriptor above stderr it inherited. It has three
 //! subcommands:
 //!
 //! - `init` is PID 1 of the sandbox. It brings `lo` up, covers the hidden paths with tmpfs,
-//!   mounts the exposed trees back, runs the egress bridge (`127.0.0.1:<port>` to the runner's
+//!   mounts the exposed trees back, holds the runner's lifeline (and exits when the runner dies),
+//!   runs the egress bridge (`127.0.0.1:<port>` to the runner's
 //!   proxy socket), starts `drop` with stdin inherited, reaps every process, and exits with the
 //!   command's status (`128 + signal` when the command was killed by a signal). When it exits the
 //!   kernel kills everything left in the PID namespace.
 //! - `drop` is single-threaded, so the per-thread id syscalls apply to the whole process. It reads
 //!   the environment block from the head of stdin byte by byte through the raw fd (no buffering,
 //!   so the command's stdin starts exactly after the block), drops every group, sets the gid and
-//!   uid to the slot's, sets `no_new_privs` and a `022` umask, checks the drop took, and only then
-//!   execs the command with that environment.
+//!   uid to the slot's, sets `no_new_privs` and a `022` umask, checks the drop took, sets the
+//!   resource limits, and only then execs the command with that environment.
 //! - `chown` runs [`crate::workspace::chown_tree`] for `prepare_workspace` and friends.
 //!
 //! Exit code 125 means the helper itself failed (its reason is on stderr); 127 means the command
