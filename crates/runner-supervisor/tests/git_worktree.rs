@@ -1,0 +1,362 @@
+//! GitWorktree against a real repository: the diff, the fingerprint and the revert, including
+//! the hostile cases an agent can set up (symlinked parents, hard links, nested repositories,
+//! FIFOs). Needs `git` on PATH.
+
+#![allow(clippy::unwrap_used)]
+
+use std::fs;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use savvagent_run_store::{Phase, RunStore};
+use savvagent_runner_agent::{AgentError, AgentEvent, AgentRun, ExecStatus};
+use savvagent_runner_config::RunnerConfig;
+use savvagent_runner_supervisor::{
+    GitWorktree, Ledger, ManualClock, NoHandoff, Outcome, RepoPath, ScriptedSource, Step,
+    Supervisor, SupervisorSettings, Worktree,
+};
+use time::macros::datetime;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args([
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// A repository with a base commit:
+/// `src/lib.rs`, `src/run.sh` (0755), `docs/a.md`, `link -> src/lib.rs`, `.gitignore` (target/).
+struct Repo {
+    dir: tempfile::TempDir,
+    base: String,
+}
+
+impl Repo {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+        fs::write(root.join("src/run.sh"), "#!/bin/sh\necho base\n").unwrap();
+        fs::set_permissions(root.join("src/run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(root.join("docs/a.md"), "# a\n").unwrap();
+        fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        symlink("src/lib.rs", root.join("link")).unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "base"]);
+        let base = git(root, &["rev-parse", "HEAD"]);
+        Self { dir, base }
+    }
+
+    fn root(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn tree(&self) -> GitWorktree {
+        GitWorktree::new(self.root(), &self.base).unwrap()
+    }
+}
+
+fn p(path: &str) -> RepoPath {
+    RepoPath::parse(path).unwrap()
+}
+
+fn names(paths: &[RepoPath]) -> Vec<String> {
+    paths.iter().map(ToString::to_string).collect()
+}
+
+#[test]
+fn a_base_must_be_a_full_commit_id() {
+    let repo = Repo::new();
+    assert!(GitWorktree::new(repo.root(), "HEAD").is_err());
+    assert!(GitWorktree::new(repo.root(), "--output=/tmp/x").is_err());
+    assert!(GitWorktree::new(repo.root(), &repo.base).is_ok());
+}
+
+#[test]
+fn changed_paths_lists_modified_deleted_and_untracked_but_not_ignored() {
+    let repo = Repo::new();
+    let root = repo.root();
+    fs::write(root.join("src/lib.rs"), "changed\n").unwrap();
+    fs::remove_file(root.join("docs/a.md")).unwrap();
+    fs::create_dir_all(root.join("new/deep")).unwrap();
+    fs::write(root.join("new/deep/x.txt"), "x").unwrap();
+    fs::create_dir_all(root.join("target")).unwrap();
+    fs::write(root.join("target/out.bin"), "build").unwrap();
+    let mut tree = repo.tree();
+    assert_eq!(
+        names(&tree.changed_paths().unwrap()),
+        ["docs/a.md", "new/deep/x.txt", "src/lib.rs"]
+    );
+}
+
+#[test]
+fn committed_changes_on_the_branch_still_count() {
+    let repo = Repo::new();
+    fs::write(repo.root().join("docs/a.md"), "edited and committed\n").unwrap();
+    git(repo.root(), &["commit", "-q", "-am", "work"]);
+    assert_eq!(names(&repo.tree().changed_paths().unwrap()), ["docs/a.md"]);
+}
+
+#[test]
+fn a_nested_repository_is_listed_as_a_directory_entry() {
+    let repo = Repo::new();
+    let sub = repo.root().join("vendor/sub");
+    fs::create_dir_all(&sub).unwrap();
+    git(&sub, &["init", "-q"]);
+    fs::write(sub.join("f"), "x").unwrap();
+    let listed = repo.tree().changed_paths().unwrap();
+    assert_eq!(names(&listed), ["vendor/sub/"]);
+    assert!(listed[0].is_dir_entry());
+}
+
+#[test]
+fn a_git_directory_inside_a_tracked_directory_is_found_by_the_walk() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.root().join("src/.git")).unwrap();
+    fs::write(repo.root().join("src/.git/config"), "[core]\n").unwrap();
+    let mut tree = repo.tree();
+    // git itself never lists it.
+    assert!(tree.changed_paths().unwrap().is_empty());
+    assert_eq!(names(&tree.nested_git_entries().unwrap()), ["src/.git"]);
+    tree.revert(&p("src/.git")).unwrap();
+    assert!(!repo.root().join("src/.git").exists());
+    assert!(tree.nested_git_entries().unwrap().is_empty());
+}
+
+#[test]
+fn exists_at_base() {
+    let repo = Repo::new();
+    let mut tree = repo.tree();
+    assert!(tree.exists_at_base(&p("src/lib.rs")).unwrap());
+    assert!(!tree.exists_at_base(&p("src/new.rs")).unwrap());
+    // Pathspecs are literal: a glob names nothing.
+    assert!(!tree.exists_at_base(&p("src/*")).unwrap());
+}
+
+#[test]
+fn revert_restores_contents_and_mode() {
+    let repo = Repo::new();
+    let root = repo.root();
+    fs::write(root.join("src/lib.rs"), "agent\n").unwrap();
+    fs::write(root.join("src/run.sh"), "agent\n").unwrap();
+    fs::set_permissions(root.join("src/run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+    let mut tree = repo.tree();
+    tree.revert(&p("src/lib.rs")).unwrap();
+    tree.revert(&p("src/run.sh")).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+        "pub fn base() {}\n"
+    );
+    let run = fs::metadata(root.join("src/run.sh")).unwrap();
+    assert_eq!(run.permissions().mode() & 0o777, 0o755);
+    assert!(tree.changed_paths().unwrap().is_empty());
+}
+
+#[test]
+fn revert_removes_an_added_file_and_recreates_a_deleted_one() {
+    let repo = Repo::new();
+    let root = repo.root();
+    fs::write(root.join("src/new.rs"), "x").unwrap();
+    fs::remove_dir_all(root.join("docs")).unwrap();
+    let mut tree = repo.tree();
+    tree.revert(&p("src/new.rs")).unwrap();
+    tree.revert(&p("docs/a.md")).unwrap();
+    assert!(!root.join("src/new.rs").exists());
+    assert_eq!(fs::read_to_string(root.join("docs/a.md")).unwrap(), "# a\n");
+    assert!(tree.changed_paths().unwrap().is_empty());
+}
+
+#[test]
+fn revert_restores_a_symlink_as_a_symlink() {
+    let repo = Repo::new();
+    let root = repo.root();
+    fs::remove_file(root.join("link")).unwrap();
+    fs::write(root.join("link"), "now a file").unwrap();
+    let mut tree = repo.tree();
+    tree.revert(&p("link")).unwrap();
+    let meta = fs::symlink_metadata(root.join("link")).unwrap();
+    assert!(meta.file_type().is_symlink());
+    assert_eq!(
+        fs::read_link(root.join("link")).unwrap(),
+        Path::new("src/lib.rs")
+    );
+}
+
+#[test]
+fn revert_never_follows_a_symlinked_parent_out_of_the_tree() {
+    let repo = Repo::new();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("a.md"), "outside\n").unwrap();
+    let root = repo.root();
+    fs::remove_dir_all(root.join("docs")).unwrap();
+    symlink(outside.path(), root.join("docs")).unwrap();
+    let mut tree = repo.tree();
+    // Reverting the file through the link is refused, not followed.
+    assert!(tree.revert(&p("docs/a.md")).is_err());
+    assert_eq!(
+        fs::read_to_string(outside.path().join("a.md")).unwrap(),
+        "outside\n"
+    );
+    // Reverting the link itself removes it and puts the base directory back.
+    tree.revert(&p("docs")).unwrap();
+    assert!(fs::symlink_metadata(root.join("docs")).unwrap().is_dir());
+    assert_eq!(fs::read_to_string(root.join("docs/a.md")).unwrap(), "# a\n");
+    assert_eq!(
+        fs::read_to_string(outside.path().join("a.md")).unwrap(),
+        "outside\n"
+    );
+}
+
+#[test]
+fn revert_replaces_a_hard_link_instead_of_writing_through_it() {
+    let repo = Repo::new();
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim");
+    fs::write(&victim, "runner data\n").unwrap();
+    let root = repo.root();
+    fs::remove_file(root.join("src/lib.rs")).unwrap();
+    fs::hard_link(&victim, root.join("src/lib.rs")).unwrap();
+    repo.tree().revert(&p("src/lib.rs")).unwrap();
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "runner data\n");
+    assert_eq!(
+        fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+        "pub fn base() {}\n"
+    );
+}
+
+#[test]
+fn revert_removes_a_nested_repository_without_following_links() {
+    let repo = Repo::new();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("keep"), "keep").unwrap();
+    let sub = repo.root().join("vendor/sub");
+    fs::create_dir_all(&sub).unwrap();
+    git(&sub, &["init", "-q"]);
+    symlink(outside.path(), sub.join("escape")).unwrap();
+    let mut tree = repo.tree();
+    tree.revert(&p("vendor/sub/")).unwrap();
+    assert!(!sub.exists());
+    assert!(outside.path().join("keep").exists());
+}
+
+#[test]
+fn the_fingerprint_moves_with_visible_changes_only() {
+    let repo = Repo::new();
+    let root = repo.root();
+    let mut tree = repo.tree();
+    let first = tree.fingerprint().unwrap();
+    assert_eq!(tree.fingerprint().unwrap(), first);
+    // Build output is ignored.
+    fs::create_dir_all(root.join("target")).unwrap();
+    fs::write(root.join("target/x"), "build").unwrap();
+    assert_eq!(tree.fingerprint().unwrap(), first);
+    fs::write(root.join("src/lib.rs"), "one\n").unwrap();
+    let edited = tree.fingerprint().unwrap();
+    assert_ne!(edited, first);
+    // A second edit to an already-modified file changes it too (contents, not just status).
+    fs::write(root.join("src/lib.rs"), "two\n").unwrap();
+    assert_ne!(tree.fingerprint().unwrap(), edited);
+    fs::write(root.join("new.txt"), "n").unwrap();
+    assert_ne!(tree.fingerprint().unwrap(), edited);
+}
+
+#[test]
+fn a_fifo_in_the_tree_does_not_block_the_fingerprint() {
+    let repo = Repo::new();
+    let fifo = repo.root().join("pipe");
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut tree = repo.tree();
+    std::thread::spawn(move || {
+        let _ = tx.send(tree.fingerprint().is_ok());
+    });
+    assert_eq!(rx.recv_timeout(Duration::from_secs(30)), Ok(true));
+}
+
+// ---- end to end: the supervisor reverting on a real tree (AC-2) ----
+
+struct ExitedAgent(std::sync::mpsc::Receiver<AgentEvent>, Vec<String>);
+
+impl AgentRun for ExitedAgent {
+    fn events(&self) -> &std::sync::mpsc::Receiver<AgentEvent> {
+        &self.0
+    }
+    fn resume(&mut self, message: &str) -> Result<(), AgentError> {
+        self.1.push(message.to_owned());
+        Ok(())
+    }
+    fn stop(&mut self) -> Result<ExecStatus, AgentError> {
+        Ok(ExecStatus::Exited(0))
+    }
+}
+
+#[test]
+fn the_supervisor_reverts_on_a_real_worktree_and_resumes() {
+    let repo = Repo::new();
+    let root = repo.root();
+    fs::create_dir_all(root.join(".github")).unwrap();
+    fs::write(root.join(".github/ci.yml"), "evil").unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn agent() {}\n").unwrap();
+    let config = RunnerConfig::from_toml_str("[gate]\nquick = \"t\"\nfull = \"t\"\n").unwrap();
+    let store_dir = tempfile::tempdir().unwrap();
+    let t0 = datetime!(2026-12-10 12:00 UTC);
+    let run = RunStore::open(store_dir.path())
+        .create_run("job-9", "RUN-8", t0)
+        .unwrap();
+    run.set_phase(Phase::Preparing, t0).unwrap();
+    run.set_phase(Phase::Working, t0).unwrap();
+    let clock = ManualClock::new(t0);
+    let mut sup = Supervisor::new(
+        run,
+        &config,
+        SupervisorSettings::from_config(&config),
+        Ledger::new(&config.policy, &config.budget, t0, 0),
+        Box::new(repo.tree()),
+        root.to_path_buf(),
+        Arc::new(NoHandoff),
+        Arc::new(clock.clone()),
+    )
+    .unwrap();
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut agent = ExitedAgent(rx, Vec::new());
+    let exit = || {
+        Step::Event(AgentEvent::Exit {
+            at: t0,
+            code: Some(0),
+        })
+    };
+    let mut source = ScriptedSource::new(clock, [exit(), exit()]);
+    let outcome = sup.run_attempt(&mut agent, &mut source).unwrap();
+    assert_eq!(outcome, Outcome::Exited { code: Some(0) });
+    assert!(!root.join(".github/ci.yml").exists());
+    // In-scope work is untouched.
+    assert_eq!(
+        fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+        "pub fn agent() {}\n"
+    );
+    assert_eq!(agent.1.len(), 1);
+}
