@@ -22,7 +22,7 @@ use crate::report::{Evidence, FollowUp, Report, ReportError, parse_report, read_
 use crate::sandbox::{GateSandbox, status_text};
 use crate::tree::{Diff, VerifyTree};
 use crate::triage::{
-    FileTarget, MAX_FILED_FOLLOW_UPS, check_escalation, do_now, escalation_request,
+    FileTarget, MAX_FILED_FOLLOW_UPS, Prefixes, check_escalation, do_now, escalation_request,
     follow_up_issue, normalized_title, spec_ambiguous_request,
 };
 
@@ -120,6 +120,9 @@ fn note(text: impl Into<String>) -> VerifyNote {
 pub struct Delivery {
     /// The verified commit, which the tree is at.
     pub commit: String,
+    /// The report's summary, as the agent wrote it (untrusted: quote it, redacted, wherever it
+    /// goes).
+    pub summary: String,
     /// How each acceptance check was proved, in the issue's order.
     pub checks: Vec<(String, Proof)>,
     /// `file_issue` requests for follow-ups the agent did not do here.
@@ -281,7 +284,12 @@ impl Verifier {
                 Ok(()) => {
                     cx.run.set_phase(Phase::Escalated, cx.now)?;
                     Ok(Verdict::Escalate {
-                        escalation: escalation_request(&cx.issue.key, escalation, cx.run),
+                        escalation: escalation_request(
+                            &cx.issue.key,
+                            escalation,
+                            cx.run,
+                            &Prefixes::from_config(cx.config),
+                        ),
                         kind: FailureKind::BlockedOnHuman,
                         note: note("the agent asked a person for a reason this repository allows"),
                     })
@@ -403,6 +411,7 @@ impl Verifier {
             .collect();
         let delivery = Delivery {
             commit: commit.clone(),
+            summary: report.summary.clone(),
             checks,
             follow_ups: Vec::new(),
         };
@@ -662,7 +671,11 @@ impl Verifier {
         let escalate = |cx: &mut VerifyContext<'_>, why: &str| -> Result<Verdict, VerifyError> {
             cx.run.set_phase(Phase::Escalated, cx.now)?;
             Ok(Verdict::Escalate {
-                escalation: spec_ambiguous_request(&cx.issue.key, unverified),
+                escalation: spec_ambiguous_request(
+                    &cx.issue.key,
+                    unverified,
+                    &Prefixes::from_config(cx.config),
+                ),
                 kind: FailureKind::SpecAmbiguous,
                 note: note(format!(
                     "no verifiable evidence for {} {why}; asked a person",

@@ -66,6 +66,12 @@ impl CommitIdentity {
             email: email.to_owned(),
         })
     }
+
+    /// The email the runner commits as: the deliver step checks every commit it pushes carries
+    /// it.
+    pub fn email(&self) -> &str {
+        &self.email
+    }
 }
 
 /// One file's line count in a diff (added plus removed; a binary file counts as one line).

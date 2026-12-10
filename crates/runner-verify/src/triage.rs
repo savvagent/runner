@@ -6,15 +6,43 @@
 //! formatting characters before it goes into a Tracker request.
 
 use savvagent_run_store::Run;
+use savvagent_runner_config::RunnerConfig;
 use savvagent_runner_mcp::tower::{
     Check, Escalation, EscalationKind as TowerKind, IssueSpec, IssueType, NewIssue, Priority,
 };
 
 use crate::report::{EscalationKind, FollowUp, ReportEscalation};
 
-/// The `reason` prefixes design §6.7 gives escalations, so the console shows who acts.
-pub const ACTION_PREFIX: &str = "ACTION FOR ROB:";
-pub const DECISION_PREFIX: &str = "DECISION FOR ROB:";
+/// The `reason` prefixes design §6.7 gives escalations, so the console shows who acts:
+/// `ACTION:` and `DECISION:`, or `ACTION FOR <who>:` and `DECISION FOR <who>:` when the
+/// repository's `policy.escalate_to` names someone. Nobody is named by default: the runner is
+/// public code, and who acts is the repository's to say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prefixes {
+    pub action: String,
+    pub decision: String,
+}
+
+impl Prefixes {
+    pub fn from_config(config: &RunnerConfig) -> Self {
+        match &config.policy.escalate_to {
+            Some(who) => Self {
+                action: format!("ACTION FOR {who}:"),
+                decision: format!("DECISION FOR {who}:"),
+            },
+            None => Self::default(),
+        }
+    }
+}
+
+impl Default for Prefixes {
+    fn default() -> Self {
+        Self {
+            action: "ACTION:".to_owned(),
+            decision: "DECISION:".to_owned(),
+        }
+    }
+}
 
 /// Why an escalation is not allowed, in the runner's words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,12 +100,21 @@ pub fn check_escalation(e: &ReportEscalation, human_only: &[String]) -> Result<(
 }
 
 /// The `escalate_issue` request for an allowed escalation on issue `key`.
-pub fn escalation_request(key: &str, e: &ReportEscalation, run: &Run) -> Escalation {
+///
+/// Every field the agent wrote reaches a person marked as the agent's: the title in quotes after
+/// the runner's prefix, `why` and `tried` as a block quote under [`AGENT_WRITTEN`], each step
+/// and option in quotes, and `check` and `cost` as block quotes.
+pub fn escalation_request(
+    key: &str,
+    e: &ReportEscalation,
+    run: &Run,
+    prefixes: &Prefixes,
+) -> Escalation {
     let clean = |t: &str| outbound(run, t);
     let opt = |v: &Option<String>| v.as_deref().filter(|t| !t.trim().is_empty()).map(clean);
     let (kind, prefix) = match e.kind {
-        Some(EscalationKind::Decision) => (TowerKind::Decision, DECISION_PREFIX),
-        _ => (TowerKind::Action, ACTION_PREFIX),
+        Some(EscalationKind::Decision) => (TowerKind::Decision, prefixes.decision.as_str()),
+        _ => (TowerKind::Action, prefixes.action.as_str()),
     };
     // The runner checked only that the reason is allowed and the fields are there: say so, and
     // quote what the agent wrote.
@@ -95,12 +132,15 @@ pub fn escalation_request(key: &str, e: &ReportEscalation, run: &Run) -> Escalat
         items
             .iter()
             .filter(|s| !s.trim().is_empty())
-            .map(|s| clean(s))
+            .map(|s| quote_inline(&clean(s)))
             .collect()
     };
     Escalation {
         key: key.to_owned(),
-        reason: format!("{prefix} {}", opt(&e.title).unwrap_or_default()),
+        reason: format!(
+            "{prefix} {}",
+            quote_inline(&opt(&e.title).unwrap_or_default())
+        ),
         kind,
         options: if kind == TowerKind::Decision {
             list(&e.options)
@@ -109,14 +149,18 @@ pub fn escalation_request(key: &str, e: &ReportEscalation, run: &Run) -> Escalat
         },
         why: Some(why),
         steps: (kind == TowerKind::Action).then(|| list(&e.steps)),
-        check: opt(&e.check),
-        cost: opt(&e.cost),
+        check: opt(&e.check).map(|t| quote(&t)),
+        cost: opt(&e.cost).map(|t| quote(&t)),
     }
 }
 
 /// The `escalate_issue` request when checks still lack evidence after a send-back: a decision on
 /// the checks, named by their ids, in the runner's words.
-pub fn spec_ambiguous_request(key: &str, checks: &[(String, &'static str)]) -> Escalation {
+pub fn spec_ambiguous_request(
+    key: &str,
+    checks: &[(String, &'static str)],
+    prefixes: &Prefixes,
+) -> Escalation {
     let ids: Vec<&str> = checks.iter().map(|(id, _)| id.as_str()).collect();
     let why = checks
         .iter()
@@ -126,7 +170,8 @@ pub fn spec_ambiguous_request(key: &str, checks: &[(String, &'static str)]) -> E
     Escalation {
         key: key.to_owned(),
         reason: format!(
-            "{DECISION_PREFIX} acceptance check(s) {} have no evidence the runner can verify",
+            "{} acceptance check(s) {} have no evidence the runner can verify",
+            prefixes.decision,
             ids.join(", ")
         ),
         kind: TowerKind::Decision,
@@ -213,6 +258,14 @@ pub fn normalized_title(title: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+/// `text` on one line, in double quotes: agent text inside the runner's own sentence or list.
+fn quote_inline(text: &str) -> String {
+    format!(
+        "\"{}\"",
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    )
 }
 
 /// `text` as a Markdown block quote.

@@ -83,6 +83,8 @@ struct Inner {
     omit_token: Vec<String>,
     rotate_tokens: bool,
     minted: u64,
+    filed: u64,
+    duplicate_titles: Vec<String>,
 }
 
 /// The fake server.
@@ -163,6 +165,11 @@ impl FakeTower {
         self.lock().omit_token.push(job.to_owned());
     }
 
+    /// Answer `file_issue` with `title` as a duplicate of an open issue.
+    pub fn duplicate_title(&self, title: &str) {
+        self.lock().duplicate_titles.push(title.to_owned());
+    }
+
     /// Every `tools/call` so far, in order.
     pub fn calls(&self) -> Vec<Call> {
         self.lock().calls.clone()
@@ -193,7 +200,7 @@ impl FakeTower {
             .and_then(|j| j.claim.clone())
     }
 
-    /// `pending`, `in-progress`, `completed` or `failed`.
+    /// `pending`, `in-progress`, `awaiting-deploy`, `completed` or `failed`.
     pub fn job_status(&self, job: &str) -> Option<&'static str> {
         self.lock()
             .jobs
@@ -400,8 +407,23 @@ impl Inner {
                 let job = self.job_mut(id)?;
                 Ok(json!({ "job": job_json(job) }))
             }
-            "record_evidence" | "escalate_issue" | "add_issue_note" | "file_issue"
-            | "close_issue" => Ok(json!({ "ok": true })),
+            "record_evidence" | "escalate_issue" | "add_issue_note" => Ok(json!({ "ok": true })),
+            "file_issue" => {
+                self.filed += 1;
+                let title = args["title"].as_str().unwrap_or("");
+                if self.duplicate_titles.iter().any(|t| t == title) {
+                    return Ok(json!({
+                        "filed": {"result": "duplicate", "issue": {"key": "RUN-900"}},
+                        "job": {"job": "linked"},
+                    }));
+                }
+                let key = format!("RUN-{}", 900 + self.filed);
+                Ok(json!({
+                    "filed": {"result": "created", "issue": {"key": key}},
+                    "job": {"job": "linked"},
+                }))
+            }
+            "await_deploy" | "close_issue" => self.after_merge(tool, args),
             _ => Err(refuse("unknown_tool")),
         }
     }
@@ -540,6 +562,44 @@ impl Inner {
             answer["claimToken"] = json!(token);
         }
         Ok(answer)
+    }
+
+    /// `await_deploy` and `close_issue` for the job of issue `key`, like Tracker: while the job
+    /// is claimed only its token acts (`await_deploy` answers `held_by_other`, `close_issue`
+    /// refuses `not_claim_holder`); either ends the claim.
+    fn after_merge(&mut self, tool: &str, args: &Value) -> ToolResult {
+        let key = args["key"].as_str().unwrap_or("");
+        let token = args.get("claim_token").and_then(Value::as_str);
+        let Some(job) = self.jobs.iter_mut().find(|j| j.ticket == key) else {
+            return Err(refuse("issue_not_found"));
+        };
+        let holder = job
+            .claim
+            .as_ref()
+            .is_none_or(|c| token == Some(c.token.as_str()));
+        if tool == "await_deploy" {
+            if !holder {
+                return Ok(json!({"issue": {"key": key}, "job": {"job": "held_by_other"}}));
+            }
+            let answer = if job.status == "awaiting-deploy" {
+                "already"
+            } else {
+                "moved"
+            };
+            job.status = "awaiting-deploy";
+            job.claim = None;
+            return Ok(json!({
+                "issue": {"key": key, "status": "in_review"},
+                "job": {"job": answer, "job_id": job.id},
+                "open_actions": [],
+            }));
+        }
+        if !holder {
+            return Err(refuse("not_claim_holder"));
+        }
+        job.status = "completed";
+        job.claim = None;
+        Ok(json!({"issue": {"key": key, "status": "closed"}}))
     }
 
     fn finish(&mut self, tool: &str, args: &Value) -> ToolResult {

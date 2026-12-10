@@ -139,11 +139,23 @@ impl Default for BudgetConfig {
 }
 
 /// `[handoff]`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct HandoffConfig {
     pub merge: MergeMode,
     pub after_merge: AfterMerge,
+    /// How often the PR watcher reads a delivered PR's state, in minutes (design §6.8: 5).
+    pub poll_minutes: u32,
+}
+
+impl Default for HandoffConfig {
+    fn default() -> Self {
+        Self {
+            merge: MergeMode::default(),
+            after_merge: AfterMerge::default(),
+            poll_minutes: 5,
+        }
+    }
 }
 
 /// Who merges a delivered PR.
@@ -182,6 +194,10 @@ pub struct PolicyConfig {
     pub max_resumes: u32,
     pub stall_minutes: u32,
     pub max_job_minutes: u32,
+    /// Who an escalation addresses, in its `reason` prefix: `ACTION FOR <escalate_to>:` and
+    /// `DECISION FOR <escalate_to>:`. None (the default): `ACTION:` and `DECISION:`, so a public
+    /// repository's runner names nobody. 1 to 40 of letters, digits, space, `.`, `_` and `-`.
+    pub escalate_to: Option<String>,
 }
 
 impl Default for PolicyConfig {
@@ -203,6 +219,7 @@ impl Default for PolicyConfig {
             max_resumes: 3,
             stall_minutes: 15,
             max_job_minutes: 90,
+            escalate_to: None,
         }
     }
 }
@@ -399,7 +416,22 @@ impl RunnerConfig {
             1 << 20,
         )?;
 
+        minutes("handoff.poll_minutes", self.handoff.poll_minutes)?;
+
         let policy = &self.policy;
+        if let Some(who) = &policy.escalate_to {
+            let valid = !who.trim().is_empty()
+                && who.chars().count() <= 40
+                && who
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || " ._-".contains(c));
+            if !valid {
+                return Err(ConfigError::at(
+                    "policy.escalate_to",
+                    "must be 1 to 40 of letters, digits, space, `.`, `_` and `-`",
+                ));
+            }
+        }
         let mut seen = BTreeSet::new();
         for (i, reason) in policy.human_only.iter().enumerate() {
             let key = format!("policy.human_only[{i}]");

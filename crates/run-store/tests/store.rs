@@ -534,3 +534,25 @@ fn redact_text_replaces_registered_secrets_and_token_shapes() {
     assert!(!text.contains("sav_clm_"), "{text}");
     assert!(text.starts_with("key "));
 }
+
+#[test]
+fn delivery_record_round_trips_0600_and_redacted() {
+    let (_dir, store) = store();
+    let run = store.create_run("job-10", "RUN-10", T0).expect("run");
+    assert_eq!(run.delivery().expect("reads"), None);
+    assert!(run.register_secret("sav_clm_abcdefghijklmnop"));
+    run.write_delivery(br#"{"pr": 7, "note": "sav_clm_abcdefghijklmnop"}"#)
+        .expect("writes");
+    let bytes = run.delivery().expect("reads").expect("present");
+    let text = String::from_utf8(bytes).expect("utf-8");
+    assert!(text.contains("\"pr\": 7"), "{text}");
+    assert!(!text.contains("sav_clm_abcdefghijklmnop"), "{text}");
+    assert_eq!(mode(&run.dir().join("delivery.json")), 0o600);
+
+    std::fs::remove_file(run.dir().join("delivery.json")).expect("remove");
+    std::os::unix::fs::symlink("/etc/passwd", run.dir().join("delivery.json")).expect("symlink");
+    assert!(matches!(
+        run.delivery(),
+        Err(StoreError::NotRegularFile { .. })
+    ));
+}

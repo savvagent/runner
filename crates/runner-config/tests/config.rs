@@ -124,6 +124,38 @@ fn minimal_file_gets_defaults() {
     assert_eq!(config.budget.retry_context_bytes, 20_000);
     assert_eq!(config.handoff.merge, MergeMode::Human);
     assert_eq!(config.handoff.after_merge, AfterMerge::AwaitDeploy);
+    assert_eq!(config.handoff.poll_minutes, 5);
+    assert_eq!(config.policy.escalate_to, None);
+}
+
+#[test]
+fn escalate_to_names_who_acts() {
+    let config = parse(&format!("{MINIMAL}[policy]\nescalate_to = \"Jo Doe\"\n")).expect("parses");
+    assert_eq!(config.policy.escalate_to.as_deref(), Some("Jo Doe"));
+    for bad in [
+        "\"\"",
+        "\"  \"",
+        "\"a:b\"",
+        "\"line\\nbreak\"",
+        &format!("\"{}\"", "x".repeat(41)),
+    ] {
+        assert_names_key(
+            &reject(&format!("[policy]\nescalate_to = {bad}\n")),
+            "policy.escalate_to",
+        );
+    }
+}
+
+#[test]
+fn poll_minutes_is_in_range() {
+    let config = parse(&format!("{MINIMAL}[handoff]\npoll_minutes = 1\n")).expect("parses");
+    assert_eq!(config.handoff.poll_minutes, 1);
+    for bad in ["0", "1441"] {
+        assert_names_key(
+            &reject(&format!("[handoff]\npoll_minutes = {bad}\n")),
+            "handoff.poll_minutes",
+        );
+    }
 }
 
 #[test]
@@ -361,7 +393,7 @@ fn load_rejects_non_utf8() {
 fn unknown_key_message_in_full() {
     assert_eq!(
         reject("[handoff]\nmerg = \"auto\"\n"),
-        "handoff.merg: unknown key (expected `merge` or `after_merge`)"
+        "handoff.merg: unknown key (expected one of `merge`, `after_merge`, `poll_minutes`)"
     );
 }
 

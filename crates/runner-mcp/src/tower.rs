@@ -85,13 +85,13 @@ pub struct AgentRegistration {
 }
 
 /// One piece of `record_evidence` evidence.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Evidence {
     pub check: String,
     pub kind: EvidenceKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha: Option<String>,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
@@ -103,7 +103,7 @@ pub struct Evidence {
     pub repo: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceKind {
     LocalCiStatus,
@@ -117,7 +117,7 @@ pub struct Escalation {
     pub key: String,
     pub reason: String,
     pub kind: EscalationKind,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
@@ -137,7 +137,7 @@ pub enum EscalationKind {
 }
 
 /// A `file_issue` request (an issue, not an epic or chore: the runner files follow-ups).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewIssue {
     pub title: String,
     #[serde(rename = "type")]
@@ -147,11 +147,11 @@ pub struct NewIssue {
     pub parent_epic: Option<String>,
     pub repo: String,
     pub spec: IssueSpec,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub body: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IssueType {
     Defect,
@@ -159,7 +159,7 @@ pub enum IssueType {
     Task,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Priority {
     Urgent,
@@ -168,21 +168,46 @@ pub enum Priority {
     Low,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IssueSpec {
     pub goal: String,
     pub acceptance_checks: Vec<Check>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guardrails: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub non_goals: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Check {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub text: String,
+}
+
+/// What `await_deploy` did with the issue's job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AwaitDeploy {
+    /// The job is (now) awaiting its deploy and holds no claim.
+    Moved,
+    /// Another session's claim, or ours without its token: nothing moved.
+    HeldByOther,
+    /// The job had already finished, with this status.
+    AlreadyFinished(String),
+    /// An answer this runner doesn't know (`gone`, or a newer one).
+    Other(String),
+}
+
+#[derive(Deserialize)]
+struct AwaitDeployOut {
+    job: AwaitDeployJob,
+}
+
+#[derive(Deserialize)]
+struct AwaitDeployJob {
+    job: String,
+    #[serde(default)]
+    status: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -384,6 +409,28 @@ impl TowerApi {
     /// Tracker's `file_issue`.
     pub async fn file_issue(&self, issue: &NewIssue) -> Result<Value, McpError> {
         self.call("file_issue", json!(issue)).await
+    }
+
+    /// Tracker's `await_deploy`: hand a merged issue's job to whoever ships its deploy. The job
+    /// then holds no claim. Tower confirms the issue's recorded merge SHAs itself; the runner
+    /// never calls `confirm_merge_sha` (design §6.8).
+    pub async fn await_deploy(
+        &self,
+        key: &str,
+        claim_token: &Secret,
+    ) -> Result<AwaitDeploy, McpError> {
+        let out: AwaitDeployOut = self
+            .call(
+                "await_deploy",
+                json!({ "key": key, "claim_token": claim_token.expose() }),
+            )
+            .await?;
+        Ok(match out.job.job.as_str() {
+            "moved" | "already" => AwaitDeploy::Moved,
+            "held_by_other" => AwaitDeploy::HeldByOther,
+            "already_finished" => AwaitDeploy::AlreadyFinished(out.job.status.unwrap_or_default()),
+            other => AwaitDeploy::Other(other.chars().take(64).collect()),
+        })
     }
 
     /// Tracker's `close_issue`, for the claim whose token is given.

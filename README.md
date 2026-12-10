@@ -300,6 +300,40 @@ whatever they call (test helpers, scripts, a Makefile) is code the agent could h
 those files under `scope.immutable` so a change to them is reverted, and keep human review of the
 pull request as the final check. A gate that exits 0 without a usable JUnit file counts as red.
 
+## Deliver
+
+`crates/runner-deliver` turns a verified attempt into a pull request and follows it to the end
+(design §6.8):
+
+1. Every commit on the branch must carry the runner's commit identity; anything else is not
+   pushed.
+2. `scan_push` checks every object the push would send for registered secrets and token shapes.
+   A finding, or a scan that can't finish, pushes nothing and asks a human (`BLOCKED_ON_HUMAN`).
+3. The push runs from the runner's own clone (never the slot's worktree), with hooks, fsmonitor and
+   the `ext::` transport off, and sends exactly the scanned commit with
+   `--force-with-lease`, so a branch someone else moved is never overwritten. A push the remote
+   refuses fails the job `TOOL_ERROR` with the remote's output.
+4. The PR is opened, or the branch's open PR updated, through `gh api`: the title and body (which
+   carry the issue's and the agent's words) go as JSON on stdin, never as arguments; the GitHub
+   token reaches gh only as `GH_TOKEN` in an environment built from nothing. The body starts
+   `Refs <issue>`; agent text sits in a fenced block with `#`, `@`, `://` and `GH-<n>` defanged,
+   so it can't close, link or mention anything. Only an open PR from the repository's own branch
+   into the trunk is adopted. gh and git run with a fixed system `PATH`, and the GitHub token is
+   registered with the run store's redactor when the client is built.
+5. `gate.full` runs on the pushed commit in the sandbox. Red sends the job back to the agent
+   (charged as a retry); the fix is pushed to the same branch and PR. Green enters `in_review`,
+   freeing the slot.
+6. The evidence for each acceptance check, the agent's follow-ups (each new one held by a
+   decision escalation until a person triages it) and a note go to Tracker, resumably from the
+   run's `delivery.json`.
+7. The watcher reads the PR every `handoff.poll_minutes` (5). Merged: the merge SHA is recorded on
+   each check, the run is `done`, and the job is handed on by `handoff.after_merge`
+   (`await_deploy`, or `close_issue`). Closed unmerged: the job fails `OTHER`, "PR closed by
+   reviewer". With `handoff.merge = "auto"`, the runner merges only while the PR's head is the
+   gated commit and its base is the trunk, with its own commit message (`Refs <issue>`), never the
+   PR's text. A PR merged at any other commit gets no evidence: the runner escalates it to a
+   person and fails the job `BLOCKED_ON_HUMAN`. The runner never calls `confirm_merge_sha`.
+
 ## License
 
 Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
