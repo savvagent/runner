@@ -98,9 +98,13 @@ impl EgressAllowlist {
             rule.port == port
                 && match &rule.host {
                     HostPattern::Exact(h) => *h == host,
-                    HostPattern::Suffix(s) => host
-                        .strip_suffix(s.as_str())
-                        .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.')),
+                    // A wildcard names domains: `*.0.1` must not match the address 10.0.0.1.
+                    HostPattern::Suffix(s) => {
+                        host.parse::<std::net::IpAddr>().is_err()
+                            && host
+                                .strip_suffix(s.as_str())
+                                .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
+                    }
                 }
         })
     }
@@ -140,6 +144,8 @@ mod tests {
         assert!(l.allows("a.b.crates.io", 443));
         assert!(!l.allows("crates.io", 443));
         assert!(!l.allows("evilcrates.io", 443));
+        let numeric = EgressAllowlist::new().allow("*.0.1:443").expect("rule");
+        assert!(!numeric.allows("10.0.0.1", 443));
     }
 
     #[test]

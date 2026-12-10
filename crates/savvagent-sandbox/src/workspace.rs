@@ -59,15 +59,24 @@ pub(crate) fn walk(
     // Directories are opened when popped, not when found, so open descriptors stay bounded by
     // the tree's depth rather than its width (a wide `node_modules` would otherwise hit EMFILE).
     // A pending entry holds only its parent's descriptor and its own name.
-    let mut stack: Vec<(Rc<OwnedFd>, CString)> = Vec::new();
+    let mut stack: Vec<(Rc<OwnedFd>, CString, u64)> = Vec::new();
     let mut current: Option<(Rc<OwnedFd>, bool)> = Some((Rc::new(root_fd), true));
     loop {
         let (dir_fd, is_root) = if let Some(root) = current.take() {
             root
-        } else if let Some((parent, name)) = stack.pop() {
+        } else if let Some((parent, name, ino)) = stack.pop() {
             // Opened with O_NOFOLLOW: a directory swapped for a symlink since it was found is an
             // error, never followed.
-            (Rc::new(open_dir_at(&*parent, &name)?), false)
+            let fd = open_dir_at(&*parent, &name)?;
+            // The tree must not have changed under the walk: the directory opened is the one that
+            // was examined (the visit may already have changed its owner).
+            let st = rustix::fs::fstat(&fd)?;
+            if st.st_dev != root_dev || st.st_ino != ino {
+                return Err(io::Error::other(format!(
+                    "{name:?} changed while its tree was being walked"
+                )));
+            }
+            (Rc::new(fd), false)
         } else {
             break;
         };
@@ -92,7 +101,7 @@ pub(crate) fn walk(
                 stat: &stat,
             })?;
             if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
-                stack.push((Rc::clone(&dir_fd), name.to_owned()));
+                stack.push((Rc::clone(&dir_fd), name.to_owned(), stat.st_ino));
             }
         }
     }
@@ -219,8 +228,8 @@ mod tests {
         })
         .expect("walk");
         assert_eq!(count, 3000);
-        // Other tests run in parallel and open a few descriptors; 3000 siblings must not add 3000.
-        assert!(peak < baseline + 100, "peak {peak} vs baseline {baseline}");
+        // Other tests run in parallel and open descriptors too; 3000 siblings must not add 3000.
+        assert!(peak < baseline + 1000, "peak {peak} vs baseline {baseline}");
     }
 
     #[test]

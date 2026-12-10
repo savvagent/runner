@@ -212,8 +212,14 @@ pub(crate) fn is_public(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_public_v4(v4);
             }
-            let first = v6.segments()[0];
+            let seg = v6.segments();
+            let first = seg[0];
             !(v6.is_unspecified()
+                || seg[..6] == [0; 6] // IPv4-compatible ::a.b.c.d (deprecated)
+                || seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] // NAT64
+                || first == 0x2002 // 6to4
+                || (first == 0x2001 && seg[1] == 0) // Teredo
+                || (first & 0xffc0) == 0xfec0 // site local
                 || v6.is_loopback()
                 || v6.is_multicast()
                 || (first & 0xfe00) == 0xfc00 // unique local

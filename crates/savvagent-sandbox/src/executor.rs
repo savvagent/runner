@@ -304,10 +304,28 @@ impl Executor {
         // tree, nor plant symlinks the runner follows in shared sticky directories.
         require_sysctl("/proc/sys/fs/protected_hardlinks", "1")?;
         require_sysctl("/proc/sys/fs/protected_symlinks", "1")?;
-        if config.hide.is_empty() {
-            return Err(Error::Invalid(
-                "the hide list is empty; the runner's home would be visible".into(),
+        // Fail closed: the runner's home must be found and hidden.
+        let homes: Vec<PathBuf> = [
+            passwd_home(runner.0),
+            process_env("HOME").map(PathBuf::from),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|h| h.is_absolute() && h != Path::new("/"))
+        .collect();
+        if homes.is_empty() {
+            return Err(Error::HostSetup(
+                "cannot find the runner's home (no /etc/passwd entry and no $HOME) to hide it"
+                    .into(),
             ));
+        }
+        for home in &homes {
+            if !config.hide.iter().any(|h| home.starts_with(h)) {
+                return Err(Error::Invalid(format!(
+                    "the runner's home {} is not on the hide list",
+                    home.display()
+                )));
+            }
         }
         for p in config.hide.iter().chain(&config.private) {
             if !p.is_absolute() {

@@ -167,6 +167,21 @@ fn chown(a: Args) -> Result<i32, String> {
     Ok(0)
 }
 
+/// Open a directory as `O_PATH`, refusing a symlink anywhere in the path.
+fn open_no_symlinks(path: &Path) -> Result<OwnedFd, String> {
+    rustix::fs::openat2(
+        CWD,
+        path,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        rustix::fs::ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(os_err(format_args!(
+        "open {} (symlinks refused)",
+        path.display()
+    )))
+}
+
 fn os_err(what: impl std::fmt::Display) -> impl FnOnce(rustix::io::Errno) -> String {
     move |e| format!("{what}: {e}")
 }
@@ -193,25 +208,19 @@ fn init(a: Args) -> Result<i32, String> {
     let mut exposes: Vec<(PathBuf, OwnedFd)> = Vec::new();
     for path in &a.expose {
         // Every component must be a real directory: a symlinked parent (which a slot could plant
-        // in a tree it writes) would otherwise mount some other runner directory back in.
-        let canonical =
-            std::fs::canonicalize(path).map_err(|e| format!("resolve {}: {e}", path.display()))?;
-        if &canonical != path {
-            return Err(format!(
-                "{} is not a canonical path (it resolves to {}); refusing to expose it",
-                path.display(),
-                canonical.display()
-            ));
-        }
-        let fd = rustix::mount::open_tree(
-            CWD,
-            path,
+        // in a tree it writes) would otherwise mount some other runner directory back in. The
+        // path is opened once with symlinks refused, and that descriptor is what gets cloned.
+        let fd = open_no_symlinks(path)?;
+        let tree = rustix::mount::open_tree(
+            &fd,
+            c"",
             OpenTreeFlags::OPEN_TREE_CLONE
                 | OpenTreeFlags::OPEN_TREE_CLOEXEC
-                | OpenTreeFlags::AT_RECURSIVE,
+                | OpenTreeFlags::AT_RECURSIVE
+                | OpenTreeFlags::AT_EMPTY_PATH,
         )
         .map_err(os_err(format_args!("clone mount of {}", path.display())))?;
-        exposes.push((path.clone(), fd));
+        exposes.push((path.clone(), tree));
     }
     // Parents before children, so a nested expose lands on top of its parent's.
     exposes.sort_by_key(|(p, _)| p.as_os_str().len());
@@ -246,10 +255,17 @@ fn init(a: Args) -> Result<i32, String> {
     for path in &a.private {
         tmpfs(path, c"mode=1777,size=1g,nr_inodes=262144")?;
     }
-    for (path, fd) in &exposes {
+    for (path, tree) in &exposes {
         std::fs::create_dir_all(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-        rustix::mount::move_mount(fd, c"", CWD, path, MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH)
-            .map_err(os_err(format_args!("mount {} back", path.display())))?;
+        let target = open_no_symlinks(path)?;
+        rustix::mount::move_mount(
+            tree,
+            c"",
+            &target,
+            c"",
+            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+        )
+        .map_err(os_err(format_args!("mount {} back", path.display())))?;
     }
 
     // Nested user namespaces would let the slot become root of a namespace of its own: more
