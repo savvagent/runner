@@ -1,0 +1,670 @@
+//! The supervisor loop: one agent attempt, watched until it exits or a detector acts.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use savvagent_run_store::{Phase, Run, StoreError};
+use savvagent_runner_agent::contract::{RetryContext, RetryReason, resume_message};
+use savvagent_runner_agent::{AgentEvent, AgentRun};
+use savvagent_runner_config::RunnerConfig;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use crate::clock::{Clock, since};
+use crate::detect::{
+    BudgetDetector, BudgetHit, LoopDetector, LoopHit, ScopeError, ScopePolicy, StallDetector,
+    Violation,
+};
+use crate::ledger::Ledger;
+use crate::note::{Detector, EscalationReason, TrackerNote};
+use crate::source::{EventSource, Next};
+use crate::worktree::{Handoff, Worktree, WorktreeError};
+
+/// How often the worktree is polled (design §6.5: every 30 s).
+pub const DEFAULT_POLL: Duration = Duration::from_secs(30);
+/// How long to wait for a stopped agent's last events.
+pub const DEFAULT_DRAIN: Duration = Duration::from_secs(10);
+
+/// Timing that isn't in `runner.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SupervisorSettings {
+    /// The worktree poll interval (fingerprint and scope).
+    pub poll: Duration,
+    /// `policy.stall_minutes`.
+    pub stall: Duration,
+    /// How long to wait, after stopping the agent, for its process's `Exit`.
+    pub drain_timeout: Duration,
+}
+
+impl SupervisorSettings {
+    pub fn from_config(config: &RunnerConfig) -> Self {
+        Self {
+            poll: DEFAULT_POLL,
+            stall: Duration::from_secs(u64::from(config.policy.stall_minutes) * 60),
+            drain_timeout: DEFAULT_DRAIN,
+        }
+    }
+}
+
+/// How an attempt ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    /// The agent exited on its own with no scope violation left: go to verify. The worktree is
+    /// left reclaimed (the runner's), ready to be staged.
+    Exited { code: Option<i32> },
+    /// A detector stopped the agent and a retry was taken: the run is in `retrying <n>`; start
+    /// a fresh agent with `context` in its contract.
+    Retry {
+        context: RetryContext,
+        note: TrackerNote,
+    },
+    /// The run is over and in `escalated`.
+    Escalated { note: TrackerNote },
+}
+
+/// The supervisor could not keep its record. Detector decisions never surface as errors.
+#[derive(Debug, thiserror::Error)]
+pub enum SupervisorError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Scope(#[from] ScopeError),
+}
+
+/// Watches one job's agent attempts (design §6.5).
+///
+/// Every event read is appended to the run's `events.jsonl` as it arrives, followed by a
+/// `{"kind": "supervisor", ...}` record whenever the supervisor acts. Detector hits, cost and the
+/// `retrying` / `escalated` phases go to `summary.json`. What it returns for Tracker is a
+/// [`TrackerNote`], which can't carry the agent's text.
+pub struct Supervisor {
+    run: Run,
+    settings: SupervisorSettings,
+    scope: ScopePolicy,
+    budget: BudgetDetector,
+    loops: LoopDetector,
+    ledger: Ledger,
+    worktree: Box<dyn Worktree>,
+    root: PathBuf,
+    handoff: Arc<dyn Handoff>,
+    clock: Arc<dyn Clock>,
+    retry_context_bytes: usize,
+}
+
+/// State of one attempt.
+struct Attempt {
+    stall: StallDetector,
+    next_poll: OffsetDateTime,
+    /// Whether an agent process is running (one is when the attempt starts).
+    running: bool,
+    /// The last tool call, for the stall message: (tool, paths).
+    last_call: Option<(String, Vec<String>)>,
+}
+
+/// Why an escalation was decided, with any detail for the local record.
+type Escalation = (EscalationReason, String);
+
+impl Supervisor {
+    /// A supervisor for `run`, whose agent works in `root` (a git worktree `worktree` reads).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        run: Run,
+        config: &RunnerConfig,
+        settings: SupervisorSettings,
+        ledger: Ledger,
+        worktree: Box<dyn Worktree>,
+        root: PathBuf,
+        handoff: Arc<dyn Handoff>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, SupervisorError> {
+        Ok(Self {
+            run,
+            settings,
+            scope: ScopePolicy::new(&config.scope)?,
+            budget: BudgetDetector::new(
+                config.budget.per_job_usd,
+                Duration::from_secs(u64::from(config.policy.max_job_minutes) * 60),
+            ),
+            loops: LoopDetector::new(),
+            ledger,
+            worktree,
+            root,
+            handoff,
+            clock,
+            retry_context_bytes: config.budget.retry_context_bytes as usize,
+        })
+    }
+
+    /// The job's counters.
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    /// The job's counters, for verify and triage to take their retries and resumes from.
+    pub fn ledger_mut(&mut self) -> &mut Ledger {
+        &mut self.ledger
+    }
+
+    /// The loop detector's gate hook (design §6.5's second loop signal), for verify to feed with
+    /// each gate run's failing test ids.
+    pub fn observe_gate_failures(&mut self, failing: &[String]) -> Option<LoopHit> {
+        self.loops.observe_gate_failures(failing)
+    }
+
+    /// Watches the agent `agent` just started (or resumed) until it exits with nothing left to
+    /// act on, a detector retries the job, or the run ends escalated. A scope violation is
+    /// reverted and the agent resumed inside this call.
+    pub fn run_attempt(
+        &mut self,
+        agent: &mut dyn AgentRun,
+        source: &mut dyn EventSource,
+    ) -> Result<Outcome, SupervisorError> {
+        let now = self.clock.now();
+        self.loops.clear_calls();
+        let mut attempt = Attempt {
+            stall: StallDetector::new(self.settings.stall, now),
+            next_poll: now + self.settings.poll,
+            running: true,
+            last_call: None,
+        };
+        loop {
+            if let Some(outcome) = self.due_checks(agent, source, &mut attempt)? {
+                return Ok(outcome);
+            }
+            let now = self.clock.now();
+            let wake = attempt
+                .next_poll
+                .min(attempt.stall.deadline())
+                .min(self.budget.deadline(self.ledger.started()));
+            let wait = since(wake, now).max(Duration::from_millis(1));
+            match source.next(agent, wait) {
+                Next::Timeout => {}
+                Next::Closed => {
+                    if let Some(outcome) = self.on_exit(agent, source, &mut attempt, None)? {
+                        return Ok(outcome);
+                    }
+                }
+                Next::Event(event) => {
+                    self.record_event(&event)?;
+                    match &event {
+                        AgentEvent::ToolCall {
+                            tool,
+                            input_digest,
+                            paths,
+                            command,
+                            ..
+                        } => {
+                            attempt.stall.progress(self.clock.now());
+                            attempt.last_call = Some((
+                                tool.clone(),
+                                paths.iter().map(|p| p.display().to_string()).collect(),
+                            ));
+                            if let Some(LoopHit::RepeatedCall { tool, count }) =
+                                self.loops.observe_call(tool, *input_digest)
+                            {
+                                let mut details = format!(
+                                    "You called the tool `{tool}` with the same input {count} \
+                                     times in your last {} calls.",
+                                    crate::detect::LOOP_WINDOW
+                                );
+                                if let Some(command) = command {
+                                    details.push_str(&format!("\nThe command: {command}"));
+                                }
+                                return self.retry(
+                                    agent,
+                                    source,
+                                    &mut attempt,
+                                    Detector::Loop,
+                                    "you repeated the same tool call",
+                                    details,
+                                );
+                            }
+                        }
+                        AgentEvent::Usage { .. } => {}
+                        AgentEvent::Exit { code, .. } => {
+                            let code = *code;
+                            if let Some(outcome) =
+                                self.on_exit(agent, source, &mut attempt, code)?
+                            {
+                                return Ok(outcome);
+                            }
+                        }
+                        AgentEvent::Text { .. } | AgentEvent::ToolResult { .. } => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs whatever is due by the clock: budget, stall, then the worktree poll.
+    fn due_checks(
+        &mut self,
+        agent: &mut dyn AgentRun,
+        source: &mut dyn EventSource,
+        attempt: &mut Attempt,
+    ) -> Result<Option<Outcome>, SupervisorError> {
+        let now = self.clock.now();
+        if let Some(hit) = self
+            .budget
+            .check(self.ledger.cost_usd(), self.ledger.started(), now)
+        {
+            let detail = match hit {
+                BudgetHit::Cost { spent_usd, cap_usd } => {
+                    format!("spent ${spent_usd:.2} of ${cap_usd:.2}")
+                }
+                BudgetHit::WallClock { elapsed, cap } => {
+                    format!("ran {}s of {}s", elapsed.as_secs(), cap.as_secs())
+                }
+            };
+            self.run
+                .record_detector_hit(Detector::Budget.name(), &detail, now)?;
+            return self
+                .escalate(
+                    agent,
+                    source,
+                    attempt,
+                    (EscalationReason::Budget(hit), detail),
+                )
+                .map(Some);
+        }
+        if let Some(idle) = attempt.stall.check(now) {
+            let last = match &attempt.last_call {
+                Some((tool, paths)) if paths.is_empty() => format!("a call to `{tool}`"),
+                Some((tool, paths)) => format!("a call to `{tool}` on {}", paths.join(", ")),
+                None => "the start of the run".to_owned(),
+            };
+            let details = format!(
+                "No tool call and no change to the worktree for {} minutes. Your last step was \
+                 {last}.",
+                idle.as_secs() / 60
+            );
+            return self
+                .retry(
+                    agent,
+                    source,
+                    attempt,
+                    Detector::Stall,
+                    "you stalled",
+                    details,
+                )
+                .map(Some);
+        }
+        if now >= attempt.next_poll {
+            attempt.next_poll = now + self.settings.poll;
+            match self.worktree.fingerprint() {
+                Ok(fingerprint) => {
+                    if attempt.stall.observe_fingerprint(fingerprint, now) {
+                        self.loops.observe_edit();
+                    }
+                }
+                Err(err) => self.record_action("poll_failed", None, &err.to_string())?,
+            }
+            // Best effort while the agent runs: the slot owns the tree and may hide parts of it;
+            // the check on exit is the authoritative one.
+            match self.listed_violations() {
+                Ok(found) if !found.is_empty() => {
+                    return self.handle_scope(agent, source, attempt, found);
+                }
+                Ok(_) => {}
+                Err(err) => self.record_action("scope_check_failed", None, &err.to_string())?,
+            }
+        }
+        Ok(None)
+    }
+
+    /// The process exited (or the stream closed): the authoritative scope check, then verify.
+    /// `None` when a scope violation was reverted and the agent resumed.
+    fn on_exit(
+        &mut self,
+        agent: &mut dyn AgentRun,
+        source: &mut dyn EventSource,
+        attempt: &mut Attempt,
+        code: Option<i32>,
+    ) -> Result<Option<Outcome>, SupervisorError> {
+        attempt.running = false;
+        if let Err(err) = self.handoff.reclaim(&self.root) {
+            let detail = err.to_string();
+            return self
+                .escalate(
+                    agent,
+                    source,
+                    attempt,
+                    (EscalationReason::WorktreeUnreadable, detail),
+                )
+                .map(Some);
+        }
+        match self.all_violations(Vec::new()) {
+            Ok(found) if found.is_empty() => Ok(Some(Outcome::Exited { code })),
+            Ok(found) => self.handle_scope(agent, source, attempt, found),
+            Err(err) => {
+                let detail = err.to_string();
+                self.escalate(
+                    agent,
+                    source,
+                    attempt,
+                    (EscalationReason::WorktreeUnreadable, detail),
+                )
+                .map(Some)
+            }
+        }
+    }
+
+    /// Scope paths from git's listing only (cheap; used on polls).
+    fn listed_violations(&mut self) -> Result<Vec<Violation>, WorktreeError> {
+        let paths = self.worktree.changed_paths()?;
+        self.classify(paths)
+    }
+
+    /// Scope paths from git's listing and the `.git` walk, plus `extra` (authoritative).
+    fn all_violations(&mut self, extra: Vec<Violation>) -> Result<Vec<Violation>, WorktreeError> {
+        let mut paths = self.worktree.changed_paths()?;
+        paths.extend(self.worktree.nested_git_entries()?);
+        let mut found = self.classify(paths)?;
+        found.extend(extra);
+        // Nested repositories first: removing one brings back base files under it.
+        found.sort();
+        found.dedup_by(|a, b| a.path == b.path);
+        Ok(found)
+    }
+
+    fn classify(
+        &mut self,
+        paths: Vec<crate::path::RepoPath>,
+    ) -> Result<Vec<Violation>, WorktreeError> {
+        let mut found = Vec::new();
+        for path in paths {
+            let worktree = &mut self.worktree;
+            if let Some(rule) = self.scope.check(&path, || worktree.exists_at_base(&path))? {
+                found.push(Violation { rule, path });
+            }
+        }
+        Ok(found)
+    }
+
+    /// A scope offence: stop the agent if it runs, revert every violating path, then resume
+    /// with the rules (first offence; returns `None`: keep watching) or end the run (second).
+    fn handle_scope(
+        &mut self,
+        agent: &mut dyn AgentRun,
+        source: &mut dyn EventSource,
+        attempt: &mut Attempt,
+        found: Vec<Violation>,
+    ) -> Result<Option<Outcome>, SupervisorError> {
+        if attempt.running {
+            if let Err(detail) = self.stop_and_drain(agent, source) {
+                attempt.running = false;
+                return self
+                    .escalate(
+                        agent,
+                        source,
+                        attempt,
+                        (EscalationReason::AgentControlFailed, detail),
+                    )
+                    .map(Some);
+            }
+            attempt.running = false;
+            if let Err(err) = self.handoff.reclaim(&self.root) {
+                let detail = err.to_string();
+                return self
+                    .escalate(
+                        agent,
+                        source,
+                        attempt,
+                        (EscalationReason::WorktreeUnreadable, detail),
+                    )
+                    .map(Some);
+            }
+        }
+        // What the agent wrote between the poll and the stop belongs to the same offence.
+        let found = match self.all_violations(found) {
+            Ok(found) => found,
+            Err(err) => {
+                let detail = err.to_string();
+                return self
+                    .escalate(
+                        agent,
+                        source,
+                        attempt,
+                        (EscalationReason::WorktreeUnreadable, detail),
+                    )
+                    .map(Some);
+            }
+        };
+        let now = self.clock.now();
+        let offence = self.ledger.scope_offence();
+        let listing: Vec<String> = found
+            .iter()
+            .map(|v| format!("{} ({})", v.path, v.rule.name()))
+            .collect();
+        self.run.record_detector_hit(
+            Detector::Scope.name(),
+            &format!("offence {offence}: {}", listing.join(", ")),
+            now,
+        )?;
+        for violation in &found {
+            if let Err(err) = self.worktree.revert(&violation.path) {
+                let detail = format!("{}: {err}", violation.path);
+                return self
+                    .escalate(
+                        agent,
+                        source,
+                        attempt,
+                        (EscalationReason::RevertFailed, detail),
+                    )
+                    .map(Some);
+            }
+        }
+        self.record_action("revert", Some(Detector::Scope), &listing.join(", "))?;
+        if offence >= 2 {
+            return self
+                .escalate(
+                    agent,
+                    source,
+                    attempt,
+                    (
+                        EscalationReason::ScopeSecondOffence { files: found.len() },
+                        listing.join(", "),
+                    ),
+                )
+                .map(Some);
+        }
+        if let Err(exhausted) = self.ledger.take_resume() {
+            return self
+                .escalate(
+                    agent,
+                    source,
+                    attempt,
+                    (EscalationReason::Exhausted(exhausted), String::new()),
+                )
+                .map(Some);
+        }
+        if let Err(err) = self.handoff.hand_over(&self.root) {
+            let detail = err.to_string();
+            return self
+                .escalate(
+                    agent,
+                    source,
+                    attempt,
+                    (EscalationReason::AgentControlFailed, detail),
+                )
+                .map(Some);
+        }
+        let mut rules: Vec<&'static str> = found.iter().map(|v| v.rule.describe()).collect();
+        rules.sort_unstable();
+        rules.dedup();
+        let instruction = format!(
+            "The runner reverted your changes to the files listed below, because they broke \
+             this repository's scope rules:\n\n- {}\n\nDon't change those files again: a second \
+             out-of-scope change ends the run. Carry on with the task within scope.",
+            rules.join("\n- ")
+        );
+        let details = found
+            .iter()
+            .map(|v| v.path.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let message = resume_message(&instruction, &details, self.retry_context_bytes);
+        if let Err(err) = agent.resume(&message) {
+            let detail = err.to_string();
+            return self
+                .escalate(
+                    agent,
+                    source,
+                    attempt,
+                    (EscalationReason::AgentControlFailed, detail),
+                )
+                .map(Some);
+        }
+        self.record_action("resume", Some(Detector::Scope), "")?;
+        let now = self.clock.now();
+        attempt.running = true;
+        attempt.stall.progress(now);
+        attempt.next_poll = now + self.settings.poll;
+        Ok(None)
+    }
+
+    /// Stop, and retry with `details` if a retry is left; else escalate.
+    fn retry(
+        &mut self,
+        agent: &mut dyn AgentRun,
+        source: &mut dyn EventSource,
+        attempt: &mut Attempt,
+        detector: Detector,
+        what: &str,
+        details: String,
+    ) -> Result<Outcome, SupervisorError> {
+        let now = self.clock.now();
+        self.run
+            .record_detector_hit(detector.name(), &details, now)?;
+        if attempt.running {
+            attempt.running = false;
+            if let Err(detail) = self.stop_and_drain(agent, source) {
+                return self.escalate(
+                    agent,
+                    source,
+                    attempt,
+                    (EscalationReason::AgentControlFailed, detail),
+                );
+            }
+        }
+        let n = match self.ledger.take_retry() {
+            Ok(n) => n,
+            Err(exhausted) => {
+                return self.escalate(
+                    agent,
+                    source,
+                    attempt,
+                    (EscalationReason::Exhausted(exhausted), details),
+                );
+            }
+        };
+        self.run
+            .set_phase(Phase::Retrying { attempt: n }, self.clock.now())?;
+        self.record_action("retry", Some(detector), what)?;
+        Ok(Outcome::Retry {
+            context: RetryContext {
+                attempt: n + 1,
+                reason: RetryReason::DetectorStop,
+                details: format!("The runner stopped you because {what}.\n{details}"),
+            },
+            note: TrackerNote::retry(detector, n),
+        })
+    }
+
+    /// Stops the agent if it runs, and ends the run escalated.
+    fn escalate(
+        &mut self,
+        agent: &mut dyn AgentRun,
+        source: &mut dyn EventSource,
+        attempt: &mut Attempt,
+        (reason, detail): Escalation,
+    ) -> Result<Outcome, SupervisorError> {
+        if attempt.running {
+            attempt.running = false;
+            if let Err(stop) = self.stop_and_drain(agent, source) {
+                self.record_action("stop_failed", None, &stop)?;
+            }
+        }
+        self.record_action("escalate", None, &detail)?;
+        self.run.set_phase(Phase::Escalated, self.clock.now())?;
+        Ok(Outcome::Escalated {
+            note: TrackerNote::escalated(reason),
+        })
+    }
+
+    /// Kills the agent's process and reads its remaining events, up to its `Exit`.
+    fn stop_and_drain(
+        &mut self,
+        agent: &mut dyn AgentRun,
+        source: &mut dyn EventSource,
+    ) -> Result<(), String> {
+        let stopped = agent.stop().map_err(|err| err.to_string());
+        self.record_action("stop", None, "")
+            .map_err(|e| e.to_string())?;
+        stopped?;
+        let deadline = self.clock.now() + self.settings.drain_timeout;
+        loop {
+            let left = since(deadline, self.clock.now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            match source.next(agent, left) {
+                Next::Event(event) => {
+                    self.record_event(&event).map_err(|e| e.to_string())?;
+                    if matches!(event, AgentEvent::Exit { .. }) {
+                        return Ok(());
+                    }
+                }
+                Next::Timeout => {}
+                Next::Closed => return Ok(()),
+            }
+        }
+    }
+
+    /// Appends an agent event to events.jsonl and charges its cost.
+    fn record_event(&mut self, event: &AgentEvent) -> Result<(), SupervisorError> {
+        let value =
+            serde_json::to_value(event).map_err(|err| StoreError::InvalidValue(err.to_string()))?;
+        self.run.append_event(&value)?;
+        if let AgentEvent::Usage {
+            cost_usd: Some(usd),
+            ..
+        } = event
+        {
+            if self.ledger.add_cost(*usd) {
+                self.run.add_cost(*usd, self.clock.now())?;
+            } else {
+                self.record_action("cost_ignored", None, "not a finite, non-negative number")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends a supervisor record to events.jsonl.
+    fn record_action(
+        &mut self,
+        action: &str,
+        detector: Option<Detector>,
+        detail: &str,
+    ) -> Result<(), SupervisorError> {
+        let at = self
+            .clock
+            .now()
+            .format(&Rfc3339)
+            .map_err(|err| StoreError::InvalidValue(err.to_string()))?;
+        let mut record = serde_json::json!({
+            "kind": "supervisor",
+            "at": at,
+            "action": action,
+        });
+        if let Some(detector) = detector {
+            record["detector"] = detector.name().into();
+        }
+        if !detail.is_empty() {
+            record["detail"] = detail.into();
+        }
+        self.run.append_event(&record)?;
+        Ok(())
+    }
+}

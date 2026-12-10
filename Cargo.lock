@@ -1150,6 +1150,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "savvagent-runner-supervisor"
+version = "0.1.0"
+dependencies = [
+ "globset",
+ "rustix",
+ "savvagent-run-store",
+ "savvagent-runner-agent",
+ "savvagent-runner-config",
+ "savvagent-sandbox",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "time",
+]
+
+[[package]]
 name = "savvagent-sandbox"
 version = "0.1.0"
 dependencies = [
