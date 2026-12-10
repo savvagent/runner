@@ -21,7 +21,7 @@
 //! could not be executed.
 
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -37,7 +37,7 @@ use rustix::fs::{CWD, Mode, OFlags};
 use rustix::mount::{MountFlags, MoveMountFlags, OpenTreeFlags};
 
 use crate::env::decode_block;
-use crate::proxy::SOCKET_NAME;
+use crate::proxy::{LIFELINE_NAME, SOCKET_NAME};
 use crate::relay::{Slot, relay};
 
 pub(crate) const HELPER_FAILED: i32 = 125;
@@ -243,6 +243,7 @@ fn init(a: Args) -> Result<i32, String> {
         Mode::empty(),
     )
     .map_err(os_err(format_args!("open {}", socket_dir.display())))?;
+    hold_lifeline(&socket_dir_fd)?;
     let mut exposes: Vec<(PathBuf, OwnedFd)> = Vec::new();
     for path in &a.expose {
         // Every component must be a real directory: a symlinked parent (which a slot could plant
@@ -364,6 +365,37 @@ fn init(a: Args) -> Result<i32, String> {
             Err(e) => return Err(format!("wait: {e}")),
         }
     }
+}
+
+/// Exit, and so take the whole PID namespace down, as soon as the runner process is gone (see
+/// `EgressProxy::start`): the runner's end of the lifeline only ever closes, it never sends.
+fn hold_lifeline(socket_dir: &OwnedFd) -> Result<(), String> {
+    let path = PathBuf::from(format!(
+        "/proc/self/fd/{}/{LIFELINE_NAME}",
+        rustix::fd::AsRawFd::as_raw_fd(socket_dir)
+    ));
+    let mut lifeline =
+        UnixStream::connect(&path).map_err(|e| format!("connect to the runner's lifeline: {e}"))?;
+    thread::Builder::new()
+        .name("lifeline".into())
+        .spawn(move || {
+            let mut byte = [0u8; 1];
+            loop {
+                match lifeline.read(&mut byte) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    _ => break,
+                }
+            }
+            // Not `eprintln!`: stderr is a pipe to the runner, most likely dead by now, and
+            // `eprintln!` panics on EPIPE, which would end this thread instead of the sandbox.
+            let _ = writeln!(
+                io::stderr(),
+                "savvagent-sandbox-helper: the runner went away; stopping the sandbox"
+            );
+            std::process::exit(HELPER_FAILED);
+        })
+        .map_err(|e| format!("start the lifeline watch: {e}"))?;
+    Ok(())
 }
 
 fn bridge(listener: TcpListener, upstream: PathBuf) {

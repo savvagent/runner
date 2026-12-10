@@ -8,11 +8,11 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -689,4 +689,177 @@ fn default_limits_apply() {
     let tasks = DEFAULT_TASKS.to_string();
     assert_eq!(limit("Max processes"), (tasks.clone(), tasks));
     assert_eq!(limit("Max core file size"), ("0".into(), "0".into()));
+}
+
+/// Pids of the processes whose parent is `parent`, from `/proc`.
+fn children_of(parent: u32) -> Vec<u32> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc").expect("/proc").flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // The command name is in parentheses and may contain spaces; the fields after it don't.
+        let after = &stat[stat.rfind(')').map_or(0, |i| i + 1)..];
+        let ppid = after
+            .split_whitespace()
+            .nth(1)
+            .and_then(|p| p.parse::<u32>().ok());
+        if ppid == Some(parent) {
+            found.push(pid);
+        }
+    }
+    found
+}
+
+/// Pids of live (not zombie) processes whose real uid is `uid`.
+fn live_processes_of(uid: u32) -> Vec<u32> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc").expect("/proc").flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+            continue;
+        };
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(name))
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let real_uid = field("Uid:").split_whitespace().next().map(str::to_string);
+        if real_uid == Some(uid.to_string()) && !field("State:").starts_with('Z') {
+            found.push(pid);
+        }
+    }
+    found
+}
+
+fn is_gone_or_zombie(pid: u32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(stat) => stat[stat.rfind(')').map_or(0, |i| i + 1)..]
+            .split_whitespace()
+            .next()
+            .is_some_and(|state| state == "Z" || state == "X"),
+    }
+}
+
+/// Kills the stand-in runner's sandbox if an assertion fails, so a failing run doesn't leave the
+/// slot's processes behind: their process group is the `unshare` process's, which runs as us.
+struct KillGroups(Vec<u32>);
+
+impl Drop for KillGroups {
+    fn drop(&mut self) {
+        for &pgid in &self.0 {
+            if let Some(pid) = rustix::process::Pid::from_raw(pgid as i32) {
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            }
+        }
+    }
+}
+
+// AC-2 (RUN-14): when the runner is SIGKILLed mid-command, its sandbox dies with it. The runner
+// here is this test binary run again as a separate process, which the test then kills.
+#[test]
+fn ac2_killing_the_runner_kills_the_sandbox() {
+    const TEST: &str = "ac2_killing_the_runner_kills_the_sandbox";
+    if role().as_deref() == Some("runner") {
+        let var = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
+        let ids = SubordinateIds::for_current_user().expect("subordinate ids");
+        let slot_index: u32 = std::env::var("SANDBOX_TEST_SLOT")
+            .expect("slot")
+            .parse()
+            .expect("slot index");
+        let config = SandboxConfig::new(
+            ids.slot(slot_index).expect("slot ids"),
+            var("SANDBOX_TEST_HOME"),
+            PathBuf::from(env!("CARGO_BIN_EXE_savvagent-sandbox-helper")),
+            var("SANDBOX_TEST_RUNTIME"),
+        );
+        let exec = Executor::new(config).expect("executor");
+        let workspace = var("SANDBOX_TEST_WORKSPACE");
+        let script = "setsid sh -c 'while :; do date +%s%N > tick; sleep 0.1; done' & sleep 300";
+        let child = exec
+            .spawn(
+                &ExecRequest::new("sh", &workspace, Duration::from_secs(600)).args(["-c", script]),
+            )
+            .expect("spawn");
+        let tick = workspace.join("tick");
+        let started = Instant::now();
+        while !tick.exists() {
+            assert!(started.elapsed() < Duration::from_secs(30), "no tick");
+            thread::sleep(Duration::from_millis(50));
+        }
+        println!("SANDBOX-RUNNING");
+        // Hold the sandbox until the test kills this process.
+        thread::sleep(Duration::from_secs(600));
+        drop(child);
+        return;
+    }
+
+    let slot_index = 29;
+    let f = fixture(slot_index);
+    let slot_uid = f.exec.config().slot.uid;
+    let mut runner = Command::new(std::env::current_exe().expect("test binary"))
+        .args(self_args(TEST))
+        .env(ROLE_VAR, "runner")
+        .env("SANDBOX_TEST_SLOT", slot_index.to_string())
+        .env("SANDBOX_TEST_HOME", &f.exec.config().slot_home)
+        .env("SANDBOX_TEST_RUNTIME", &f.exec.config().runtime_dir)
+        .env("SANDBOX_TEST_WORKSPACE", &f.workspace)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start the stand-in runner");
+    let runner_pid = runner.id();
+    let mut lines = BufReader::new(runner.stdout.take().expect("stdout")).lines();
+    let ready = lines.any(|l| l.is_ok_and(|l| l.contains("SANDBOX-RUNNING")));
+    // The sandbox's outer process is the runner's child and leads its own process group.
+    let sandbox = children_of(runner_pid);
+    let _guard = KillGroups(sandbox.clone());
+    assert!(ready, "the stand-in runner never started its sandbox");
+    assert!(!sandbox.is_empty(), "no sandbox process under the runner");
+    assert!(
+        !live_processes_of(slot_uid).is_empty(),
+        "nothing runs as the slot"
+    );
+
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&runner),
+        rustix::process::Signal::KILL,
+    )
+    .expect("kill the runner");
+    runner.wait().expect("reap the runner");
+
+    let killed = Instant::now();
+    loop {
+        let left = live_processes_of(slot_uid);
+        let outer_done = sandbox.iter().all(|&pid| is_gone_or_zombie(pid));
+        if left.is_empty() && outer_done {
+            break;
+        }
+        assert!(
+            killed.elapsed() < Duration::from_secs(5),
+            "still running 5 s after the runner died: slot processes {left:?}, sandbox {sandbox:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let tick = f.workspace.join("tick");
+    let first = fs::read_to_string(&tick).unwrap_or_default();
+    thread::sleep(Duration::from_millis(800));
+    assert_eq!(first, fs::read_to_string(&tick).unwrap_or_default());
 }
