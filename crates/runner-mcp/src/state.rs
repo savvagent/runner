@@ -65,6 +65,10 @@ pub struct ClaimRecord {
     pub job: String,
     #[serde(default)]
     pub ticket_ref: Option<String>,
+    /// The registered repo slug the job was claimed through (`None` in a state file written
+    /// before RUN-11).
+    #[serde(default)]
+    pub repo: Option<String>,
     /// The slot (1-based) that holds it.
     pub slot: u32,
     /// The claim generation the runner holds (`expectedAttempts`).
@@ -330,6 +334,7 @@ mod tests {
         ClaimRecord {
             job: job.into(),
             ticket_ref: Some("RUN-4".into()),
+            repo: Some("runner".into()),
             slot: 1,
             attempts: 2,
             claim_token: Secret::new(TOKEN),

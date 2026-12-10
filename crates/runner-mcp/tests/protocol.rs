@@ -46,6 +46,12 @@ async fn slots_register_and_claim_with_a_one_hour_ttl() {
     assert_eq!(handle.attempts, 1);
     assert_eq!(handle.ticket_ref.as_deref(), Some("RUN-1"));
     assert!(handle.context.is_some());
+    // The repo it was claimed through, kept for a restart (RUN-11).
+    assert_eq!(handle.repo.as_deref(), Some(REPO));
+    assert_eq!(
+        d.state().record("job-1").and_then(|r| r.repo).as_deref(),
+        Some(REPO)
+    );
 
     let tools: Vec<String> = fake.calls().into_iter().map(|c| c.tool).collect();
     assert_eq!(

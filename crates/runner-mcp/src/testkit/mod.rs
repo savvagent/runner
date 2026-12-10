@@ -85,6 +85,7 @@ struct Inner {
     minted: u64,
     filed: u64,
     duplicate_titles: Vec<String>,
+    contexts: HashMap<String, Value>,
 }
 
 /// The fake server.
@@ -171,6 +172,12 @@ impl FakeTower {
     }
 
     /// Every `tools/call` so far, in order.
+    /// The context bundle `claim_jobs` returns for `job`, instead of the default
+    /// `{"issue": {"key": <ticket>}}`.
+    pub fn set_context(&self, job: &str, context: Value) {
+        self.lock().contexts.insert(job.to_owned(), context);
+    }
+
     pub fn calls(&self) -> Vec<Call> {
         self.lock().calls.clone()
     }
@@ -489,6 +496,7 @@ impl Inner {
         for id in ids {
             let token = self.mint("sav_clm_");
             let omit = self.omit_token.contains(&id);
+            let context = self.contexts.get(&id).cloned();
             let job = self.job_mut(&id)?;
             job.status = "in-progress";
             job.attempts += 1;
@@ -499,7 +507,7 @@ impl Inner {
                 agent: agent.clone(),
             });
             let mut value = job_json(job);
-            value["context"] = json!({"issue": {"key": job.ticket}});
+            value["context"] = context.unwrap_or_else(|| json!({"issue": {"key": job.ticket}}));
             if !omit {
                 value["claimToken"] = json!(token);
             }
