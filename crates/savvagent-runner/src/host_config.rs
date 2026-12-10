@@ -171,7 +171,7 @@ impl HostConfig {
         let invalid = |msg: String| Err(HostConfigError::Invalid(msg));
 
         if !(1..=MAX_SLOTS).contains(&raw.slots) {
-            return invalid(format!("slots must be 1 to {MAX_SLOTS}, not {}", raw.slots));
+            return invalid(format!("slots must be 1 to {MAX_SLOTS}"));
         }
         let host = match raw.host {
             Some(host) => host,
@@ -208,41 +208,30 @@ impl HostConfig {
         }
         let mut seen = HashSet::new();
         let mut repos = Vec::with_capacity(raw.repos.len());
-        for repo in raw.repos {
+        for (index, repo) in raw.repos.into_iter().enumerate() {
             if !is_slug(&repo.slug, '-') {
                 return invalid(format!(
-                    "repos slug {:?} must be lowercase letters and digits joined by `-`",
-                    repo.slug
+                    "repos[{index}]: slug must be lowercase letters and digits joined by `-`"
                 ));
             }
             if !seen.insert(repo.slug.clone()) {
-                return invalid(format!("repos slug {:?} appears twice", repo.slug));
+                return invalid(format!("repos[{index}]: slug appears twice"));
             }
             if !github_ok(&repo.github) {
-                return invalid(format!(
-                    "repos {}: github must be owner/name, not {:?}",
-                    repo.slug, repo.github
-                ));
+                return invalid(format!("repos[{index}]: github must be owner/name"));
             }
             if !repo.clone.is_absolute() {
-                return invalid(format!(
-                    "repos {}: clone must be an absolute path",
-                    repo.slug
-                ));
+                return invalid(format!("repos[{index}]: clone must be an absolute path"));
             }
             let remote = repo.remote.unwrap_or_else(|| "origin".to_owned());
             if !word_ok(&remote, false) {
                 return invalid(format!(
-                    "repos {}: remote must be letters, digits, `.`, `_` and `-`",
-                    repo.slug
+                    "repos[{index}]: remote must be letters, digits, `.`, `_` and `-`"
                 ));
             }
             let trunk = repo.trunk.unwrap_or_else(|| "main".to_owned());
             if !word_ok(&trunk, true) {
-                return invalid(format!(
-                    "repos {}: trunk must be a plain branch name",
-                    repo.slug
-                ));
+                return invalid(format!("repos[{index}]: trunk must be a plain branch name"));
             }
             repos.push(RepoConfig {
                 slug: repo.slug,
@@ -536,7 +525,7 @@ clone = "/srv/clones/other"
     fn slugs_and_github_names_are_checked() {
         for bad in ["Runner", "run_ner", "-runner", "run--ner", ""] {
             let err = refusal(&with("slug = \"runner\"", &format!("slug = \"{bad}\"")));
-            assert!(err.contains("repos slug"), "{bad}: {err}");
+            assert!(err.contains("slug must be"), "{bad}: {err}");
         }
         for bad in [
             "runner",
@@ -553,6 +542,47 @@ clone = "/srv/clones/other"
             ));
             assert!(err.contains("github must be owner/name"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn validation_errors_name_the_field_and_never_echo_the_value() {
+        const TOKEN: &str = "ghp_FAKEtokenValue0123456789abcdef";
+        let cases = [
+            (
+                "slug = \"runner\"",
+                format!("slug = \"{TOKEN}\""),
+                "repos[0]: slug",
+            ),
+            (
+                "github = \"savvagent/runner\"",
+                format!("github = \"{TOKEN}\""),
+                "repos[0]: github",
+            ),
+            (
+                "remote = \"upstream\"",
+                format!("remote = \"{TOKEN} x\""),
+                "repos[0]: remote",
+            ),
+            (
+                "trunk = \"develop\"",
+                format!("trunk = \"{TOKEN} x\""),
+                "repos[0]: trunk",
+            ),
+            ("slots = 2", "slots = 999".to_owned(), "slots must be"),
+        ];
+        for (from, to, field) in cases {
+            let err = refusal(&with(from, &to));
+            assert!(err.contains(field), "{field}: {err}");
+            assert!(!err.contains(TOKEN), "the value was echoed: {err}");
+            assert!(!err.contains("999"), "the value was echoed: {err}");
+        }
+        // A later repository is named by its index.
+        let twice = format!(
+            "{FULL}\n[[repos]]\nslug = \"{TOKEN}\"\ngithub = \"a/b\"\nclone = \"/srv/b\"\n"
+        );
+        let err = refusal(&twice);
+        assert!(err.contains("repos[2]: slug"), "{err}");
+        assert!(!err.contains(TOKEN), "{err}");
     }
 
     #[test]
