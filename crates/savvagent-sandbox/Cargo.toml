@@ -14,7 +14,8 @@ path = "src/bin/savvagent-sandbox-helper.rs"
 
 [dependencies]
 nix.workspace = true
-rustix.workspace = true
+# `pipe`: the environment block's pipe is sized before it is written (RUN-14).
+rustix = { workspace = true, features = ["pipe"] }
 
 [dev-dependencies]
 tempfile.workspace = true

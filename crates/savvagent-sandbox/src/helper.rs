@@ -177,6 +177,19 @@ pub fn main() -> i32 {
 }
 
 fn chown(a: Args) -> Result<i32, String> {
+    // The walk holds one descriptor per directory level of the pending work, and a slot can make
+    // its tree as deep as it likes. Lift the soft descriptor limit to the hard one so a deep tree
+    // doesn't hit EMFILE at the usual 1024. Best effort: if it fails, the walk still reports
+    // EMFILE as an error rather than skipping anything.
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let nofile = getrlimit(Resource::Nofile);
+    let _ = setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: nofile.maximum,
+            maximum: nofile.maximum,
+        },
+    );
     let root = a
         .rest
         .first()

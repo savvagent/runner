@@ -242,13 +242,35 @@ fn absolute_dir(what: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The home directory `/etc/passwd` gives `uid`.
+/// The home directory of `uid`: from `/etc/passwd`, else from `getent passwd`, which also asks
+/// NSS sources such as LDAP or sssd. `getent` runs with a cleared environment and the fixed trusted
+/// `PATH`, by absolute path.
 fn passwd_home(uid: u32) -> Option<PathBuf> {
-    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
-    passwd.lines().find_map(|line| {
-        let fields: Vec<&str> = line.split(':').collect();
-        (fields.len() >= 6 && fields[2].parse() == Ok(uid)).then(|| PathBuf::from(fields[5]))
+    let from_file = std::fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|passwd| passwd.lines().find_map(|l| home_from_passwd_line(l, uid)));
+    from_file.or_else(|| {
+        let out = Command::new("/usr/bin/getent")
+            .args(["passwd", &uid.to_string()])
+            .env_clear()
+            .env("PATH", TRUSTED_PATH)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|l| home_from_passwd_line(l, uid))
     })
+}
+
+/// The home field of a passwd-format line, if the line is `uid`'s.
+fn home_from_passwd_line(line: &str, uid: u32) -> Option<PathBuf> {
+    let fields: Vec<&str> = line.split(':').collect();
+    (fields.len() >= 6 && fields[2].parse() == Ok(uid)).then(|| PathBuf::from(fields[5]))
 }
 
 /// A sysctl the sandbox's safety depends on must hold the expected value.
@@ -446,14 +468,19 @@ impl Executor {
             proxy,
             done: None,
         };
-        // The environment travels on stdin, ahead of the command's own input. It fits in the pipe
-        // buffer (`MAX_BLOCK_BYTES`), so this doesn't wait for the sandbox. If the sandbox died
-        // before reading it, the write fails; the status says why.
-        if let Some(stdin) = sandboxed.stdin.as_mut()
-            && let Err(e) = stdin.write_all(&block)
-            && e.kind() != io::ErrorKind::BrokenPipe
-        {
-            return Err(Error::io("send the environment to the sandbox", e));
+        // The environment travels on stdin, ahead of the command's own input. Written into the
+        // empty pipe, it doesn't wait for the sandbox as long as the pipe holds all of it: the
+        // default 64 KiB does (`MAX_BLOCK_BYTES`), but the kernel hands out one-page pipes to a
+        // user over `fs.pipe-user-pages-soft`, and a blocked write here would ignore the timeout.
+        // So the pipe is grown first, and refused if it can't be. If the sandbox died before
+        // reading the block, the write fails; the status says why.
+        if let Some(stdin) = sandboxed.stdin.as_mut() {
+            ensure_pipe_holds(&*stdin, block.len())?;
+            if let Err(e) = stdin.write_all(&block)
+                && e.kind() != io::ErrorKind::BrokenPipe
+            {
+                return Err(Error::io("send the environment to the sandbox", e));
+            }
         }
         Ok(sandboxed)
     }
@@ -577,6 +604,25 @@ impl Executor {
     pub fn reclaim_home(&self, path: &Path) -> Result<()> {
         self.run_chown(path, self.slot_ns(), (0, 0), &["--include-root"])?;
         Self::set_mode(path, 0o700)
+    }
+}
+
+/// Make sure the empty pipe `fd` can take `len` bytes without a reader.
+fn ensure_pipe_holds(fd: impl std::os::fd::AsFd, len: usize) -> Result<()> {
+    let size = rustix::pipe::fcntl_getpipe_size(&fd)
+        .map_err(|e| Error::io("read the sandbox's stdin pipe size", e.into()))?;
+    if size >= len {
+        return Ok(());
+    }
+    match rustix::pipe::fcntl_setpipe_size(&fd, len) {
+        Ok(grown) if grown >= len => Ok(()),
+        Ok(grown) => Err(Error::Invalid(format!(
+            "the sandbox's stdin pipe holds only {grown} bytes, the environment needs {len}"
+        ))),
+        Err(e) => Err(Error::io(
+            format!("grow the sandbox's stdin pipe to {len} bytes for the environment"),
+            e.into(),
+        )),
     }
 }
 
@@ -733,4 +779,29 @@ pub fn default_helper_path() -> Result<PathBuf> {
     let exe = std::env::current_exe().map_err(|e| Error::io("find the current executable", e))?;
     let dir = exe.parent().unwrap_or(Path::new("/"));
     Ok(dir.join(OsStr::new("savvagent-sandbox-helper")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_home_comes_from_the_matching_passwd_line() {
+        let line = "runner:x:1000:1000:Runner:/home/runner:/bin/bash";
+        assert_eq!(
+            home_from_passwd_line(line, 1000),
+            Some(PathBuf::from("/home/runner"))
+        );
+        assert_eq!(home_from_passwd_line(line, 1001), None);
+        assert_eq!(home_from_passwd_line("short:x:1000", 1000), None);
+        assert_eq!(home_from_passwd_line("", 1000), None);
+    }
+
+    #[test]
+    fn a_pipe_is_grown_to_hold_the_environment() {
+        let (_read, write) = rustix::pipe::pipe().expect("pipe");
+        rustix::pipe::fcntl_setpipe_size(&write, 4096).expect("shrink");
+        ensure_pipe_holds(&write, 60 * 1024).expect("grow");
+        assert!(rustix::pipe::fcntl_getpipe_size(&write).expect("size") >= 60 * 1024);
+    }
 }
