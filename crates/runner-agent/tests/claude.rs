@@ -155,6 +155,8 @@ enum Script {
     Print(String, i32),
     /// Sleep with stdout open.
     Hang,
+    /// Sleep, and fail every `wait_timeout`.
+    FailWait,
 }
 
 #[derive(Default)]
@@ -204,6 +206,7 @@ impl Write for Capture {
 
 struct FakeProcess {
     child: Child,
+    fail_wait: bool,
     deadline: Instant,
     stdin: Option<Capture>,
     done: Option<ExecStatus>,
@@ -228,6 +231,9 @@ impl LaunchedProcess for FakeProcess {
             .map(|s| Box::new(s) as Box<dyn Read + Send>)
     }
     fn wait_timeout(&mut self, max: Duration) -> savvagent_sandbox::Result<Option<ExecStatus>> {
+        if self.fail_wait {
+            return Err(savvagent_sandbox::Error::Invalid("wait failed".into()));
+        }
         let until = Instant::now() + max;
         loop {
             if let Some(done) = self.done {
@@ -269,6 +275,7 @@ impl Launcher for FakeLauncher {
             .pop_front()
             .expect("a script for every spawn");
         let mut cmd = Command::new("/bin/sh");
+        let fail_wait = matches!(script, Script::FailWait);
         match script {
             Script::Replay(path) => cmd.args(["-c", "cat \"$1\"", "sh"]).arg(path),
             Script::Print(line, code) => cmd
@@ -276,7 +283,7 @@ impl Launcher for FakeLauncher {
                 .arg(line)
                 .arg(code.to_string()),
             // `exec` so a kill reaches the sleeping process and closes stdout.
-            Script::Hang => cmd.args(["-c", "exec sleep 30"]),
+            Script::Hang | Script::FailWait => cmd.args(["-c", "exec sleep 30"]),
         };
         let child = cmd
             .stdin(Stdio::null())
@@ -290,6 +297,7 @@ impl Launcher for FakeLauncher {
         rec.stdins.push(Arc::clone(&stdin));
         Ok(Box::new(FakeProcess {
             child,
+            fail_wait,
             deadline: Instant::now() + spec.timeout,
             stdin: Some(Capture(stdin)),
             done: None,
@@ -608,10 +616,6 @@ fn preflight_accepts_the_pinned_range() {
         preflight_with(&s, "2.1.341 (Claude Code)", 0).expect("supported"),
         "2.1.341"
     );
-    assert_eq!(
-        preflight_with(&s, "2.1.400 (Claude Code)", 0).expect("supported"),
-        "2.1.400"
-    );
 }
 
 #[test]
@@ -619,6 +623,7 @@ fn preflight_refuses_other_versions_and_failures() {
     let s = setup();
     for (line, code) in [
         ("2.1.340 (Claude Code)", 0),
+        ("2.1.342 (Claude Code)", 0),
         ("2.2.0 (Claude Code)", 0),
         ("1.0.0 (Claude Code)", 0),
         ("not a version", 0),
@@ -643,4 +648,33 @@ fn a_relative_or_missing_binary_is_refused() {
     let key = || ApiKey::new(KEY).expect("key");
     assert!(ClaudeConfig::new("claude", key()).is_err());
     assert!(ClaudeConfig::new("/nonexistent/claude", key()).is_err());
+}
+
+#[test]
+fn a_failure_to_watch_the_agent_still_ends_with_exit() {
+    let s = setup();
+    let launcher = FakeLauncher::new(&s.root(), [Script::FailWait]);
+    let mut run = s
+        .adapter(Arc::clone(&launcher))
+        .start(s.request("c"))
+        .expect("start");
+    assert_eq!(
+        until_exit(run.as_ref()),
+        [AgentEvent::Exit {
+            at: EPOCH,
+            code: None
+        }]
+    );
+    assert!(matches!(run.stop(), Err(AgentError::Launch { .. })));
+}
+
+#[test]
+fn preflight_times_out_on_a_silent_binary() {
+    let s = setup();
+    // FailWait never reports a status: preflight must surface the error, not hang reading stdout.
+    let launcher = FakeLauncher::new(&s.root(), [Script::FailWait]);
+    let started = Instant::now();
+    let err = s.adapter(launcher).preflight().expect_err("no version");
+    assert!(matches!(err, AgentError::Launch { .. }), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(10));
 }

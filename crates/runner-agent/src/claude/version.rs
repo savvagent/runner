@@ -15,10 +15,10 @@ impl fmt::Display for Version {
 /// The lowest supported version: the one the flags were verified on (`claude --help`) and the
 /// replay fixtures were recorded with.
 pub const MIN_SUPPORTED: Version = Version(2, 1, 341);
-/// The first unsupported version. Print-mode flags and the stream format are likeliest to change
-/// at a minor release, so the range stops at the next one; widen it only after re-checking the
-/// flags and re-recording the fixtures.
-pub const MAX_EXCLUSIVE: Version = Version(2, 2, 0);
+/// The first unsupported version. Claude Code changes flags and stream details even in patch
+/// releases, so the range is the one verified version; widen it only after re-checking the flags
+/// against `claude --help` and re-recording the fixtures with the new version.
+pub const MAX_EXCLUSIVE: Version = Version(2, 1, 342);
 
 /// The supported range, for messages.
 pub fn supported_range() -> String {
@@ -73,7 +73,7 @@ mod tests {
     #[test]
     fn range_is_min_inclusive_max_exclusive() {
         assert!(is_supported(Version(2, 1, 341)));
-        assert!(is_supported(Version(2, 1, 999)));
+        assert!(!is_supported(Version(2, 1, 342)));
         assert!(!is_supported(Version(2, 1, 340)));
         assert!(!is_supported(Version(2, 2, 0)));
         assert!(!is_supported(Version(1, 9, 999)));

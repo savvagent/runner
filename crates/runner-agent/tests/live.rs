@@ -9,8 +9,10 @@
 //! - `SAVVAGENT_TEST_SLOT_HOME`: an absolute path, not yet existing, for slot 1's home;
 //! - `SAVVAGENT_TEST_RUNTIME_DIR`: a 0700 directory of the runner's own, for proxy sockets.
 //!
-//! Without them it prints `SKIP` and returns: it is not run in CI, and a skipped run is not a
-//! pass. The recorded-stream tests in `claude.rs` are what CI checks.
+//! It is `#[ignore]`d, so `cargo test` reports it as ignored (not a pass); run it with
+//! `cargo test -p savvagent-runner-agent --test live -- --ignored`. Even then, without the variables
+//! it prints `SKIP` and returns. CI doesn't run it; the recorded-stream tests in `claude.rs` are
+//! what CI checks.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,6 +27,7 @@ fn var(name: &str) -> Option<String> {
 }
 
 #[test]
+#[ignore = "live: needs ANTHROPIC_API_KEY, a supported claude and a sandbox host; run with --ignored"]
 fn live_claude_reads_a_file_in_the_sandbox() {
     let (Some(key), Some(claude), Some(helper), Some(home), Some(runtime)) = (
         var("ANTHROPIC_API_KEY"),

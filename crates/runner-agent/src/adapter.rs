@@ -122,8 +122,9 @@ impl std::fmt::Debug for RunRequest {
 pub trait AgentAdapter: Send + Sync {
     /// A stable id, such as `claude-code`.
     fn id(&self) -> &'static str;
-    /// Check the agent is installed at a supported version and has credentials, before claiming
-    /// work for it.
+    /// Check the agent is installed at a supported version and the host's configuration is safe
+    /// to run it with, before claiming work for it. (Credentials are only checked to be present
+    /// when the adapter is built; a wrong key shows up as the agent's first failure.)
     fn preflight(&self) -> Result<AdapterInfo, AgentError>;
     /// Start the agent on a job.
     fn start(&self, req: RunRequest) -> Result<Box<dyn AgentRun>, AgentError>;
@@ -134,7 +135,9 @@ pub trait AgentRun: Send {
     /// Every event of the run, across resumes, in order. Each agent process ends with one
     /// [`AgentEvent::Exit`]. The channel stays open for the life of the run.
     fn events(&self) -> &Receiver<AgentEvent>;
-    /// Continue the same session with a new message, once the agent has exited.
+    /// Continue the same session with a new message, once the agent has exited. The message is
+    /// sent as is: build any message holding text the runner didn't write with
+    /// [`contract::resume_message`](crate::contract::resume_message).
     fn resume(&mut self, message: &str) -> Result<(), AgentError>;
     /// Kill the agent if it is running, and return how its last process ended.
     fn stop(&mut self) -> Result<ExecStatus, AgentError>;

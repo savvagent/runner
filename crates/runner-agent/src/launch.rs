@@ -54,6 +54,11 @@ impl std::fmt::Debug for LaunchSpec {
 }
 
 /// A started process. Its stdin, stdout and stderr are pipes, taken once each.
+///
+/// Once `wait_timeout` has returned a status, or `kill` has been followed by one, nothing the
+/// process started may still hold its stdout or stderr: adapters read those pipes to EOF before
+/// reporting the exit. The sandbox guarantees it (the command is PID 1 of its own PID namespace,
+/// so its descendants die with it).
 pub trait LaunchedProcess: Send {
     fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>>;
     fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>>;

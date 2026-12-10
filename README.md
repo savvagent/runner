@@ -124,13 +124,19 @@ skip, without it; CI's test job applies it on the GitHub runner.
 runner's fixed rules, the baseline and, on a retry, what failed. The Claude Code adapter runs
 `claude -p --output-format stream-json` through the sandbox with a fixed tool allowlist, no MCP
 servers and no outside settings, passes the model API key only through the sandbox environment,
-and maps the stream to events. It supports `claude` `>= 2.1.341, < 2.2.0` and refuses any other
-version at preflight; widening the range means re-checking the flags against `claude --help` and
-re-recording the fixtures in `crates/runner-agent/tests/fixtures/`.
+and maps the stream to events. It supports exactly `claude` 2.1.341 (Claude Code changes flags
+even in patch releases) and refuses any other version at preflight, as well as a host with
+managed Claude Code configuration under `/etc/claude-code`. Widening the range means re-checking
+the flags against `claude --help` and re-recording the fixtures in
+`crates/runner-agent/tests/fixtures/`.
 
-The live smoke test (`crates/runner-agent/tests/live.rs`) runs a real `claude` in the sandbox and
-is skipped unless `ANTHROPIC_API_KEY`, `SAVVAGENT_TEST_CLAUDE`, `SAVVAGENT_TEST_HELPER`,
-`SAVVAGENT_TEST_SLOT_HOME` and `SAVVAGENT_TEST_RUNTIME_DIR` are set; CI doesn't run it.
+The live smoke test (`crates/runner-agent/tests/live.rs`) runs a real `claude` in the sandbox. It
+is ignored by default (run it with `--ignored`) and needs `ANTHROPIC_API_KEY`,
+`SAVVAGENT_TEST_CLAUDE`, `SAVVAGENT_TEST_HELPER`, `SAVVAGENT_TEST_SLOT_HOME` and
+`SAVVAGENT_TEST_RUNTIME_DIR`; CI doesn't run it.
+
+The agent needs the model API key, so it is in the agent's sandbox environment (never in argv)
+and the agent can read it: use a dedicated key with a spend cap for unattended runs.
 
 ## License
 

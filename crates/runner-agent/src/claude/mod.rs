@@ -8,8 +8,8 @@
 //!   `--allowedTools` pre-approves them; `--permission-mode dontAsk` denies anything else instead
 //!   of waiting for a person.
 //! - **No MCP servers.** `--strict-mcp-config` with an explicit, empty `--mcp-config`, so no
-//!   Savvagent Tower or Tracker tool (or any other server) can be configured in. Preflight refuses
-//!   a host whose managed MCP file would add servers anyway.
+//!   Savvagent Tower or Tracker tool (or any other server) can be configured in. Preflight and
+//!   `start` refuse a host with managed Claude Code configuration, which would apply anyway.
 //! - **No outside settings.** `--setting-sources ""` loads no user, project or local settings
 //!   (their hooks, permissions and MCP servers), and `CLAUDE_CONFIG_DIR` points at the run's own
 //!   `agent_home`, so nothing an earlier job left in the slot's home is read.
@@ -28,7 +28,7 @@ pub mod version;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -50,13 +50,22 @@ pub const TOOLS: &str = "Read,Edit,Write,Glob,Grep,Bash";
 pub const MCP_CONFIG: &str = r#"{"mcpServers":{}}"#;
 /// The model API, the only egress the agent always has.
 pub const API_EGRESS: &str = "api.anthropic.com:443";
-/// A managed MCP file the host's administrator can install; its servers would reach the agent.
-pub const MANAGED_MCP: &str = "/etc/claude-code/managed-mcp.json";
+/// Managed (policy) configuration an administrator can install on the host. It applies whatever
+/// `--setting-sources` and `--strict-mcp-config` say (MCP servers, hooks, environment, an API key
+/// helper), and `/etc` is visible in the sandbox, so the adapter refuses to run while any exists.
+pub const MANAGED_PATHS: &[&str] = &[
+    "/etc/claude-code/managed-mcp.json",
+    "/etc/claude-code/managed-settings.json",
+    "/etc/claude-code/managed-settings.d",
+];
+/// The most transcript a run keeps; past it one marker line is written and the rest dropped.
+pub const MAX_TRANSCRIPT_BYTES: u64 = 256 * 1024 * 1024;
 /// Longest stream line kept; a longer one (a huge tool result) is skipped and counted.
 pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 /// How much of the agent's stderr is kept for the transcript.
 const STDERR_TAIL_BYTES: usize = 64 * 1024;
 const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
+const VERSION_OUTPUT_BYTES: usize = 4096;
 const POLL: Duration = Duration::from_millis(50);
 
 /// Environment for every agent process besides the key and the config directory: keep Claude
@@ -215,11 +224,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 
     fn preflight(&self) -> Result<AdapterInfo, AgentError> {
-        if Path::new(MANAGED_MCP).exists() {
-            return Err(AgentError::Invalid(format!(
-                "{MANAGED_MCP} exists: its MCP servers would be given to the agent"
-            )));
-        }
+        refuse_managed_config()?;
         if !self.config.program.is_file() {
             return Err(AgentError::Invalid(format!(
                 "the claude binary {} is gone (an update may have removed it)",
@@ -243,17 +248,22 @@ impl AgentAdapter for ClaudeCodeAdapter {
             .spawn(&spec)
             .map_err(launch_err("run claude --version"))?;
         drop(proc.take_stdin());
-        let mut out = Vec::new();
-        if let Some(stdout) = proc.take_stdout() {
-            stdout
-                .take(4096)
-                .read_to_end(&mut out)
-                .map_err(|source| AgentError::Io {
-                    what: "read claude --version",
-                    source,
-                })?;
+        // Both pipes are drained on their own threads while this one waits, so the timeout
+        // applies even to a process that never writes or never closes its output.
+        let out = proc
+            .take_stdout()
+            .map(|s| thread::spawn(move || tail(s, VERSION_OUTPUT_BYTES).0));
+        let err = proc
+            .take_stderr()
+            .map(|s| thread::spawn(move || tail(s, VERSION_OUTPUT_BYTES)));
+        let status = wait(proc.as_mut());
+        if status.is_err() {
+            // Can't watch it: make sure it is gone, so the readers see EOF.
+            let _ = proc.kill();
         }
-        let status = wait(proc.as_mut()).map_err(launch_err("wait for claude --version"))?;
+        let out = out.and_then(|t| t.join().ok()).unwrap_or_default();
+        drop(err.map(JoinHandle::join));
+        let status = status.map_err(launch_err("wait for claude --version"))?;
         let text = String::from_utf8_lossy(&out);
         let found = text.lines().next().unwrap_or("").trim().to_owned();
         let parsed = status
@@ -279,6 +289,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 
     fn start(&self, req: RunRequest) -> Result<Box<dyn AgentRun>, AgentError> {
+        refuse_managed_config()?;
         if let Some(usd) = req.max_budget_usd {
             if !usd.is_finite() || usd <= 0.0 {
                 return Err(AgentError::Invalid(
@@ -293,6 +304,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 ));
             }
         }
+        let transcript = req.transcript.map(|run| Arc::new(Transcript::new(run)));
         let session = new_session_id()?;
         let (tx, rx) = mpsc::channel();
         let mut run = ClaudeRun {
@@ -304,7 +316,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
             timeout: req.timeout,
             extra_egress: req.extra_egress,
             max_budget_usd: req.max_budget_usd,
-            transcript: req.transcript,
+            transcript,
             session,
             tx,
             rx,
@@ -320,6 +332,59 @@ impl AgentAdapter for ClaudeCodeAdapter {
 impl ClaudeCodeAdapter {
     fn install_dir(&self) -> Option<PathBuf> {
         self.config.program.parent().map(Path::to_path_buf)
+    }
+}
+
+fn refuse_managed_config() -> Result<(), AgentError> {
+    match MANAGED_PATHS.iter().find(|p| Path::new(p).exists()) {
+        Some(path) => Err(AgentError::Invalid(format!(
+            "{path} exists: managed Claude Code configuration would apply to the agent \
+             (MCP servers, hooks, environment); remove it on runner hosts"
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn lock<T: ?Sized>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The run's `transcript.jsonl`, with a size cap and a count of lines it failed to write.
+struct Transcript {
+    run: Run,
+    bytes: AtomicU64,
+    capped: AtomicBool,
+    errors: AtomicU64,
+}
+
+impl Transcript {
+    fn new(run: Run) -> Self {
+        Self {
+            run,
+            bytes: AtomicU64::new(0),
+            capped: AtomicBool::new(false),
+            errors: AtomicU64::new(0),
+        }
+    }
+
+    fn append(&self, line: &[u8]) {
+        let n = line.len() as u64 + 1;
+        if self.bytes.fetch_add(n, Ordering::Relaxed) + n > MAX_TRANSCRIPT_BYTES {
+            if !self.capped.swap(true, Ordering::Relaxed) {
+                let marker = format!(
+                    r#"{{"type":"runner_transcript_capped","max_bytes":{MAX_TRANSCRIPT_BYTES}}}"#
+                );
+                self.write(marker.as_bytes());
+            }
+            return;
+        }
+        self.write(line);
+    }
+
+    fn write(&self, line: &[u8]) {
+        if self.run.append_transcript(line).is_err() {
+            self.errors.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -349,7 +414,7 @@ pub struct ClaudeRun {
     timeout: Duration,
     extra_egress: Vec<String>,
     max_budget_usd: Option<f64>,
-    transcript: Option<Run>,
+    transcript: Option<Arc<Transcript>>,
     session: String,
     tx: Sender<AgentEvent>,
     rx: Receiver<AgentEvent>,
@@ -378,6 +443,17 @@ impl ClaudeRun {
     /// Stream lines that weren't JSON objects, or were too long, and were skipped.
     pub fn malformed_lines(&self) -> u64 {
         self.malformed.load(Ordering::Relaxed)
+    }
+
+    /// Transcript lines that could not be written, and whether the transcript hit
+    /// [`MAX_TRANSCRIPT_BYTES`] and stopped.
+    pub fn transcript_losses(&self) -> (u64, bool) {
+        self.transcript.as_ref().map_or((0, false), |t| {
+            (
+                t.errors.load(Ordering::Relaxed),
+                t.capped.load(Ordering::Relaxed),
+            )
+        })
     }
 
     fn spec(&self, first: bool) -> LaunchSpec {
@@ -436,7 +512,7 @@ impl ClaudeRun {
             let tx = self.tx.clone();
             let transcript = self.transcript.clone();
             let malformed = Arc::clone(&self.malformed);
-            thread::spawn(move || read_stream(stdout, &tx, transcript.as_ref(), &malformed))
+            thread::spawn(move || read_stream(stdout, &tx, transcript.as_deref(), &malformed))
         });
         let errors = stderr.map(|stderr| thread::spawn(move || tail(stderr, STDERR_TAIL_BYTES)));
 
@@ -444,37 +520,43 @@ impl ClaudeRun {
         let transcript = self.transcript.clone();
         let shared = Arc::clone(&proc);
         let monitor = thread::spawn(move || {
-            let status = loop {
-                let polled = match shared.lock() {
-                    Ok(mut p) => p.wait_timeout(POLL),
-                    Err(poisoned) => poisoned.into_inner().wait_timeout(POLL),
-                };
-                if let Some(status) = polled? {
-                    break status;
+            // Poll without blocking under the lock, and sleep outside it, so `stop` gets the
+            // lock promptly. `wait_timeout` also enforces the spec's timeout.
+            let result = loop {
+                let polled = lock(&shared).wait_timeout(Duration::ZERO);
+                match polled {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) => thread::sleep(POLL),
+                    Err(e) => {
+                        // Can't watch it any more: make sure it is gone, so the pipes close.
+                        let _ = lock(&shared).kill();
+                        break Err(e);
+                    }
                 }
             };
             // Every stream event comes before the exit.
             for t in [writer, reader].into_iter().flatten() {
                 let _ = t.join();
             }
-            if let Some(bytes) = errors.and_then(|t| t.join().ok()) {
-                if let (false, Some(run)) = (bytes.is_empty(), transcript.as_ref()) {
+            if let Some((bytes, _)) = errors.and_then(|t| t.join().ok()) {
+                if let (false, Some(t)) = (bytes.is_empty(), transcript.as_ref()) {
                     let line = serde_json::json!({
                         "type": "runner_stderr",
                         "text": String::from_utf8_lossy(&bytes),
                     });
-                    let _ = run.append_transcript(line.to_string().as_bytes());
+                    t.append(line.to_string().as_bytes());
                 }
             }
-            let code = match status {
-                ExecStatus::Exited(code) => Some(code),
-                ExecStatus::Signaled(_) | ExecStatus::TimedOut => None,
+            let code = match result {
+                Ok(ExecStatus::Exited(code)) => Some(code),
+                Ok(ExecStatus::Signaled(_) | ExecStatus::TimedOut) | Err(_) => None,
             };
+            // Every process ends with exactly one Exit, even when watching it failed.
             let _ = tx.send(AgentEvent::Exit {
                 at: OffsetDateTime::now_utc(),
                 code,
             });
-            Ok(status)
+            result
         });
         self.current = Some(Current { proc, monitor });
         Ok(())
@@ -517,11 +599,9 @@ impl AgentRun for ClaudeRun {
 
     fn stop(&mut self) -> Result<ExecStatus, AgentError> {
         if let Some(current) = &self.current {
-            let mut proc = match current.proc.lock() {
-                Ok(p) => p,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            proc.kill().map_err(launch_err("stop claude"))?;
+            lock(&current.proc)
+                .kill()
+                .map_err(launch_err("stop claude"))?;
         }
         self.finish()?
             .ok_or(AgentError::Invalid("the run has no agent process".into()))
@@ -531,9 +611,7 @@ impl AgentRun for ClaudeRun {
 impl Drop for ClaudeRun {
     fn drop(&mut self) {
         if let Some(current) = &self.current {
-            if let Ok(mut proc) = current.proc.lock() {
-                let _ = proc.kill();
-            }
+            let _ = lock(&current.proc).kill();
         }
         let _ = self.finish();
     }
@@ -543,7 +621,7 @@ impl Drop for ClaudeRun {
 fn read_stream(
     stdout: Box<dyn Read + Send>,
     tx: &Sender<AgentEvent>,
-    transcript: Option<&Run>,
+    transcript: Option<&Transcript>,
     malformed: &AtomicU64,
 ) {
     let mut reader = BufReader::new(stdout);
@@ -564,8 +642,8 @@ fn read_stream(
         if text.is_empty() {
             continue;
         }
-        if let Some(run) = transcript {
-            let _ = run.append_transcript(text.as_bytes());
+        if let Some(t) = transcript {
+            t.append(text.as_bytes());
         }
         match stream::map_line(text, OffsetDateTime::now_utc()) {
             Some(events) => {
@@ -615,9 +693,12 @@ fn read_line(r: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -> io::Result<
     }
 }
 
-/// The last `max` bytes of a stream.
-fn tail(mut r: Box<dyn Read + Send>, max: usize) -> Vec<u8> {
+/// The last `max` bytes of a stream, and whether anything was cut. When something was, the
+/// partial first line is dropped too, so a secret cut in half (and so no longer recognizable to
+/// the redactor) isn't kept.
+fn tail(mut r: Box<dyn Read + Send>, max: usize) -> (Vec<u8>, bool) {
     let mut kept = Vec::new();
+    let mut cut = false;
     let mut buf = [0u8; 8192];
     loop {
         match r.read(&mut buf) {
@@ -626,13 +707,21 @@ fn tail(mut r: Box<dyn Read + Send>, max: usize) -> Vec<u8> {
                 kept.extend_from_slice(&buf[..n]);
                 if kept.len() > max {
                     kept.drain(..kept.len() - max);
+                    cut = true;
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
-    kept
+    if cut {
+        let start = kept
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(kept.len(), |i| i + 1);
+        kept.drain(..start);
+    }
+    (kept, cut)
 }
 
 #[cfg(test)]
@@ -665,6 +754,16 @@ mod tests {
                 (true, "ok\n".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn a_cut_tail_drops_its_partial_first_line() {
+        let (kept, cut) = tail(Box::new(&b"sk-ant-secret-part\nline two\n"[..]), 12);
+        assert!(cut);
+        assert_eq!(kept, b"line two\n");
+        let (kept, cut) = tail(Box::new(&b"short\n"[..]), 12);
+        assert!(!cut);
+        assert_eq!(kept, b"short\n");
     }
 
     #[test]

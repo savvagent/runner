@@ -116,7 +116,9 @@ Hand these to the repo owner with the exact command or statement; never perform 
 
 ### Invariants
 - Tokens (claim, lease, agent, API keys) never appear in argv, logs, or files the slot user can
-  read.
+  read. The one exception, by design (runner spec §6.4): the model API key the agent itself
+  needs is set in the agent's sandbox environment, so the slot can read it there. It is never in
+  argv or logs (the transcript is redacted), and it must be a dedicated, spend-capped key.
 - No dependency on any savvagent-services crate: the runner talks to Savvagent only over the
   public MCP endpoint.
 - The agent never sees Tower or Tracker tools; the runner owns the protocol.
