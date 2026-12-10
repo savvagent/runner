@@ -118,6 +118,12 @@ impl RunStore {
         self.redactor.register(secret)
     }
 
+    /// `text` with every registered secret and token shape replaced, for text that has no run
+    /// to redact it (a log line about a call that failed before any run existed).
+    pub fn redact_text(&self, text: &str) -> String {
+        String::from_utf8_lossy(&self.redactor.redact(text.as_bytes())).into_owned()
+    }
+
     /// Creates `runs/<job>/` (0700) with its first `summary.json` (phase `claimed` at `at`).
     pub fn create_run(
         &self,

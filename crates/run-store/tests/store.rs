@@ -556,3 +556,13 @@ fn delivery_record_round_trips_0600_and_redacted() {
         Err(StoreError::NotRegularFile { .. })
     ));
 }
+
+#[test]
+fn a_store_redacts_text_without_a_run() {
+    let tmp = tempfile::tempdir().expect("ok");
+    let store = RunStore::open(tmp.path());
+    assert!(store.register_secret("sav_clm_registered-claim-token"));
+    let text = store.redact_text("refused sav_clm_registered-claim-token for the job");
+    assert!(!text.contains("registered-claim-token"), "{text}");
+    assert!(text.contains("for the job"), "{text}");
+}
