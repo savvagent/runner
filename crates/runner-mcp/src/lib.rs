@@ -22,6 +22,7 @@ pub mod auth;
 pub mod backoff;
 pub mod client;
 pub mod secret;
+pub mod state;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 pub mod tower;

@@ -30,8 +30,7 @@ impl std::fmt::Debug for Secret {
 }
 
 /// Serde helpers that write a [`Secret`] as its plain string: `#[serde(with =
-/// "crate::secret::expose")]` for a `Secret`, `crate::secret::expose_opt` for an
-/// `Option<Secret>`.
+/// "crate::secret::expose")]` for a `Secret`.
 pub(crate) mod expose {
     use super::Secret;
     use serde::{Deserialize as _, Deserializer, Serializer};
@@ -42,26 +41,6 @@ pub(crate) mod expose {
 
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Secret, D::Error> {
         Secret::deserialize(d)
-    }
-}
-
-/// [`expose`] for an `Option<Secret>`.
-pub(crate) mod expose_opt {
-    use super::Secret;
-    use serde::{Deserialize as _, Deserializer, Serializer};
-
-    pub(crate) fn serialize<S: Serializer>(
-        secret: &Option<Secret>,
-        s: S,
-    ) -> Result<S::Ok, S::Error> {
-        match secret {
-            Some(secret) => s.serialize_some(secret.expose()),
-            None => s.serialize_none(),
-        }
-    }
-
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Secret>, D::Error> {
-        Option::<Secret>::deserialize(d)
     }
 }
 
@@ -81,21 +60,16 @@ mod tests {
     struct Holder {
         #[serde(with = "crate::secret::expose")]
         token: Secret,
-        #[serde(with = "crate::secret::expose_opt", default)]
-        maybe: Option<Secret>,
     }
 
     #[test]
     fn opted_in_fields_serialize_as_the_plain_string() {
         let holder = Holder {
             token: Secret::new("sav_clm_abcdefgh"),
-            maybe: None,
         };
         let json = serde_json::to_string(&holder).expect("serializes");
-        assert_eq!(json, r#"{"token":"sav_clm_abcdefgh","maybe":null}"#);
-        let back: Holder =
-            serde_json::from_str(r#"{"token":"t-1","maybe":"t-2"}"#).expect("parses");
+        assert_eq!(json, r#"{"token":"sav_clm_abcdefgh"}"#);
+        let back: Holder = serde_json::from_str(r#"{"token":"t-1"}"#).expect("parses");
         assert_eq!(back.token.expose(), "t-1");
-        assert_eq!(back.maybe.as_ref().map(Secret::expose), Some("t-2"));
     }
 }
