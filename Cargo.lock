@@ -1179,6 +1179,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "savvagent-runner-verify"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "savvagent-run-store",
+ "savvagent-runner-agent",
+ "savvagent-runner-config",
+ "savvagent-runner-mcp",
+ "savvagent-runner-prepare",
+ "savvagent-runner-supervisor",
+ "savvagent-sandbox",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "tempfile",
+ "thiserror",
+ "time",
+]
+
+[[package]]
 name = "savvagent-sandbox"
 version = "0.1.0"
 dependencies = [

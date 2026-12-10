@@ -231,6 +231,41 @@ and replace files rather than writing through them. Files git ignores still coun
 git runs with no host configuration and never enters a submodule; a base commit that has
 submodules is not supported yet. What the supervisor offers for Tracker is a
 note built only from the runner's own words and numbers; the agent's text stays in the run record.
+The full scope check also runs after every stall or loop retry, and at verify, so a change only
+the full walk finds (an ignored file under `scope.deny`, a nested repository) is caught there too.
+
+## Verify
+
+`crates/runner-verify` decides, after the agent exits, whether the job is done. The agent's
+account is never taken on trust:
+
+1. The full scope check runs first; an out-of-scope change is reverted and the agent resumed.
+2. `report.json` in the worktree root is read as hostile input: opened with `O_NOFOLLOW` and
+   `O_NONBLOCK`, a regular file of at most 64 KiB, UTF-8, and the contract's schema exactly
+   (unknown fields refused, every string and list capped). It is kept, redacted, in the run
+   record and removed from the tree. A missing or invalid report takes one retry; a second fails
+   the job `OTHER`.
+3. Ignored files are removed and the tree is committed by the runner (no hooks, no signing).
+4. An escalation is allowed only for a reason in `policy.human_only`, with the fields its kind
+   needs: it becomes an `escalate_issue` request and `BLOCKED_ON_HUMAN`. Any other is resumed
+   ("this is yours to do"); a second fails the job `OTHER`.
+5. The quick gate runs in the slot's sandbox. Failures not on the base commit retry the job with
+   the failing tests and the gate's output, and feed the loop detector. Whatever the gate writes
+   is reset away before delivery.
+6. `policy.max_diff_lines`, when set, caps the change against the base commit.
+7. Every acceptance check needs evidence the runner confirms itself: `{"test": id}` passed (not
+   skipped) in this gate run; `{"command": name}`, an `[evidence.commands]` entry the runner runs
+   in the sandbox (a report never supplies a command line); or `{"file", "symbol"}`, a changed
+   file with the symbol on a line the change adds. A check without it sends the agent back once,
+   then becomes a `SPEC_AMBIGUOUS` decision escalation.
+8. A related follow-up within `policy.fix_allowance_lines` is done now, on the branch; if its
+   diff grows past twice the allowance the branch is reset to before it and it is filed instead.
+   Other follow-ups become `file_issue` requests.
+
+Verify calls no Tower tool: it returns a verdict carrying the typed requests, with the run's
+phase already written, and the orchestrator sends them. Agent text bound for Tracker (an
+escalation's fields, a follow-up's title and why) is redacted first; the notes verify writes are
+the runner's own words.
 
 ## License
 

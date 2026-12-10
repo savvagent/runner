@@ -11,12 +11,16 @@
 //!
 //! Retries and resumes are counted separately ([`Ledger`]) against `policy.retries` and
 //! `policy.max_resumes`; asking for one past its cap ends the run `escalated`.
+//! The full scope check (every path, ignored files and nested repositories included) also runs
+//! after each stall or loop retry, and on demand through [`Supervisor::enforce_scope`], which
+//! verify calls before it reads the agent's report.
 //!
 //! - [`detect`]: the detectors, pure state with no I/O.
 //! - [`Supervisor`]: the loop that feeds them and acts, under an injected [`Clock`] and
 //!   [`EventSource`], so tests run on virtual time.
 //! - [`Worktree`] / [`GitWorktree`]: the tree's fingerprint, its diff against the base commit
 //!   and the symlink-safe revert; [`Handoff`] moves the tree between slot and runner.
+//!   [`GitWorktree`] also makes the runner's commits and resets for verify.
 //! - [`TrackerNote`]: the only text the supervisor offers for Tracker, built from the runner's
 //!   own words and numbers, never the agent's.
 
