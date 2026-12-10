@@ -274,3 +274,56 @@ fn show_error_on_a_hostile_summary_is_terminal_safe() {
     assert!(!output.stderr.contains(&0x1b), "{}", stderr(&output));
     assert!(!stderr(&output).contains("pwned"), "{}", stderr(&output));
 }
+
+/// `run` with the three secrets set to fake values (so the keyring is never asked) and `args`.
+fn run_with_fake_secrets(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_savvagent-runner"))
+        .arg("run")
+        .args(args)
+        .env("SAVVAGENT_TOKEN", "fake-savvagent-token-0001")
+        .env("ANTHROPIC_API_KEY", "fake-anthropic-key-0002")
+        .env("GH_TOKEN", "fake-github-token-0003")
+        .output()
+        .expect("the savvagent-runner binary runs")
+}
+
+#[test]
+fn run_with_a_missing_config_fails_without_contacting_anything() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = dir.path().join("absent.toml");
+    let runs = dir.path().join("runs");
+    let output = run_with_fake_secrets(&[
+        "--config",
+        missing.to_str().expect("utf-8"),
+        "--runs-dir",
+        runs.to_str().expect("utf-8"),
+    ]);
+    assert!(!output.status.success());
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("cannot read"), "{err}");
+}
+
+#[test]
+fn run_refuses_a_config_with_a_secret_field_and_never_echoes_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "token = \"fake-pasted-secret-9999\"\n").expect("write");
+    let runs = dir.path().join("runs");
+    let output = run_with_fake_secrets(&[
+        "--config",
+        config.to_str().expect("utf-8"),
+        "--runs-dir",
+        runs.to_str().expect("utf-8"),
+    ]);
+    assert!(!output.status.success());
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("unknown field"), "{err}");
+    assert!(!err.contains("fake-pasted-secret-9999"), "{err}");
+    for fake in [
+        "fake-savvagent-token-0001",
+        "fake-anthropic-key-0002",
+        "fake-github-token-0003",
+    ] {
+        assert!(!err.contains(fake), "{err}");
+    }
+}

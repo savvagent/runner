@@ -1,9 +1,13 @@
 //! `savvagent-runner`: takes Savvagent Tracker jobs and runs a headless coding agent on each one
 //! in a sandbox, with the protocol, verification and done decision owned by code.
 //!
-//! So far it reads the run store: `status`, `show <job>` and `logs <job>`.
+//! `run` takes jobs from Savvagent until SIGINT or SIGTERM (see the README's "Running the
+//! runner"); `status`, `show <job>` and `logs <job>` read the run store, so they work while it
+//! runs.
 
 mod commands;
+mod host_config;
+mod run;
 
 use std::io::{self, IsTerminal as _, Write as _};
 use std::path::PathBuf;
@@ -42,6 +46,13 @@ enum Command {
         /// The job id, for example job-42.
         job: String,
     },
+    /// Take jobs from Savvagent and work them until SIGINT or SIGTERM.
+    Run {
+        /// The host configuration. Default: $XDG_CONFIG_HOME/savvagent-runner/config.toml, else
+        /// ~/.config/savvagent-runner/config.toml.
+        #[arg(long, value_name = "FILE")]
+        config: Option<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -56,6 +67,18 @@ fn main() -> ExitCode {
             }
         };
     };
+    if let Command::Run { config } = command {
+        return match run::run(config, cli.runs_dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!(
+                    "savvagent-runner: {}",
+                    commands::printable(&err.to_string())
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run(cli.runs_dir, command) {
         Ok(()) => ExitCode::SUCCESS,
         // `savvagent-runner logs <job> | head` closing the pipe early is not an error.
@@ -84,6 +107,8 @@ fn run(runs_dir: Option<PathBuf>, command: Command) -> Result<(), CommandError> 
         Command::Status => commands::status(&store, now, &mut out)?,
         Command::Show { job } => commands::show(&store, &job, now, &mut out)?,
         Command::Logs { job } => commands::logs(&store, &job, to_terminal, &mut out)?,
+        // `main` handles `run` before this: it needs no store opened here and an async runtime.
+        Command::Run { .. } => unreachable!("run is dispatched in main"),
     }
     out.flush()?;
     Ok(())

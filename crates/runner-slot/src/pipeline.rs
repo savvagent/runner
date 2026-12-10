@@ -1,0 +1,578 @@
+//! The blocking half of a job: prepare, the agent attempts under the supervisor, verify and
+//! deliver, in one synchronous function that runs on a blocking thread.
+//!
+//! Everything here touches repository code, git or a child process, so none of it may run on an
+//! async worker. It never calls Tower: it writes the run's phases, reports progress (so the async
+//! half can post the phase notes while it works) and returns how the job ended ([`Ended`]). The
+//! async half then sends what Tower needs. The supervisor, verifier and worktrees stay on this
+//! one thread for the whole job.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use savvagent_run_store::{Phase, Run, StoreError};
+use savvagent_runner_agent::RunRequest;
+use savvagent_runner_agent::contract::{Baseline, Contract, RetryContext};
+use savvagent_runner_config::RunnerConfig;
+use savvagent_runner_deliver::{DeliverContext, DeliverStep, deliver};
+use savvagent_runner_mcp::tower::{Escalation, EscalationKind};
+use savvagent_runner_mcp::{FailureKind, LostSignal};
+use savvagent_runner_prepare::{BranchInputs, Failure, PrepareError};
+use savvagent_runner_supervisor::{
+    ChannelSource, CommitIdentity, GitWorktree, Outcome, StopFlag, Supervisor, SupervisorParts,
+    SupervisorSettings, SystemClock,
+};
+use savvagent_runner_verify::triage::Prefixes;
+use savvagent_runner_verify::{Verdict, Verifier, VerifyContext};
+use time::OffsetDateTime;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::issue::{IssueInfo, attempt_slug, branch_slug};
+use crate::seams::{PrepareInputs, RepoTools, SlotTools};
+
+/// How the blocking half of a job ended. Phases are already written, except for [`Ended::Lost`].
+#[derive(Debug)]
+pub(crate) enum Ended {
+    /// Phase `in_review`: the PR is open, the worktree is kept for the watch.
+    InReview {
+        config: Arc<RunnerConfig>,
+        worktree: PathBuf,
+        branch: String,
+    },
+    /// Phase `failed`: fail the job `kind` with `error`.
+    Failed { kind: FailureKind, error: String },
+    /// Phase `escalated`: send `escalation` when there is one, then fail the job `kind`.
+    Escalated {
+        escalation: Option<Escalation>,
+        kind: FailureKind,
+        error: String,
+    },
+    /// The claim was lost (or the runner is stopping): the run's phase is left to the async half.
+    Lost,
+}
+
+/// Sent to the async half: post the phase notes up to the first `at_len` timeline entries, with
+/// `reason` on the last of them. `at_len` is the timeline's length when this was sent, so a
+/// reason belongs to the phase that was current then, not to one written since (see `notes`).
+#[derive(Debug)]
+pub(crate) struct Progress {
+    pub at_len: usize,
+    pub reason: Option<String>,
+}
+
+/// Everything the blocking half works with.
+pub(crate) struct Pipeline {
+    pub job: String,
+    pub run: Run,
+    pub info: IssueInfo,
+    /// The claim generation, for the branch's slug.
+    pub attempts: i32,
+    pub repo: RepoTools,
+    pub tools: SlotTools,
+    pub identity: CommitIdentity,
+    pub drain: Duration,
+    pub flag: StopFlag,
+    pub lost: LostSignal,
+    pub progress: UnboundedSender<Progress>,
+}
+
+/// What a job leaves to clean up, removed when this is dropped: the agent's home always (unless
+/// its agent could not be stopped), the worktree unless the job went to review. A drop also
+/// happens when the job's thread panics, so a panic in `drive` still cleans up.
+struct Cleanup<'a> {
+    pipeline: &'a Pipeline,
+    worktree: Option<(PathBuf, String)>,
+    home: Option<PathBuf>,
+    /// Set when an agent could not be stopped (its process may be running): its home is left
+    /// where it is, for the next start's sweep, because removing it under a live process would
+    /// let it keep (or recreate) what it can reach.
+    stop_failed: Arc<AtomicBool>,
+    /// The PR is open: the worktree stays for the review.
+    keep_worktree: bool,
+}
+
+impl<'a> Cleanup<'a> {
+    fn new(pipeline: &'a Pipeline) -> Self {
+        Self {
+            pipeline,
+            worktree: None,
+            home: None,
+            stop_failed: Arc::new(AtomicBool::new(false)),
+            keep_worktree: false,
+        }
+    }
+}
+
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        let pipeline = self.pipeline;
+        let workshop = &pipeline.tools.workshop;
+        if let Some(home) = self.home.take() {
+            if self.stop_failed.load(Ordering::SeqCst) {
+                tracing::warn!(
+                    job = %pipeline.job,
+                    "an agent could not be stopped; its home is left for the next start's sweep"
+                );
+            } else if let Err(err) = workshop.release_agent_home(&home) {
+                tracing::warn!(job = %pipeline.job, error = %err, "could not remove the agent's home");
+            }
+        }
+        if !self.keep_worktree
+            && let Some((worktree, branch)) = self.worktree.take()
+            && let Err(err) = workshop.discard(&pipeline.repo.clone, &worktree, &branch)
+        {
+            let err = pipeline.run.redact_text(&err.to_string());
+            tracing::warn!(job = %pipeline.job, error = %err, "could not remove the worktree");
+        }
+    }
+}
+
+/// The longest decision prefix (from `runner.toml`) put in an escalation's reason.
+const MAX_PREFIX_CHARS: usize = 40;
+
+/// `prefix` as it may appear in an escalation: printable characters only, no line breaks, at
+/// most [`MAX_PREFIX_CHARS`]. The repository's own file chose it, so it is not trusted to be
+/// short or plain.
+fn capped_prefix(prefix: &str) -> String {
+    let plain: String = prefix.chars().filter(|c| !c.is_control()).collect();
+    let plain = plain.trim();
+    if plain.is_empty() {
+        return "DECISION:".to_owned();
+    }
+    if plain.chars().count() <= MAX_PREFIX_CHARS {
+        return plain.to_owned();
+    }
+    // Still ends like a prefix.
+    let mut cut: String = plain.chars().take(MAX_PREFIX_CHARS - 1).collect();
+    cut.push(':');
+    cut
+}
+
+/// The fixed texts `fail_job` gets for a runner failure, by source: the detail goes only to the
+/// log and the run record.
+fn runner_error(source: &str) -> String {
+    format!("runner error: {source}")
+}
+
+impl Pipeline {
+    /// Runs the job and cleans up after it: the agent's home always, the worktree unless the job
+    /// went to review. The cleanup is a drop guard, so it also runs when `drive` panics.
+    pub fn execute(self) -> Ended {
+        let mut cleanup = Cleanup::new(&self);
+        let ended = self.drive(&mut cleanup);
+        cleanup.keep_worktree = matches!(ended, Ended::InReview { .. });
+        drop(cleanup);
+        ended
+    }
+
+    fn lost(&self) -> bool {
+        self.flag.is_tripped() || self.lost.reason().is_some()
+    }
+
+    fn progress(&self, reason: Option<&str>) {
+        // When the timeline cannot be read, "everything so far" is the safe answer.
+        let at_len = self
+            .run
+            .summary()
+            .map_or(usize::MAX, |summary| summary.timeline.len());
+        // The receiver is gone only when the job future was dropped: nobody wants the note.
+        let _ = self.progress.send(Progress {
+            at_len,
+            reason: reason.map(str::to_owned),
+        });
+    }
+
+    /// Moves the run to `phase` unless it is there already or over.
+    fn enter(&self, phase: Phase) -> Result<(), StoreError> {
+        let current = self.run.summary()?.current;
+        if current == phase || current.is_terminal() {
+            return Ok(());
+        }
+        self.run.set_phase(phase, OffsetDateTime::now_utc())?;
+        Ok(())
+    }
+
+    /// Ends the job failed. `reason` goes on the phase note: the runner's own words only.
+    fn failed(&self, kind: FailureKind, error: String, reason: &str) -> Ended {
+        if let Err(err) = self.enter(Phase::Failed) {
+            tracing::error!(job = %self.job, error = %err, "could not mark the run failed");
+        }
+        self.progress(Some(reason));
+        Ended::Failed { kind, error }
+    }
+
+    /// The runner itself failed (`source` is one of its fixed names): the detail is logged and
+    /// kept in the run record, never sent to Tower.
+    fn tool_error(&self, source: &str, detail: &dyn std::fmt::Display) -> Ended {
+        let detail = self.run.redact_text(&detail.to_string());
+        tracing::error!(job = %self.job, source, %detail, "runner error");
+        let recorded = self.run.append_event(&serde_json::json!({
+            "kind": "slot",
+            "action": "error",
+            "source": source,
+            "detail": detail,
+        }));
+        if let Err(err) = recorded {
+            tracing::warn!(job = %self.job, error = %err, "could not record a runner error");
+        }
+        let error = runner_error(source);
+        self.failed(FailureKind::ToolError, error.clone(), &error)
+    }
+
+    /// Ends the job escalated, sending `escalation` first when there is one.
+    fn escalated(
+        &self,
+        escalation: Option<Escalation>,
+        kind: FailureKind,
+        error: String,
+        reason: &str,
+    ) -> Ended {
+        if let Err(err) = self.enter(Phase::Escalated) {
+            tracing::error!(job = %self.job, error = %err, "could not mark the run escalated");
+        }
+        self.progress(Some(reason));
+        Ended::Escalated {
+            escalation,
+            kind,
+            error,
+        }
+    }
+
+    /// The runner escalated (budget, scope, retries exhausted): a decision for a person.
+    fn escalated_by_runner(&self, config: &RunnerConfig, note: &str) -> Ended {
+        let why = note.strip_prefix("runner: ").unwrap_or(note);
+        let escalation = Escalation {
+            key: self.info.key.clone(),
+            reason: format!(
+                "{} {why}",
+                capped_prefix(&Prefixes::from_config(config).decision)
+            ),
+            kind: EscalationKind::Decision,
+            options: vec![
+                "Raise the limit in runner.toml and re-pend the job".to_owned(),
+                "Close the issue".to_owned(),
+            ],
+            why: None,
+            steps: None,
+            check: None,
+            cost: None,
+        };
+        self.escalated(
+            Some(escalation),
+            FailureKind::BlockedOnHuman,
+            note.to_owned(),
+            note,
+        )
+    }
+
+    fn prepare_failed(&self, err: PrepareError, cleanup: &mut Cleanup<'_>) -> Ended {
+        if let PrepareError::CleanupFailed {
+            worktree, branch, ..
+        } = &err
+        {
+            cleanup.worktree = Some((worktree.clone(), branch.clone()));
+        }
+        if err.failure_kind() == savvagent_runner_prepare::FailureKind::GateFailed {
+            let detail = self.run.redact_text(&err.to_string());
+            tracing::warn!(job = %self.job, %detail, "the baseline is red");
+            let text = match &err {
+                PrepareError::BaselineRed { .. } => err.to_string(),
+                other => other.reason(),
+            };
+            return self.failed(
+                FailureKind::GateFailed,
+                text,
+                savvagent_runner_prepare::MAIN_IS_RED,
+            );
+        }
+        self.tool_error("prepare", &err)
+    }
+
+    fn drive(&self, cleanup: &mut Cleanup<'_>) -> Ended {
+        let info = &self.info;
+        let run = &self.run;
+        let workshop = &self.tools.workshop;
+
+        if let Err(err) = self.enter(Phase::Preparing) {
+            return self.tool_error("prepare", &err);
+        }
+        self.progress(None);
+        if self.lost() {
+            return Ended::Lost;
+        }
+        let slug = attempt_slug(&branch_slug(&info.title), self.attempts);
+        let worktree = run.dir().join("wt");
+        let prepared = match workshop.prepare(&PrepareInputs {
+            repo: &self.repo.clone,
+            remote: &self.repo.remote,
+            default_branch: &self.repo.default_branch,
+            worktree: &worktree,
+            branch: BranchInputs {
+                issue_type: info.issue_type,
+                issue: &info.key,
+                slug: &slug,
+            },
+            run,
+        }) {
+            Ok(prepared) => prepared,
+            Err(err) => return self.prepare_failed(err, cleanup),
+        };
+        cleanup.worktree = Some((prepared.worktree.clone(), prepared.branch.clone()));
+        let config = &prepared.config;
+        let root = prepared.worktree.clone();
+        let base = prepared.base.clone();
+
+        let handoff = workshop.handoff();
+        let started = OffsetDateTime::now_utc();
+        let mut settings = SupervisorSettings::from_config(config);
+        settings.drain_timeout = self.drain;
+        let parts = GitWorktree::new(&root, &base).map(|tree| SupervisorParts {
+            worktree: Box::new(tree),
+            root: root.clone(),
+            handoff: Arc::clone(&handoff),
+            clock: Arc::new(SystemClock),
+        });
+        let mut supervisor = match parts.map_err(|e| e.to_string()).and_then(|parts| {
+            Supervisor::new(run.clone(), config, settings, started, parts)
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(supervisor) => supervisor,
+            Err(err) => return self.tool_error("prepare", &err),
+        };
+        supervisor.stop_on(self.flag.clone());
+        cleanup.stop_failed = supervisor.stop_failed();
+        let mut tree = match GitWorktree::new(&root, &base) {
+            Ok(tree) => tree,
+            Err(err) => return self.tool_error("prepare", &err),
+        };
+        let home = match workshop.agent_home(run) {
+            Ok(home) => home,
+            Err(err) => return self.tool_error("prepare", &err),
+        };
+        cleanup.home = Some(home.clone());
+
+        if let Err(err) = self.enter(Phase::Working) {
+            return self.tool_error("prepare", &err);
+        }
+        self.progress(None);
+
+        let baseline = Baseline {
+            base_sha: base.clone(),
+            gate: config.gate.quick.clone(),
+            failures: prepared
+                .baseline_failures()
+                .iter()
+                .filter_map(|f| match f {
+                    Failure::Test(id) => Some(id.clone()),
+                    Failure::GateExit => None,
+                })
+                .collect(),
+        };
+        let mut verifier = Verifier::new();
+        let mut retry: Option<RetryContext> = None;
+
+        'job: loop {
+            if self.lost() {
+                return Ended::Lost;
+            }
+            let contract = Contract {
+                issue: info.spec.clone(),
+                baseline: baseline.clone(),
+                retry: retry.take(),
+            };
+            let contract = match contract.write(config, run) {
+                Ok(text) => text,
+                Err(err) => return self.tool_error("agent start", &err),
+            };
+            let ledger = supervisor.ledger();
+            let now = OffsetDateTime::now_utc();
+            let request = RunRequest {
+                worktree: root.clone(),
+                agent_home: home.clone(),
+                contract,
+                timeout: ledger.remaining_time(now).max(Duration::from_secs(1)),
+                extra_egress: Vec::new(),
+                max_budget_usd: ledger.remaining_usd(),
+                transcript: Some(run.clone()),
+            };
+            let mut agent = match self.tools.adapter.start(request) {
+                Ok(agent) => agent,
+                Err(err) => return self.tool_error("agent start", &err),
+            };
+
+            'agent: loop {
+                let outcome = match supervisor.run_attempt(&mut *agent, &mut ChannelSource) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        // Best effort: the run is over either way. A stop that fails leaves
+                        // the agent's home alone (see `Cleanup`).
+                        if agent.stop().is_err() {
+                            cleanup.stop_failed.store(true, Ordering::SeqCst);
+                        }
+                        return self.tool_error("supervise", &err);
+                    }
+                };
+                match outcome {
+                    Outcome::Exited { .. } => {}
+                    Outcome::Retry { context, note } => {
+                        self.progress(Some(note.as_str()));
+                        retry = Some(context);
+                        continue 'job;
+                    }
+                    Outcome::Escalated { note } => {
+                        return self.escalated_by_runner(config, note.as_str());
+                    }
+                    Outcome::Stopped { .. } => return Ended::Lost,
+                }
+
+                if self.lost() {
+                    return Ended::Lost;
+                }
+                if let Err(err) = self.enter(Phase::Verifying) {
+                    return self.tool_error("verify", &err);
+                }
+                self.progress(None);
+                let mut sandbox = workshop.gate_sandbox();
+                let verdict = verifier.verify(&mut VerifyContext {
+                    run,
+                    config,
+                    issue: &info.issue_ref,
+                    baseline: prepared.baseline_failures(),
+                    identity: &self.identity,
+                    root: &root,
+                    supervisor: &mut supervisor,
+                    tree: &mut tree,
+                    sandbox: &mut *sandbox,
+                    handoff: &*handoff,
+                    now: OffsetDateTime::now_utc(),
+                });
+                drop(sandbox);
+                let delivery = match verdict {
+                    Ok(Verdict::Deliver(delivery)) => delivery,
+                    Ok(Verdict::Retry { context, note }) => {
+                        self.progress(Some(note.as_str()));
+                        retry = Some(context);
+                        continue 'job;
+                    }
+                    Ok(Verdict::Resume { message, note }) => {
+                        if let Err(err) = agent.resume(&message) {
+                            return self.tool_error("agent start", &err);
+                        }
+                        self.progress(Some(note.as_str()));
+                        continue 'agent;
+                    }
+                    Ok(Verdict::Escalate {
+                        escalation,
+                        kind,
+                        note,
+                    }) => {
+                        return self.escalated(
+                            Some(escalation),
+                            kind,
+                            note.to_string(),
+                            note.as_str(),
+                        );
+                    }
+                    Ok(Verdict::Fail { kind, note }) => {
+                        // The supervisor ended the run escalated (a second scope offence, an
+                        // unreadable tree): a person decides, like any other escalation.
+                        let escalated = run
+                            .summary()
+                            .is_ok_and(|summary| summary.current == Phase::Escalated);
+                        if escalated {
+                            return self.escalated_by_runner(config, note.as_str());
+                        }
+                        return self.failed(kind, note.to_string(), note.as_str());
+                    }
+                    Err(err) => return self.tool_error("verify", &err),
+                };
+
+                // Past this point a lost claim is a documented window: a running gate or push
+                // is not interrupted.
+                if self.lost() {
+                    return Ended::Lost;
+                }
+                if let Err(err) = self.enter(Phase::Delivering) {
+                    return self.tool_error("deliver", &err);
+                }
+                self.progress(None);
+                let mut gate = workshop.full_gate();
+                let step = deliver(
+                    &mut DeliverContext {
+                        run,
+                        config,
+                        issue: &info.issue_ref,
+                        issue_title: &info.title,
+                        job: &self.job,
+                        branch: &prepared.branch,
+                        trunk: &self.repo.default_branch,
+                        identity: &self.identity,
+                        root: &root,
+                        repo: &self.repo.clone,
+                        ledger: supervisor.ledger_mut(),
+                        tree: &mut tree,
+                        handoff: &*handoff,
+                        pusher: &*self.repo.pusher,
+                        forge: &*self.repo.forge,
+                        gate: &mut *gate,
+                        now: &OffsetDateTime::now_utc,
+                    },
+                    &delivery,
+                );
+                drop(gate);
+                match step {
+                    Ok(DeliverStep::InReview(_)) => {
+                        self.progress(None);
+                        return Ended::InReview {
+                            config: Arc::new(prepared.config.clone()),
+                            worktree: prepared.worktree.clone(),
+                            branch: prepared.branch.clone(),
+                        };
+                    }
+                    Ok(DeliverStep::Retry { context, .. }) => {
+                        self.progress(Some("the full gate was red on the pushed commit; retrying"));
+                        retry = Some(context);
+                        continue 'job;
+                    }
+                    Ok(DeliverStep::Escalate {
+                        escalation,
+                        kind,
+                        note,
+                    }) => {
+                        return self.escalated(
+                            Some(escalation),
+                            kind,
+                            note,
+                            "delivery stopped and was escalated",
+                        );
+                    }
+                    Ok(DeliverStep::Fail { kind, note }) => {
+                        return self.failed(kind, note, "delivery failed");
+                    }
+                    Err(err) => return self.tool_error("deliver", &err),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_decision_prefix_is_printable_short_and_still_a_prefix() {
+        assert_eq!(capped_prefix("DECISION:"), "DECISION:");
+        assert_eq!(capped_prefix("DECISION FOR alice:"), "DECISION FOR alice:");
+        assert_eq!(
+            capped_prefix("DECISION FOR a\nb\r\x1b[31m:"),
+            "DECISION FOR ab[31m:"
+        );
+        assert_eq!(capped_prefix(" \n "), "DECISION:");
+        let long = capped_prefix(&format!("DECISION FOR {}:", "x".repeat(500)));
+        assert_eq!(long.chars().count(), MAX_PREFIX_CHARS);
+        assert!(long.ends_with(':'), "{long}");
+    }
+}

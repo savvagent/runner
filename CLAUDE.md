@@ -7,7 +7,8 @@ Savvagent only over the public MCP endpoint.
 
 ## Layout
 
-- `crates/savvagent-runner/`: the `savvagent-runner` binary crate.
+- `crates/savvagent-runner/`: the `savvagent-runner` binary crate: `run` (the host config in
+  `host_config.rs`, the wiring in `run.rs`) and the run-store readers `status`, `show`, `logs`.
 - `crates/runner-config/`: `savvagent-runner-config`, the typed and validated
   `.savvagent/runner.toml`.
 - `crates/run-store/`: `savvagent-run-store`, the private per-job run record (0700/0600, phase
@@ -38,6 +39,10 @@ Savvagent only over the public MCP endpoint.
   `scan_push` and the push from the runner's clone, the PR through `gh` (argv only, text on stdin,
   the token only in `GH_TOKEN`), `gate.full` on the pushed commit, evidence and follow-ups, and the
   PR watcher that hands a merged job on with `await_deploy` or `close_issue`.
+- `crates/runner-slot/`: `savvagent-runner-slot`, the slots (design §6.1, §6.9): each claimed job run
+  end to end (prepare, agent under the supervisor, verify, deliver, then a review task that
+  watches the PR), always resolved or handed on, with a phase note on every transition. Its
+  end-to-end tests drive every exit path against the fake Tower with no sandbox host.
 - `rust-toolchain.toml`: the pinned toolchain (stable). The workspace uses edition 2024.
 - `.github/workflows/ci.yml`: the CI gates (fmt, clippy, test, deny) on pull requests and pushes
   to `main`.

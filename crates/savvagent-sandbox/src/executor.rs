@@ -755,6 +755,22 @@ impl SandboxedChild {
         Ok(())
     }
 
+    /// Ask the command to stop: SIGTERM to the outer process's group, which holds `unshare`, the
+    /// sandbox's init and every process inside that stayed in the group. A process that handles
+    /// SIGTERM can end cleanly; the caller waits a grace period and then [`kill`](Self::kill)s.
+    pub fn terminate(&mut self) -> Result<()> {
+        if self.done.is_some() {
+            return Ok(());
+        }
+        if let Some(pid) = rustix::process::Pid::from_raw(self.pgid as i32) {
+            match rustix::process::kill_process_group(pid, rustix::process::Signal::TERM) {
+                Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+                Err(e) => return Err(Error::io("terminate the sandbox", e.into())),
+            }
+        }
+        Ok(())
+    }
+
     /// Poll without blocking.
     pub fn try_wait(&mut self) -> Result<Option<ExecStatus>> {
         if let Some(done) = self.done {

@@ -190,6 +190,7 @@ async fn resume(
     let handle = ClaimHandle {
         job: record.job.clone(),
         ticket_ref: record.ticket_ref.clone(),
+        repo: record.repo.clone(),
         slot: record.slot,
         attempts: record.attempts,
         context: None,

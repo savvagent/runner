@@ -68,6 +68,9 @@ pub struct SlotIdentity {
 pub struct ClaimHandle {
     pub job: String,
     pub ticket_ref: Option<String>,
+    /// The repo slug it was claimed through (`None` for a claim recovered from an older state
+    /// file).
+    pub repo: Option<String>,
     pub slot: u32,
     /// The claim generation.
     pub attempts: i32,
@@ -232,7 +235,7 @@ impl Dispatcher {
         for repo in &self.config.repos {
             let jobs = self.api.ready(repo, &identity.agent_token).await?;
             for job in jobs {
-                match self.try_claim(identity, &job).await? {
+                match self.try_claim(identity, repo, &job).await? {
                     Attempt::Claimed(handle) => return Ok(Some(handle)),
                     Attempt::Next => {}
                     // Something is wrong with every claim, not this job: wait for the idle poll
@@ -247,6 +250,7 @@ impl Dispatcher {
     async fn try_claim(
         &self,
         identity: &SlotIdentity,
+        repo: &str,
         job: &Job,
     ) -> Result<Attempt, DispatchError> {
         let requested = job.id.clone();
@@ -331,6 +335,7 @@ impl Dispatcher {
         let record = ClaimRecord {
             job: job.id.clone(),
             ticket_ref: job.ticket_ref.clone(),
+            repo: Some(repo.to_owned()),
             slot: identity.slot,
             attempts: job.attempts,
             claim_token,
@@ -362,6 +367,7 @@ impl Dispatcher {
         Ok(Attempt::Claimed(ClaimHandle {
             job: job.id,
             ticket_ref: job.ticket_ref,
+            repo: Some(repo.to_owned()),
             slot: identity.slot,
             attempts: job.attempts,
             context,

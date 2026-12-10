@@ -1,0 +1,221 @@
+//! What a slot runs a job's repository code through, so the pipeline can be tested without a
+//! sandbox host, and what a slot needs per repository.
+//!
+//! A [`Workshop`] is the sandbox side: prepare and discard a worktree, the gates, the tree
+//! hand-off and the agent's home. [`ExecutorWorkshop`] is the real one, over the slot's
+//! [`Executor`]. [`RepoTools`] is what is specific to one repository (its clone, remote, pusher
+//! and forge); [`SlotTools`] what is specific to one slot (its workshop and agent adapter).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use savvagent_run_store::Run;
+use savvagent_runner_agent::AgentAdapter;
+use savvagent_runner_deliver::{ExecutorFullGate, Forge, FullGate, Pusher};
+use savvagent_runner_prepare::{
+    BranchInputs, PrepareError, PrepareRequest, Prepared, SandboxCommand,
+};
+use savvagent_runner_supervisor::Handoff;
+use savvagent_runner_verify::{ExecutorSandbox, GateSandbox};
+use savvagent_sandbox::Executor;
+
+/// What [`Workshop::prepare`] is asked: [`PrepareRequest`] without the sandbox command, which
+/// the workshop owns.
+#[derive(Debug, Clone, Copy)]
+pub struct PrepareInputs<'a> {
+    /// The runner's clone of the repository.
+    pub repo: &'a Path,
+    pub remote: &'a str,
+    pub default_branch: &'a str,
+    /// Where to create the worktree: absolute, not yet existing, in an existing directory.
+    pub worktree: &'a Path,
+    pub branch: BranchInputs<'a>,
+    /// The job's run record.
+    pub run: &'a Run,
+}
+
+/// Why a job's agent home could not be made or removed.
+#[derive(Debug, thiserror::Error)]
+pub enum HomeError {
+    #[error("agent home: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("agent home: {0}")]
+    Sandbox(#[from] savvagent_sandbox::Error),
+}
+
+/// The sandbox side of a slot. Calls block: the pipeline runs on a blocking thread.
+pub trait Workshop: Send + Sync {
+    /// A worktree on a new branch from fresh `origin/<default>`, bootstrapped, with the quick
+    /// gate run on the base commit (design §6.3).
+    fn prepare(&self, req: &PrepareInputs<'_>) -> Result<Prepared, PrepareError>;
+    /// Removes what [`Workshop::prepare`] made, at the end of the job.
+    fn discard(&self, repo: &Path, worktree: &Path, branch: &str) -> Result<(), PrepareError>;
+    /// Moves the worktree between the slot and the runner.
+    fn handoff(&self) -> Arc<dyn Handoff>;
+    /// The quick gate and evidence commands, for verify.
+    fn gate_sandbox(&self) -> Box<dyn GateSandbox + '_>;
+    /// `gate.full`, for deliver.
+    fn full_gate(&self) -> Box<dyn FullGate + '_>;
+    /// A fresh, empty agent home for `run`'s job, owned by the slot: where the agent keeps its
+    /// configuration and sessions. Any leftover of an earlier job of the same id is replaced.
+    fn agent_home(&self, run: &Run) -> Result<PathBuf, HomeError>;
+    /// Removes `home` (made by [`Workshop::agent_home`]) at the end of the job.
+    fn release_agent_home(&self, home: &Path) -> Result<(), HomeError>;
+    /// Takes back and removes everything under the slot's home: what an earlier runner (or a
+    /// job whose agent could not be stopped) left. Called once per slot when the runner starts,
+    /// before any claim, so no job ever sees another job's leftovers.
+    fn sweep_homes(&self) -> Result<(), HomeError>;
+}
+
+/// The real [`Workshop`]: the slot's sandbox [`Executor`].
+pub struct ExecutorWorkshop {
+    exec: Arc<Executor>,
+    command: SandboxCommand,
+}
+
+impl ExecutorWorkshop {
+    /// `command` is the environment, egress and exposed directories every repo command gets.
+    pub fn new(exec: Arc<Executor>, command: SandboxCommand) -> Self {
+        Self { exec, command }
+    }
+
+    pub fn executor(&self) -> &Arc<Executor> {
+        &self.exec
+    }
+}
+
+impl Workshop for ExecutorWorkshop {
+    fn prepare(&self, req: &PrepareInputs<'_>) -> Result<Prepared, PrepareError> {
+        savvagent_runner_prepare::prepare(
+            &self.exec,
+            &PrepareRequest {
+                repo: req.repo,
+                remote: req.remote,
+                default_branch: req.default_branch,
+                worktree: req.worktree,
+                branch: req.branch,
+                command: &self.command,
+                run: req.run,
+            },
+        )
+    }
+
+    fn discard(&self, repo: &Path, worktree: &Path, branch: &str) -> Result<(), PrepareError> {
+        savvagent_runner_prepare::discard(&self.exec, repo, worktree, branch)
+    }
+
+    fn handoff(&self) -> Arc<dyn Handoff> {
+        self.exec.clone()
+    }
+
+    fn gate_sandbox(&self) -> Box<dyn GateSandbox + '_> {
+        Box::new(ExecutorSandbox {
+            exec: &self.exec,
+            command: &self.command,
+        })
+    }
+
+    fn full_gate(&self) -> Box<dyn FullGate + '_> {
+        Box::new(ExecutorFullGate {
+            exec: &self.exec,
+            command: &self.command,
+        })
+    }
+
+    /// `<slot home>/<job>`, handed to the slot: under the slot's home, so the sandbox sees it.
+    fn agent_home(&self, run: &Run) -> Result<PathBuf, HomeError> {
+        let home = self.exec.config().slot_home.join(run.job());
+        if std::fs::symlink_metadata(&home).is_ok() {
+            self.release_agent_home(&home)?;
+        }
+        std::fs::create_dir_all(&home)?;
+        self.exec.prepare_home(&home)?;
+        Ok(home)
+    }
+
+    fn release_agent_home(&self, home: &Path) -> Result<(), HomeError> {
+        if std::fs::symlink_metadata(home).is_err() {
+            return Ok(());
+        }
+        self.exec.reclaim_home(home)?;
+        std::fs::remove_dir_all(home)?;
+        Ok(())
+    }
+
+    /// Every entry of the slot's home goes: a directory is reclaimed from the slot's uid first,
+    /// anything else (a stray file or symlink, never followed) is unlinked. Every entry is
+    /// tried; the first failure is returned after the rest.
+    fn sweep_homes(&self) -> Result<(), HomeError> {
+        let entries = match std::fs::read_dir(&self.exec.config().slot_home) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        let mut first: Option<HomeError> = None;
+        for entry in entries {
+            let swept = entry.map_err(HomeError::from).and_then(|entry| {
+                let path = entry.path();
+                if entry.file_type()?.is_dir() {
+                    self.release_agent_home(&path)
+                } else {
+                    std::fs::remove_file(&path).map_err(HomeError::from)
+                }
+            });
+            if let Err(err) = swept {
+                first.get_or_insert(err);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+
+/// The repository `slug` names among `repos`: the one with that slug, else the only one
+/// configured (a claim recovered from an older state file has no slug).
+pub(crate) fn find_repo<'a>(repos: &'a [RepoTools], slug: Option<&str>) -> Option<&'a RepoTools> {
+    match slug {
+        Some(slug) => repos.iter().find(|r| r.slug == slug),
+        None if repos.len() == 1 => repos.first(),
+        None => None,
+    }
+}
+
+/// What is specific to one repository the runner takes work from.
+#[derive(Clone)]
+pub struct RepoTools {
+    /// The slug the repository is registered under in Tower.
+    pub slug: String,
+    /// The runner's own clone.
+    pub clone: PathBuf,
+    /// The remote of the clone to fetch from and push to, usually `origin`.
+    pub remote: String,
+    /// The trunk, usually `main`.
+    pub default_branch: String,
+    pub pusher: Arc<dyn Pusher>,
+    pub forge: Arc<dyn Forge>,
+}
+
+impl std::fmt::Debug for RepoTools {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RepoTools")
+            .field("slug", &self.slug)
+            .field("clone", &self.clone)
+            .field("remote", &self.remote)
+            .field("default_branch", &self.default_branch)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What is specific to one slot: its sandbox and its agent.
+#[derive(Clone)]
+pub struct SlotTools {
+    pub workshop: Arc<dyn Workshop>,
+    pub adapter: Arc<dyn AgentAdapter>,
+}
+
+impl std::fmt::Debug for SlotTools {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlotTools")
+            .field("adapter", &self.adapter.id())
+            .finish_non_exhaustive()
+    }
+}

@@ -14,8 +14,21 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+rustix.workspace = true
 savvagent-run-store = { path = "../run-store" }
+savvagent-runner-agent = { path = "../runner-agent" }
+savvagent-runner-config = { path = "../runner-config" }
+savvagent-runner-deliver = { path = "../runner-deliver" }
+savvagent-runner-mcp = { path = "../runner-mcp" }
+savvagent-runner-prepare = { path = "../runner-prepare" }
+savvagent-runner-slot = { path = "../runner-slot" }
+savvagent-runner-supervisor = { path = "../runner-supervisor" }
+savvagent-sandbox = { path = "../savvagent-sandbox" }
+serde.workspace = true
+thiserror.workspace = true
 time.workspace = true
+tokio.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

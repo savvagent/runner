@@ -77,6 +77,11 @@ pub trait LaunchedProcess: Send {
     fn wait_timeout(&mut self, max: Duration) -> Result<Option<ExecStatus>>;
     /// Kill the process and everything it started.
     fn kill(&mut self) -> Result<()>;
+    /// Ask the process to stop (SIGTERM) without waiting. The default does nothing: the caller
+    /// kills after its grace period.
+    fn terminate(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Starts processes for an adapter.
@@ -133,5 +138,9 @@ impl LaunchedProcess for SandboxedChild {
 
     fn kill(&mut self) -> Result<()> {
         SandboxedChild::kill(self)
+    }
+
+    fn terminate(&mut self) -> Result<()> {
+        SandboxedChild::terminate(self)
     }
 }

@@ -50,11 +50,126 @@ or, with [just](https://github.com/casey/just), `just ci`. The dependency check 
 `cargo install --locked cargo-deny@0.22.2`. Its policy (advisories, licenses, bans, sources) is in
 `deny.toml`.
 
+## Running the runner
+
+`savvagent-runner run` takes jobs from Savvagent and works them until it gets SIGINT or SIGTERM.
+On a signal it stops claiming, stops its agents and exits; jobs it was working are failed
+(`OTHER`: runner restarted) the next time it starts, and jobs in review are watched again.
+
+An operator needs the following. None of it is a file in this repository, and no secret ever goes
+on a command line.
+
+1. **A Savvagent API token** created at `https://savvagent.com/o/<org>/tokens`, with the scopes
+   `jobs:read`, `jobs:write`, `repos:read`, `messages` (each slot registers its own agent
+   identity), `tracker:read` and `tracker:write`. Keep the same token across restarts: Tower ties
+   claims to the token's session.
+2. **An Anthropic API key with a spend cap**, dedicated to the runner (the per-job budget binds
+   Claude Code, not every process in the sandbox). The key stays in the runner; the sandbox only
+   ever sees a per-run token for the runner's loopback model endpoint.
+3. **A GitHub token** for the repositories the runner delivers to: a fine-grained token limited
+   to those repositories with **Pull requests: read and write** and **Metadata: read** (and
+   **Contents: read and write** if `handoff.merge = "auto"`). gh gets it only as `GH_TOKEN` in an
+   environment built from nothing.
+
+   Each secret is read from its environment variable, else from the desktop keyring through
+   `/usr/bin/secret-tool` (or `/bin/secret-tool`), which must answer within 10 seconds (unlock the
+   keyring first). Store them once; `secret-tool store` prompts for the value (or reads it from
+   stdin), so it lands in neither argv nor shell history:
+
+   ```sh
+   secret-tool store --label=savvagent-runner service savvagent-runner kind api-token
+   secret-tool store --label=savvagent-runner service savvagent-runner kind anthropic-api-key
+   secret-tool store --label=savvagent-runner service savvagent-runner kind github-token
+   ```
+
+   | Secret | Environment variable | Keyring `kind` |
+   |---|---|---|
+   | Savvagent API token | `SAVVAGENT_TOKEN` | `api-token` |
+   | Anthropic API key | `ANTHROPIC_API_KEY` | `anthropic-api-key` |
+   | GitHub token | `GH_TOKEN` | `github-token` |
+
+   A set, non-blank variable wins over the keyring. The runner registers all three with the run
+   store's redactor at startup, so none of them is written to a run record or a log.
+
+   **Prefer the keyring (or a systemd credential) to environment variables.** A variable lives in
+   the runner's process environment, where `/proc/<pid>/environ` shows it to anything running as
+   the same user, and where every child process the runner starts inherits it unless it is
+   scrubbed. The runner scrubs the environment of the processes it starts (git, gh, the sandbox
+   and `secret-tool` get a bare one), but it cannot remove a variable from its own environment.
+   Under systemd, do not put the secrets in `Environment=`: they are visible in the unit file and
+   in `systemctl show`. `LoadCredential=` keeps them out of both, but the runner reads only the
+   environment and the keyring, so a wrapper that exports a credential from
+   `$CREDENTIALS_DIRECTORY` puts it back in the process environment. The keyring is the better
+   home for all three.
+4. **A clone per repository** that the runner owns, with push access set up in the clone's own
+   configuration: an SSH remote whose key is in the runner's `ssh-agent` (`SSH_AUTH_SOCK` is
+   passed to git; a deploy key with write access is enough), or a `credential.helper` in the
+   clone's `.git/config`. git runs with no global or system configuration, so nothing in
+   `~/.gitconfig` applies.
+5. **The repository's `.savvagent/runner.toml`** on its trunk (gates, scope, budget, hand-off).
+   The runner reads it from the base commit of every job, never from the agent's work.
+6. **The host setup** in [Sandbox host setup](#sandbox-host-setup), `claude` at the supported
+   version (see [Agents](#agents)), `gh`, git 2.42 or later, and the `savvagent-sandbox-helper`
+   binary built from this workspace.
+7. **The host configuration**, `$XDG_CONFIG_HOME/savvagent-runner/config.toml` (else
+   `~/.config/savvagent-runner/config.toml`, or `--config <file>`). It names paths and
+   repositories only, never a secret: it has no field for one, and unknown fields are refused.
+   `slots` is 1 to 16, `endpoint` must be `https://` (plain `http://` only to `127.0.0.1` or
+   `localhost`), `claude`, `gh`, `helper` and each `clone` are absolute paths, and `[[repos]]`
+   needs at least one entry with a unique lowercase `slug`:
+
+```toml
+slots = 2                    # agents run at once, one sandbox uid each
+# host = "build-1"           # default: the machine's hostname
+# endpoint = "https://mcp.savvagent.com/mcp"
+claude = "/home/runner/.local/bin/claude"
+gh = "/usr/bin/gh"
+helper = "/usr/local/libexec/savvagent-sandbox-helper"
+
+[commit]                     # the identity the agent's commits must carry
+name = "savvagent-runner"
+email = "runner@example.com"
+
+[[repos]]
+slug = "runner"              # the Savvagent repo slug
+github = "savvagent/runner"  # owner/name
+clone = "/srv/savvagent-runner/clones/runner"
+# remote = "origin"
+# trunk = "main"
+```
+
+Then start it, for example under a systemd user service:
+
+```sh
+savvagent-runner run
+```
+
+The runner reads the three secrets first and registers them with the run store's redactor, then
+builds every slot's sandbox and checks the `claude` version, and only then registers its agent
+identities with Savvagent, so a bad host fails before it claims anything. It needs
+`XDG_RUNTIME_DIR` (an absolute path, at most 64 bytes with the runner's own part, so the
+sandbox's socket paths fit) and keeps these under the runner's user:
+
+| Directory | Mode | What |
+|---|---|---|
+| `$XDG_STATE_HOME/savvagent-runner/` | 0700 | claims state, locked against a second runner |
+| `.../slots/<n>/` | 0711 | slot `n`'s home; each job's agent home is made inside it and handed to the slot |
+| `.../gh/<repo slug>/` | 0700 | gh's configuration directory for that repository |
+| `$XDG_RUNTIME_DIR/savvagent-runner/<n>/` | 0700 | slot `n`'s sandbox sockets |
+
+Before it claims anything, the runner takes back and empties every slot's home, so no agent home
+a crashed runner (or an agent that could not be stopped) left behind is seen by a later job.
+
+`savvagent-runner status`, `show <job>` and `logs <job>` read the run store while it runs.
+Gates and bootstrap commands run with no network egress and no directory under the runner's home
+exposed (no `~/.cargo`, say): the host configuration has no setting for either yet.
+
 ## Savvagent token and claims
 
 The runner talks to Savvagent's unified MCP endpoint (`https://mcp.savvagent.com/mcp`) through
 `crates/runner-mcp`. It authenticates with a Savvagent API token, read from the
-`SAVVAGENT_TOKEN` environment variable or, when that is unset, from the desktop keyring:
+`SAVVAGENT_TOKEN` environment variable or, when that is unset, from the desktop keyring (see
+[Running the runner](#running-the-runner) for all three secrets):
 
 ```sh
 secret-tool store --label=savvagent-runner service savvagent-runner kind api-token

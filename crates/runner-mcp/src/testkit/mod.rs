@@ -80,11 +80,13 @@ struct Inner {
     refuse_renewals: HashMap<String, String>,
     refuse_claims: HashMap<String, String>,
     refuse_finishes: HashMap<String, String>,
+    refuse_tools: HashMap<String, String>,
     omit_token: Vec<String>,
     rotate_tokens: bool,
     minted: u64,
     filed: u64,
     duplicate_titles: Vec<String>,
+    contexts: HashMap<String, Value>,
 }
 
 /// The fake server.
@@ -154,6 +156,13 @@ impl FakeTower {
             .insert(job.to_owned(), code.to_owned());
     }
 
+    /// Refuse every call of tool `name` (for any job) with Tower code `code` (not retriable).
+    pub fn refuse_tool(&self, name: &str, code: &str) {
+        self.lock()
+            .refuse_tools
+            .insert(name.to_owned(), code.to_owned());
+    }
+
     /// Answer every successful `renew_claim` with a fresh `claimToken`, which replaces the old
     /// one (Tower may rotate a claim's token on renewal).
     pub fn rotate_tokens_on_renew(&self) {
@@ -168,6 +177,12 @@ impl FakeTower {
     /// Answer `file_issue` with `title` as a duplicate of an open issue.
     pub fn duplicate_title(&self, title: &str) {
         self.lock().duplicate_titles.push(title.to_owned());
+    }
+
+    /// The context bundle `claim_jobs` returns for `job`, instead of the default
+    /// `{"issue": {"key": <ticket>}}`.
+    pub fn set_context(&self, job: &str, context: Value) {
+        self.lock().contexts.insert(job.to_owned(), context);
     }
 
     /// Every `tools/call` so far, in order.
@@ -380,6 +395,9 @@ impl Inner {
     }
 
     fn call(&mut self, tool: &str, args: &Value) -> ToolResult {
+        if let Some(code) = self.refuse_tools.get(tool) {
+            return Err(refuse(code));
+        }
         match tool {
             "register_agent" => self.register_agent(args),
             "ready" => {
@@ -489,6 +507,7 @@ impl Inner {
         for id in ids {
             let token = self.mint("sav_clm_");
             let omit = self.omit_token.contains(&id);
+            let context = self.contexts.get(&id).cloned();
             let job = self.job_mut(&id)?;
             job.status = "in-progress";
             job.attempts += 1;
@@ -499,7 +518,7 @@ impl Inner {
                 agent: agent.clone(),
             });
             let mut value = job_json(job);
-            value["context"] = json!({"issue": {"key": job.ticket}});
+            value["context"] = context.unwrap_or_else(|| json!({"issue": {"key": job.ticket}}));
             if !omit {
                 value["claimToken"] = json!(token);
             }

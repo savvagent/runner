@@ -141,6 +141,12 @@ pub trait AgentRun: Send {
     /// sent as is: build any message holding text the runner didn't write with
     /// [`contract::resume_message`](crate::contract::resume_message).
     fn resume(&mut self, message: &str) -> Result<(), AgentError>;
+    /// Ask a running agent to stop (SIGTERM), without waiting for it. The caller waits for the
+    /// process's [`AgentEvent::Exit`] for a grace period, then calls [`AgentRun::stop`]. The
+    /// default asks nothing, so the grace period passes and `stop` kills.
+    fn terminate(&mut self) -> Result<(), AgentError> {
+        Ok(())
+    }
     /// Kill the agent if it is running, and return how its last process ended.
     fn stop(&mut self) -> Result<ExecStatus, AgentError>;
 }
