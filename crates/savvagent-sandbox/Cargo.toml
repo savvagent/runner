@@ -13,6 +13,7 @@ name = "savvagent-sandbox-helper"
 path = "src/bin/savvagent-sandbox-helper.rs"
 
 [dependencies]
+nix.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]

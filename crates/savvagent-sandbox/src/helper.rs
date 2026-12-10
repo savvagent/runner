@@ -119,8 +119,36 @@ fn req<T>(v: Option<T>, name: &str) -> Result<T, String> {
     v.ok_or_else(|| format!("missing {name}"))
 }
 
+/// Close every descriptor above stderr that the helper inherited.
+///
+/// `unshare` passes on whatever the runner left open without `O_CLOEXEC`, and a descriptor that
+/// foreign code in the runner leaked (a state file, a socket) would otherwise reach the sandboxed
+/// command through `init` and `drop`. The runner can't know what leaked, so the helper closes
+/// everything past 0-2 itself, first thing in `main`: the process is still single-threaded and
+/// owns no descriptor of its own, so nothing closed here is in use. Neither std nor rustix can
+/// close a descriptor known only by number without `unsafe`, hence `nix`.
+fn close_inherited_fds() -> Result<(), String> {
+    let fds: Vec<i32> = std::fs::read_dir("/proc/self/fd")
+        .map_err(|e| format!("list inherited descriptors: {e}"))?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|&fd: &i32| fd > 2)
+        .collect();
+    for fd in fds {
+        match nix::unistd::close(fd) {
+            // The listing's own descriptor, already closed when the iterator was dropped.
+            Ok(()) | Err(nix::errno::Errno::EBADF) => {}
+            Err(e) => return Err(format!("close inherited descriptor {fd}: {e}")),
+        }
+    }
+    Ok(())
+}
+
 /// Entry point of the helper binary; returns the process exit code.
 pub fn main() -> i32 {
+    if let Err(msg) = close_inherited_fds() {
+        eprintln!("savvagent-sandbox-helper: {msg}");
+        return HELPER_FAILED;
+    }
     let mut args = std::env::args_os().skip(1);
     let sub = args.next().map(|s| s.to_string_lossy().into_owned());
     let result = parse(args).and_then(|a| match sub.as_deref() {

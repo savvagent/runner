@@ -32,6 +32,10 @@ struct Fixture {
 }
 
 fn fixture(slot_index: u32) -> Fixture {
+    fixture_with(slot_index, |_| {})
+}
+
+fn fixture_with(slot_index: u32, configure: impl FnOnce(&mut SandboxConfig)) -> Fixture {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path().to_path_buf();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).expect("chmod root");
@@ -55,23 +59,29 @@ fn fixture(slot_index: u32) -> Fixture {
     let ids =
         SubordinateIds::for_current_user().expect("subordinate ids (README: Sandbox host setup)");
     let slot = ids.slot(slot_index).expect("slot ids");
-    let config = SandboxConfig::new(
+    let mut config = SandboxConfig::new(
         slot,
         home.clone(),
         PathBuf::from(env!("CARGO_BIN_EXE_savvagent-sandbox-helper")),
         runtime,
     );
+    configure(&mut config);
     let exec = Executor::new(config).expect("executor (README: Sandbox host setup)");
-    exec.prepare_home(&home).expect("prepare home");
-    exec.prepare_workspace(&workspace)
-        .expect("prepare workspace");
-    Fixture {
+    // The fixture exists before anything is handed to the slot, so its `Drop` takes the home and
+    // the workspace back even when a later step panics: a slot-owned directory left behind is
+    // one the runner's user can't delete.
+    let f = Fixture {
         _tmp: tmp,
         root,
         workspace,
         state_file,
         exec,
-    }
+    };
+    f.exec.prepare_home(&home).expect("prepare home");
+    f.exec
+        .prepare_workspace(&f.workspace)
+        .expect("prepare workspace");
+    f
 }
 
 impl Drop for Fixture {
@@ -529,4 +539,33 @@ fn reclaim_home_gives_the_home_and_its_contents_back_to_the_runner() {
     assert_eq!(fs::metadata(&home).expect("home").mode() & 0o777, 0o700);
     // The runner can now remove it.
     fs::remove_dir_all(home.join(".cache")).expect("remove");
+}
+
+// AC-3 (RUN-14): a descriptor the runner leaked without O_CLOEXEC doesn't reach the command.
+#[test]
+fn ac3_an_fd_leaked_without_cloexec_is_not_inherited() {
+    let f = fixture(28);
+    // rustix adds no O_CLOEXEC on its own: this is the leak foreign code in the runner could make.
+    let leaked = rustix::fs::open(
+        &f.state_file,
+        rustix::fs::OFlags::RDONLY,
+        rustix::fs::Mode::empty(),
+    )
+    .expect("open without O_CLOEXEC");
+    let flags = rustix::io::fcntl_getfd(&leaked).expect("fd flags");
+    assert!(!flags.contains(rustix::io::FdFlags::CLOEXEC));
+    let n = rustix::fd::AsRawFd::as_raw_fd(&leaked);
+    let out = run(
+        &f,
+        &sh(
+            &f,
+            &format!("[ -e /proc/$$/fd/{n} ] && echo LEAKED; cat <&{n}; ls /proc/$$/fd; true"),
+        ),
+    );
+    let text = stdout(&out);
+    assert!(!text.contains("LEAKED") && !text.contains(SECRET), "{text}");
+    // The shell's descriptor table (`$$`, not `ls`'s own) holds only the standard streams.
+    let fds: Vec<i32> = text.lines().filter_map(|l| l.trim().parse().ok()).collect();
+    assert_eq!(fds, vec![0, 1, 2], "{text}");
+    drop(leaked);
 }
