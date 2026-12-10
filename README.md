@@ -18,6 +18,9 @@ The run store lives in `$XDG_DATA_HOME/savvagent-runner/runs/` (by default
 commands elsewhere. A target repository describes its gates, scope and thresholds in
 `.savvagent/runner.toml`.
 
+Every command that executes repo code goes through the sandbox in `crates/savvagent-sandbox`
+(see [Sandbox](#sandbox)).
+
 ## Platform support
 
 Linux only in v1. The sandbox relies on Linux user and network namespaces; other platforms are not
@@ -42,6 +45,73 @@ cargo test --workspace
 ```
 
 or, with [just](https://github.com/casey/just), `just ci`.
+
+## Sandbox
+
+Everything that executes repo code (bootstrap, gates, evidence commands and the agent itself) runs
+through the `Executor` in `crates/savvagent-sandbox`, never as the runner's own user. Each command
+gets fresh Linux user, network, mount, PID, IPC and UTS namespaces:
+
+- **A per-slot user.** The command runs as the slot's uid and gid: subordinate ids of the runner's
+  user from `/etc/subuid` and `/etc/subgid`, mapped by the setuid `newuidmap`/`newgidmap`. To the
+  kernel that is a different user from the runner, so the runner's 0600 state file and its
+  processes are out of reach. No account is created; the slot user has no passwd entry.
+- **Egress allowlist.** The sandbox's network namespace has only loopback. A bridge on
+  `127.0.0.1:3128` forwards to an HTTP CONNECT proxy in the runner, which resolves and dials only
+  the `host:port` pairs the request allows (model API, package registries, the git remote). The
+  `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` variables point at the bridge. Only CONNECT is proxied, so
+  HTTPS and git over HTTPS work; plain HTTP through the proxy and git over ssh do not. DNS is not
+  available inside; the proxy resolves names.
+- **A narrow view of the filesystem.** The runner's `$HOME` and `/run` (which holds the host's
+  resolver and bus sockets) are covered with empty tmpfs; `/tmp`, `/var/tmp` and `/dev/shm` are
+  private. The working directory, the slot's home and directories the request exposes (canonical
+  paths only, no symlinked components) are mounted back at the same paths; Unix permissions still apply inside them. Toolchains under the runner's
+  home (`~/.cargo`, `~/.rustup`) must be exposed explicitly.
+- **An allowlisted environment.** It starts empty: `PATH`, `HOME` (the slot's), `LANG`, `TMPDIR`
+  and the proxy variables, plus names the request inherits or sets. `SAVVAGENT_*`, `GH_TOKEN`,
+  `GITHUB_TOKEN`, `SSH_AUTH_SOCK`, `LD_*` and similar are refused outright, and names that look like
+  credentials can't be inherited, only set deliberately (the model API key). The environment
+  reaches the command on the head of its stdin, never in argv or in the environment of any process
+  running as the runner's uid.
+- **`.git` read-only.** `Executor::prepare_workspace` hands everything except `.git` to the slot
+  and leaves the worktree root runner-owned with mode `1777`, so the slot can't write, rename or
+  delete `.git`; `reclaim_workspace` takes the tree back before the runner stages and commits.
+  Commands run with umask `022` so the runner can read what they wrote. The slot controls every
+  file in the worktree, so the runner must run git on it with an explicit `--git-dir`, hooks
+  disabled (`core.hooksPath=/dev/null`) and `core.fsmonitor=false`. A git worktree's `.git` file
+  points at the main repository's gitdir, which is under the hidden home unless exposed.
+- **A timeout.** On timeout the runner kills the sandbox's process group; `unshare --kill-child`
+  and the PID namespace take every process inside down too, including ones that called `setsid`.
+- **Hardening.** Nested user namespaces are disabled inside the sandbox; the private tmpfs mounts
+  are capped at 1 GiB each; the egress proxy refuses names that resolve to loopback, private,
+  link-local or other non-public addresses (a literal address is allowed only when the allowlist
+  names it); relays are capped at 256 connections and time out after 15 idle minutes. The
+  worktree root is `1770` with the slot's group, and the slot's home is `0700`.
+
+Known limits, tracked in RUN-14: no cgroup memory, CPU or process limits yet; if the runner
+process itself dies abruptly, a running sandbox is not killed with it; file descriptors the runner
+leaked without close-on-exec (only possible from foreign code) would reach the command. Keep
+credentials out of `.git/config` (the slot can read `.git`), and give the runner's subordinate id
+range to the runner alone (not shared with rootless containers).
+
+### Sandbox host setup
+
+The sandbox needs no root at run time, but the host must provide (one-time, by an administrator):
+
+- Linux 5.2 or later with unprivileged user namespaces enabled. On Ubuntu 23.10 and later,
+  AppArmor restricts them: `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` (persist
+  it in `/etc/sysctl.d/`), or ship an AppArmor profile for `unshare` that allows `userns`.
+- `newuidmap` and `newgidmap` (Debian/Ubuntu package `uidmap`, Fedora `shadow-utils`).
+- util-linux 2.38 or later (`unshare --map-users`) and iproute2 (`ip`).
+- A subordinate uid and gid range for the user the runner runs as, one id per slot. Most
+  distributions create one with the user; otherwise
+  `sudo usermod --add-subuids 200000-265535 --add-subgids 200000-265535 <runner-user>`.
+- `fs.protected_hardlinks=1` and `fs.protected_symlinks=1` (the defaults on mainstream
+  distributions; `Executor::new` refuses to start without them).
+
+Slot `n` runs as `start + n` of the user's first range (`SubordinateIds::slot`). The sandbox's
+integration tests (`cargo test -p savvagent-sandbox`) need the same setup and fail, rather than
+skip, without it; CI's test job applies it on the GitHub runner.
 
 ## License
 
