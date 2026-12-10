@@ -130,6 +130,9 @@ impl HttpTransport {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/event-stream"));
         let mut body = Vec::new();
+        // SSE: events before `parsed` are read; no event boundary lies before `searched`, past
+        // `parsed`. Each byte is scanned about once, however the answer is chunked.
+        let (mut parsed, mut searched) = (0_usize, 0_usize);
         while let Some(chunk) = response.chunk().await.map_err(unreachable)? {
             if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
                 return Err(TransportError::Protocol(format!(
@@ -139,13 +142,23 @@ impl HttpTransport {
             body.extend_from_slice(&chunk);
             // An SSE stream may stay open after the answer; stop once it is in.
             if is_sse {
-                if let Some(found) = parse_sse_response(&body, id.as_ref())? {
-                    return Ok(Some(found));
+                let from = searched.saturating_sub(1).max(parsed);
+                searched = body.len();
+                if let Some(end) = body[from..]
+                    .windows(2)
+                    .rposition(|w| w == b"\n\n")
+                    .map(|at| from + at + 2)
+                {
+                    let found = parse_sse_response(&body[parsed..end], id.as_ref())?;
+                    parsed = end;
+                    if let Some(found) = found {
+                        return Ok(Some(found));
+                    }
                 }
             }
         }
         if is_sse {
-            return parse_sse_response(&body, id.as_ref())?
+            return parse_sse_response(&body[parsed..], id.as_ref())?
                 .map(Some)
                 .ok_or_else(|| TransportError::Protocol("no answer in the event stream".into()));
         }

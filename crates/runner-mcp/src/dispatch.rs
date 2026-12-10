@@ -232,8 +232,12 @@ impl Dispatcher {
         for repo in &self.config.repos {
             let jobs = self.api.ready(repo, &identity.agent_token).await?;
             for job in jobs {
-                if let Some(handle) = self.try_claim(identity, &job).await? {
-                    return Ok(Some(handle));
+                match self.try_claim(identity, &job).await? {
+                    Attempt::Claimed(handle) => return Ok(Some(handle)),
+                    Attempt::Next => {}
+                    // Something is wrong with every claim, not this job: wait for the idle poll
+                    // rather than claim (and fail) the whole backlog.
+                    Attempt::EndRound => return Ok(None),
                 }
             }
         }
@@ -244,7 +248,8 @@ impl Dispatcher {
         &self,
         identity: &SlotIdentity,
         job: &Job,
-    ) -> Result<Option<ClaimHandle>, DispatchError> {
+    ) -> Result<Attempt, DispatchError> {
+        let requested = job.id.clone();
         let claimed = match self
             .api
             .claim_jobs(
@@ -256,11 +261,22 @@ impl Dispatcher {
             .await
         {
             Ok(claimed) => claimed,
-            Err(err @ McpError::Unreachable(_)) => return Err(err.into()),
-            Err(err) => {
+            // Someone else got it, or it moved on: try the next job.
+            Err(err)
+                if err.is_claim_refusal()
+                    || matches!(
+                        err,
+                        McpError::Rpc {
+                            retriable: true,
+                            ..
+                        }
+                    ) =>
+            {
                 tracing::info!(job = %job.id, error = %err, "claim refused; trying the next job");
-                return Ok(None);
+                return Ok(Attempt::Next);
             }
+            // Unreachable, or a refusal of the caller (scope, auth): the caller decides.
+            Err(err) => return Err(err.into()),
         };
         let Some(ClaimedJob {
             job,
@@ -269,8 +285,31 @@ impl Dispatcher {
             ..
         }) = claimed.into_iter().next()
         else {
-            return Ok(None);
+            return Ok(Attempt::Next);
         };
+        if job.id != requested || !valid_job_id(&job.id) {
+            // Not the job asked for, or an id no run directory can have: don't keep it.
+            tracing::warn!("claim returned an unexpected job id; failing it");
+            if let Some(token) = claim_token {
+                let claim = ClaimRef {
+                    job: job.id.clone(),
+                    attempts: job.attempts,
+                    claim_token: token,
+                };
+                if let Err(err) = self
+                    .api
+                    .fail_job(
+                        &claim,
+                        FailureKind::Other,
+                        "claim returned an unexpected job id",
+                    )
+                    .await
+                {
+                    tracing::warn!(error = %err, "could not fail an unexpected claim");
+                }
+            }
+            return Ok(Attempt::EndRound);
+        }
         let Some(claim_token) = claim_token else {
             // A claim the runner can't prove is not one it keeps.
             tracing::warn!(job = %job.id, "claim returned no token; failing it");
@@ -287,7 +326,7 @@ impl Dispatcher {
                 // Its claim lapses within the TTL either way; keep dispatching.
                 tracing::warn!(job = %job.id, error = %err, "could not fail a tokenless claim");
             }
-            return Ok(None);
+            return Ok(Attempt::EndRound);
         };
         let record = ClaimRecord {
             job: job.id.clone(),
@@ -320,7 +359,7 @@ impl Dispatcher {
         let lost = self
             .keeper
             .hold(record, identity.agent_token.clone(), false);
-        Ok(Some(ClaimHandle {
+        Ok(Attempt::Claimed(ClaimHandle {
             job: job.id,
             ticket_ref: job.ticket_ref,
             slot: identity.slot,
@@ -332,9 +371,10 @@ impl Dispatcher {
 
     /// Completes or fails `job`'s claim, retrying while the endpoint is unreachable. Each attempt
     /// holds the claim's gate, so it never races a renewal; between attempts the gate is free
-    /// and the keeper keeps renewing. Once Tower answers, the claim is released and its record
-    /// removed; a refusal that isn't about the claim (a bad token) keeps the record for a
-    /// restart and returns the error.
+    /// and the keeper keeps renewing. On success the claim is released and its record removed.
+    /// A claim refusal does the same and returns the error. Any other refusal (bad arguments, a
+    /// bad token) returns the error and leaves the claim held and renewed, so the caller can
+    /// retry with a fixed resolution.
     pub async fn resolve(&self, job: &str, resolution: Resolution) -> Result<(), DispatchError> {
         if self.keeper.claim_ref(job).is_none() && self.state.record(job).is_none() {
             return Err(DispatchError::NotHeld(job.to_owned()));
@@ -368,14 +408,33 @@ impl Dispatcher {
                 Ok(())
             }
             Err(err) => {
-                self.keeper.release(job);
                 if err.is_claim_refusal() {
+                    self.keeper.release(job);
                     self.state.remove(job)?;
                 }
                 Err(err.into())
             }
         }
     }
+}
+
+/// What one claim attempt came to.
+enum Attempt {
+    Claimed(ClaimHandle),
+    /// Try the next ready job.
+    Next,
+    /// Stop this round and wait for the idle poll.
+    EndRound,
+}
+
+/// Whether `id` is a job id the run store can hold (`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`).
+fn valid_job_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 /// Runs `call` until it succeeds or fails with a non-transient error, backing off 5 s doubling
@@ -410,6 +469,10 @@ mod tests {
             "runner@my-host-x.2"
         );
         assert_eq!(identity_name("runner", "", 3), "runner@host.3");
+        assert!(super::valid_job_id("job-754"));
+        for bad in ["", "../x", "-job", "job/1", "job 1", &"j".repeat(65)] {
+            assert!(!super::valid_job_id(bad), "{bad}");
+        }
         let long_prefix = identity_name(&"p".repeat(100), "spad", 7);
         assert!(
             long_prefix.len() <= 64 && long_prefix.ends_with("@spad.7"),

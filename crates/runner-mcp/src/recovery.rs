@@ -41,7 +41,16 @@ pub struct RecoveryReport {
 /// endpoint (nothing else can happen until it answers).
 pub async fn recover(dispatcher: &Dispatcher) -> RecoveryReport {
     let mut report = RecoveryReport::default();
-    for record in dispatcher.state().records() {
+    // Resumes first: a fail waits out an outage, and the claims to keep must be held (renewed)
+    // meanwhile.
+    let mut records = dispatcher.state().records();
+    records.sort_by_key(|record| {
+        !matches!(
+            run_phase(dispatcher, record),
+            Some(Phase::InReview | Phase::Done)
+        )
+    });
+    for record in records {
         if !dispatcher
             .store()
             .register_secret(record.claim_token.expose())
@@ -153,7 +162,17 @@ async fn resume(
                     tracing::warn!(job = %record.job, "claim token too short to be redacted");
                 }
                 if let Err(err) = dispatcher.state().put(record.clone()) {
-                    tracing::error!(job = %record.job, error = %err, "could not save a renewed token");
+                    // A restart could not prove this claim: give it back now.
+                    tracing::error!(job = %record.job, error = %err, "could not save a renewed token; failing the claim");
+                    fail(
+                        dispatcher,
+                        &record,
+                        FailureKind::Other,
+                        "runner could not persist its claim",
+                        report,
+                    )
+                    .await;
+                    return;
                 }
             }
             false

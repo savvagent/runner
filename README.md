@@ -60,7 +60,9 @@ The runner talks to Savvagent's unified MCP endpoint (`https://mcp.savvagent.com
 secret-tool store --label=savvagent-runner service savvagent-runner kind api-token
 ```
 
-The token is never passed on a command line or logged. Tower ties a claim to the token's session,
+The keyring is read with `/usr/bin/secret-tool` (or `/bin/secret-tool`), which must answer within
+10 seconds: unlock the keyring before starting the runner. The token is never passed on a command
+line or logged. Tower ties a claim to the token's session,
 so keep using the same token across restarts: a rotated token can no longer renew or resolve
 claims taken with the old one (they lapse within an hour).
 

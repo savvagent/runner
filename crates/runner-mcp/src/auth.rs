@@ -3,7 +3,9 @@
 //! comes back on its stdout.
 
 use std::io::Read as _;
+use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::Secret;
 
@@ -13,6 +15,16 @@ pub const TOKEN_ENV: &str = "SAVVAGENT_TOKEN";
 /// The keyring attributes the token is stored under, for
 /// `secret-tool store --label='savvagent-runner' service savvagent-runner kind api-token`.
 pub const KEYRING_ATTRIBUTES: [&str; 4] = ["service", "savvagent-runner", "kind", "api-token"];
+
+/// Where `secret-tool` is looked for. Fixed paths, not `PATH`: whatever answers gets to name
+/// the token.
+const SECRET_TOOL_PATHS: [&str; 2] = ["/usr/bin/secret-tool", "/bin/secret-tool"];
+
+/// How long the keyring may take (a locked keyring can prompt, or hang).
+const KEYRING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most of `secret-tool`'s stdout read: a token is short.
+const MAX_KEYRING_OUTPUT: u64 = 64 * 1024;
 
 /// Why no token could be read. Never carries the token or the keyring's output.
 #[derive(Debug, thiserror::Error)]
@@ -52,33 +64,51 @@ pub fn token_from(
     }
 }
 
-/// `secret-tool lookup service savvagent-runner kind api-token`. No `secret-tool` installed, or
-/// no entry (a non-zero exit), is `Ok(None)`.
+/// `secret-tool lookup service savvagent-runner kind api-token`, killed after
+/// [`KEYRING_TIMEOUT`]. No `secret-tool` installed, or no entry (a non-zero exit), is `Ok(None)`.
 fn keyring_lookup() -> Result<Option<String>, AuthError> {
-    let child = Command::new("secret-tool")
+    let Some(program) = SECRET_TOOL_PATHS.iter().find(|p| Path::new(p).is_file()) else {
+        return Ok(None);
+    };
+    let mut child = Command::new(program)
         .arg("lookup")
         .args(KEYRING_ATTRIBUTES)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn();
-    let mut child = match child {
-        Ok(child) => child,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(AuthError::Keyring(err.to_string())),
-    };
-    let mut out = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        // A token is short; anything past 64 KiB is not one.
-        stdout
-            .by_ref()
-            .take(64 * 1024)
-            .read_to_string(&mut out)
-            .map_err(|err| AuthError::Keyring(err.to_string()))?;
-    }
-    let status = child
-        .wait()
+        .spawn()
         .map_err(|err| AuthError::Keyring(err.to_string()))?;
+    // Read on a thread so the wait below can time out. The thread drops the pipe after the cap,
+    // so a child writing more than that gets EPIPE instead of blocking.
+    let reader = child.stdout.take().map(|stdout| {
+        std::thread::spawn(move || {
+            let mut out = String::new();
+            let read = stdout.take(MAX_KEYRING_OUTPUT).read_to_string(&mut out);
+            read.map(|_| out)
+        })
+    });
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= KEYRING_TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AuthError::Keyring(format!(
+                    "secret-tool did not answer within {}s (is the keyring locked?)",
+                    KEYRING_TIMEOUT.as_secs()
+                )));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(err) => return Err(AuthError::Keyring(err.to_string())),
+        }
+    };
+    let out = match reader.map(std::thread::JoinHandle::join) {
+        Some(Ok(Ok(out))) => out,
+        Some(Ok(Err(err))) => return Err(AuthError::Keyring(err.to_string())),
+        Some(Err(_)) => return Err(AuthError::Keyring("the keyring reader panicked".into())),
+        None => String::new(),
+    };
     Ok(status.success().then_some(out))
 }
 

@@ -311,6 +311,7 @@ async fn a_claim_without_a_token_is_failed_not_kept() {
         1,
     )
     .await;
+    let started = Instant::now();
     let handle = d.next_claim(1).await.expect("claims");
     assert_eq!(handle.job, "job-2");
     assert_eq!(
@@ -318,6 +319,71 @@ async fn a_claim_without_a_token_is_failed_not_kept() {
         Some(("OTHER".into(), "claim returned no token".into()))
     );
     assert!(d.state().record("job-1").is_none());
+    // A tokenless claim ends the round: job-2 waits for the next poll, so a server that stops
+    // minting tokens can't make the runner claim and fail the whole backlog at once.
+    assert!(started.elapsed() >= Duration::from_secs(60));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_refused_for_the_caller_is_an_error_not_a_skip() {
+    let fake = FakeTower::new();
+    fake.add_job("job-1", "RUN-1", REPO);
+    fake.add_job("job-2", "RUN-2", REPO);
+    fake.refuse_claims("job-1", "insufficient_scope");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let d = dispatcher(
+        &fake,
+        &tmp.path().join("state"),
+        &tmp.path().join("runs"),
+        1,
+    )
+    .await;
+    let err = timeout(minutes(5), d.next_claim(1))
+        .await
+        .expect("answers at once")
+        .expect_err("a scope refusal is the caller's to fix");
+    assert!(err.to_string().contains("insufficient_scope"), "{err}");
+    assert_eq!(fake.calls_named("claim_jobs").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rotated_claim_token_is_saved_and_used_from_then_on() {
+    let fake = FakeTower::new();
+    fake.add_job("job-1", "RUN-1", REPO);
+    fake.rotate_tokens_on_renew();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let d = dispatcher(
+        &fake,
+        &tmp.path().join("state"),
+        &tmp.path().join("runs"),
+        1,
+    )
+    .await;
+    let handle = d.next_claim(1).await.expect("claims");
+    let first = fake.claim_of("job-1").expect("claimed").token;
+
+    sleep(RENEW_EVERY + Duration::from_secs(1)).await;
+    let rotated = fake.claim_of("job-1").expect("claimed").token;
+    assert_ne!(rotated, first);
+    let record = d.state().record("job-1").expect("still recorded");
+    assert_eq!(record.claim_token.expose(), rotated);
+    let file = std::fs::read_to_string(d.state().file()).expect("state file");
+    assert!(file.contains(&rotated) && !file.contains(&first));
+
+    // The next renewal and the resolution carry the new token (the fake refuses the old one).
+    sleep(RENEW_EVERY).await;
+    let renewals = fake.calls_named("renew_claim");
+    assert_eq!(renewals[1].args["claimToken"], rotated.as_str());
+    assert!(handle.lost.reason().is_none());
+    d.resolve(
+        "job-1",
+        Resolution::Complete {
+            result: "done".into(),
+        },
+    )
+    .await
+    .expect("completes with the rotated token");
+    assert_eq!(fake.job_status("job-1"), Some("completed"));
 }
 
 #[tokio::test(start_paused = true)]

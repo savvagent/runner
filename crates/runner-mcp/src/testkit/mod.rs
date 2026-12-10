@@ -81,6 +81,7 @@ struct Inner {
     refuse_claims: HashMap<String, String>,
     refuse_finishes: HashMap<String, String>,
     omit_token: Vec<String>,
+    rotate_tokens: bool,
     minted: u64,
 }
 
@@ -149,6 +150,12 @@ impl FakeTower {
         self.lock()
             .refuse_finishes
             .insert(job.to_owned(), code.to_owned());
+    }
+
+    /// Answer every successful `renew_claim` with a fresh `claimToken`, which replaces the old
+    /// one (Tower may rotate a claim's token on renewal).
+    pub fn rotate_tokens_on_renew(&self) {
+        self.lock().rotate_tokens = true;
     }
 
     /// Answer a claim of `job` without its `claimToken`.
@@ -520,11 +527,19 @@ impl Inner {
         }
         let ttl = args["ttl"].as_i64().unwrap_or(900).clamp(60, 3600);
         let now = Instant::now();
+        let new_token = self.rotate_tokens.then(|| self.mint("sav_clm_"));
         let job = self.held(args, false)?;
         if let Some(claim) = job.claim.as_mut() {
             claim.expires_at = now + Duration::from_secs(ttl.unsigned_abs());
+            if let Some(token) = &new_token {
+                claim.token.clone_from(token);
+            }
         }
-        Ok(json!({ "job": job_json(job) }))
+        let mut answer = json!({ "job": job_json(job) });
+        if let Some(token) = new_token {
+            answer["claimToken"] = json!(token);
+        }
+        Ok(answer)
     }
 
     fn finish(&mut self, tool: &str, args: &Value) -> ToolResult {

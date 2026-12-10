@@ -17,6 +17,10 @@ Savvagent only over the public MCP endpoint.
 - `crates/savvagent-sandbox/`: the sandbox `Executor` every repo-code command runs through (slot
   uid, namespaces, egress allowlist), and its `savvagent-sandbox-helper` binary. The README's
   "Sandbox" section covers the design and the host setup its tests need.
+- `crates/runner-mcp/`: `savvagent-runner-mcp`, the runner's side of the Savvagent protocol: the
+  MCP client and HTTP transport, typed Tower and Tracker calls, the dispatcher, the claim keeper
+  (renewals every 10 minutes), the 0600 claims state file and restart recovery. Its `testkit`
+  feature is the fake Tower server the tests use.
 - `crates/runner-agent/`: `savvagent-runner-agent`, the agent boundary: `contract.md` rendering,
   the `AgentAdapter`/`AgentRun`/`AgentEvent` interfaces and the Claude Code print-mode adapter
   (pinned `claude` version range, recorded stream fixtures under `tests/fixtures/`).

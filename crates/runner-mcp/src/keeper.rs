@@ -258,11 +258,11 @@ async fn renew(shared: &Shared, job: &str) {
         }
         return;
     };
-    let deadline_passed = shared
-        .held()
-        .get(job)
-        .is_some_and(|h| Instant::now() >= h.deadline);
-    if deadline_passed {
+    // A resolve may have finished and released the claim before the gate was taken.
+    let Some(deadline) = shared.held().get(job).map(|h| h.deadline) else {
+        return;
+    };
+    if Instant::now() >= deadline {
         tracing::warn!(
             job,
             "no renewal succeeded within the claim's TTL; the claim is lost"
@@ -290,7 +290,18 @@ async fn renew(shared: &Shared, job: &str) {
                     tracing::warn!(job, "claim token too short to be redacted from run files");
                 }
                 if let Err(err) = shared.state.put(record) {
+                    // The state file holds a token Tower no longer accepts, so a restart
+                    // couldn't resolve this claim: stop the slot now.
                     tracing::error!(job, error = %err, "could not save a renewed claim token");
+                    end(
+                        shared,
+                        job,
+                        LostReason::Halted {
+                            message: "could not save the renewed claim token".into(),
+                        },
+                        false,
+                    );
+                    return;
                 }
             }
             tracing::debug!(job, "claim renewed");
