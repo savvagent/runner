@@ -62,6 +62,9 @@ struct Args {
     include_root: bool,
     refuse_hard_links: bool,
     root_group: Option<u32>,
+    memory: Option<u64>,
+    tasks: Option<u64>,
+    cpu: Option<u64>,
     rest: Vec<OsString>,
 }
 
@@ -95,6 +98,10 @@ fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Args, String> {
             t.parse::<u32>()
                 .map_err(|_| format!("{flag}: not a number"))
         };
+        let limit = |t: &str| {
+            t.parse::<u64>()
+                .map_err(|_| format!("{flag}: not a number"))
+        };
         match flag.as_str() {
             "--uid" => a.uid = Some(num(&text)?),
             "--gid" => a.gid = Some(num(&text)?),
@@ -109,6 +116,9 @@ fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Args, String> {
             "--to" => a.to = Some(parse_pair(&text).ok_or("--to: want uid:gid")?),
             "--skip" => a.skip.push(text),
             "--root-group" => a.root_group = Some(num(&text)?),
+            "--memory" => a.memory = Some(limit(&text)?),
+            "--tasks" => a.tasks = Some(limit(&text)?),
+            "--cpu" => a.cpu = Some(limit(&text)?),
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -319,7 +329,17 @@ fn init(a: Args) -> Result<i32, String> {
 
     let mut cmd = Command::new("/proc/self/exe");
     cmd.arg("drop")
-        .args(["--uid", &uid.to_string(), "--gid", &gid.to_string(), "--"])
+        .args(["--uid", &uid.to_string(), "--gid", &gid.to_string()]);
+    for (flag, value) in [
+        ("--memory", a.memory),
+        ("--tasks", a.tasks),
+        ("--cpu", a.cpu),
+    ] {
+        if let Some(n) = value {
+            cmd.args([flag, &n.to_string()]);
+        }
+    }
+    cmd.arg("--")
         .args(&a.rest)
         .current_dir(&cwd)
         .env_clear()
@@ -380,6 +400,34 @@ impl Read for RawStdin {
     }
 }
 
+/// Set the command's rlimits (see `crate::limits`), soft and hard alike, so neither the command
+/// nor anything it starts can raise them. Runs after the switch to the slot's uid, with no
+/// capabilities left, so a limit can only be lowered: one above the hard limit the runner itself
+/// runs under is clamped to that hard limit rather than failing every command.
+fn apply_limits(a: &Args) -> Result<(), String> {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let limits = [
+        (Resource::Data, a.memory, "memory"),
+        (Resource::Nproc, a.tasks, "tasks"),
+        (Resource::Cpu, a.cpu, "cpu time"),
+        // Always: a core file of a process holding the model API key would land in the slot's tree.
+        (Resource::Core, Some(0), "core dumps"),
+    ];
+    for (resource, value, what) in limits {
+        let Some(n) = value else { continue };
+        let n = getrlimit(resource).maximum.map_or(n, |hard| n.min(hard));
+        setrlimit(
+            resource,
+            Rlimit {
+                current: Some(n),
+                maximum: Some(n),
+            },
+        )
+        .map_err(os_err(format_args!("limit {what}")))?;
+    }
+    Ok(())
+}
+
 fn drop_and_exec(a: Args) -> Result<i32, String> {
     let uid = req(a.uid, "--uid")?;
     let gid = req(a.gid, "--gid")?;
@@ -406,6 +454,7 @@ fn drop_and_exec(a: Args) -> Result<i32, String> {
     {
         return Err("the privilege drop did not take".into());
     }
+    apply_limits(&a)?;
 
     let err = Command::new(program)
         .args(args)
@@ -440,6 +489,29 @@ mod tests {
         assert_eq!((a.uid, a.gid, a.port), (Some(100), Some(200), Some(3128)));
         assert_eq!(a.hide, vec![PathBuf::from("/home/r")]);
         assert_eq!(a.rest, os(&["sh", "-c", "id"]));
+    }
+
+    #[test]
+    fn parses_limit_flags() {
+        let a = parse(
+            os(&[
+                "--memory",
+                "8589934592",
+                "--tasks",
+                "16",
+                "--cpu",
+                "2",
+                "--",
+                "true",
+            ])
+            .into_iter(),
+        )
+        .expect("parse");
+        assert_eq!(
+            (a.memory, a.tasks, a.cpu),
+            (Some(8 << 30), Some(16), Some(2))
+        );
+        assert!(parse(os(&["--tasks", "-1"]).into_iter()).is_err());
     }
 
     #[test]

@@ -25,6 +25,7 @@ mod error;
 mod executor;
 #[doc(hidden)]
 pub mod helper;
+mod limits;
 mod proxy;
 mod relay;
 mod subid;
@@ -37,4 +38,5 @@ pub use executor::{
     DEFAULT_MAX_OUTPUT, ExecOutput, ExecRequest, ExecStatus, Executor, PROXY_PORT, SandboxConfig,
     SandboxedChild, default_helper_path,
 };
+pub use limits::{DEFAULT_MEMORY_BYTES, DEFAULT_TASKS, ResourceLimits};
 pub use subid::{IdRange, SlotIds, SubordinateIds};

@@ -17,11 +17,23 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use savvagent_sandbox::{
-    EgressAllowlist, EnvPolicy, ExecOutput, ExecRequest, ExecStatus, Executor, SandboxConfig,
-    SubordinateIds,
+    DEFAULT_MEMORY_BYTES, DEFAULT_TASKS, EgressAllowlist, EnvPolicy, ExecOutput, ExecRequest,
+    ExecStatus, Executor, SandboxConfig, SubordinateIds,
 };
 
 const SECRET: &str = "sav_clm_runner_state_secret";
+/// Set when this test binary runs again as a helper process for one of its own tests (inside a
+/// sandbox, or as a stand-in runner); names the role.
+const ROLE_VAR: &str = "SANDBOX_TEST_ROLE";
+
+fn role() -> Option<String> {
+    std::env::var(ROLE_VAR).ok()
+}
+
+/// Arguments that make this test binary run exactly one of its tests, printing as it goes.
+fn self_args(test: &str) -> [&str; 4] {
+    [test, "--exact", "--nocapture", "--test-threads=1"]
+}
 
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -568,4 +580,113 @@ fn ac3_an_fd_leaked_without_cloexec_is_not_inherited() {
     let fds: Vec<i32> = text.lines().filter_map(|l| l.trim().parse().ok()).collect();
     assert_eq!(fds, vec![0, 1, 2], "{text}");
     drop(leaked);
+}
+
+/// A copy of this test binary the slot can execute (the build directory may well be 0700), in a
+/// directory of its own to expose.
+fn slot_readable_self(f: &Fixture) -> (PathBuf, PathBuf) {
+    let dir = f.root.join("bin");
+    fs::create_dir(&dir).expect("bin dir");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("chmod bin dir");
+    let exe = dir.join("sandbox-test");
+    fs::copy(std::env::current_exe().expect("test binary"), &exe).expect("copy test binary");
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("chmod test binary");
+    (exe, dir)
+}
+
+// AC-1 (RUN-14): allocating past the memory limit fails; within it, it works.
+#[test]
+fn ac1_memory_past_the_limit_is_refused() {
+    let f = fixture_with(27, |c| c.limits.memory_bytes = Some(256 << 20));
+    let out = run(&f, &sh(&f, "dd if=/dev/zero of=/dev/null bs=512M count=1"));
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("memory exhausted"), "{err}");
+    let out = run(&f, &sh(&f, "dd if=/dev/zero of=/dev/null bs=16M count=1"));
+    assert!(out.status.success());
+}
+
+// AC-1 (RUN-14): forking past the task limit fails with EAGAIN. The forking is done by this test
+// binary itself, run again inside the sandbox: a shell would retry a failed fork for seconds.
+#[test]
+fn ac1_forking_past_the_task_limit_is_refused() {
+    const LIMIT: u64 = 16;
+    if role().as_deref() == Some("forker") {
+        let mut children = Vec::new();
+        let mut errno = None;
+        for _ in 0..64 {
+            match Command::new("sleep").arg("30").spawn() {
+                Ok(child) => children.push(child),
+                Err(e) => {
+                    errno = e.raw_os_error();
+                    break;
+                }
+            }
+        }
+        println!("SPAWNED {} ERRNO {errno:?}", children.len());
+        for mut child in children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        return;
+    }
+    let f = fixture_with(30, |c| c.limits.tasks = Some(LIMIT));
+    let (exe, dir) = slot_readable_self(&f);
+    let req = ExecRequest::new(&exe, &f.workspace, Duration::from_secs(60))
+        .args(self_args("ac1_forking_past_the_task_limit_is_refused"))
+        .expose(dir)
+        .env(EnvPolicy::new().set(ROLE_VAR, "forker"));
+    let out = run(&f, &req);
+    assert!(out.status.success());
+    let text = stdout(&out);
+    // libtest prints the test's name on the same line, ahead of the report.
+    let line = text
+        .lines()
+        .find_map(|l| l.find("SPAWNED ").map(|at| &l[at..]))
+        .unwrap_or_else(|| panic!("no report:\n{text}"));
+    let mut words = line.split_whitespace().skip(1);
+    let spawned: u64 = words.next().and_then(|n| n.parse().ok()).expect("count");
+    assert_eq!(line.split_whitespace().last(), Some("Some(11)"), "{line}");
+    // The harness's own threads count too, so fewer than LIMIT children fit, but some do.
+    assert!(spawned > 0 && spawned < LIMIT, "{line}");
+}
+
+// RUN-14: a process that uses up its CPU time is killed.
+#[test]
+fn cpu_time_past_the_limit_kills_the_process() {
+    let f = fixture_with(31, |c| c.limits.cpu_seconds = Some(1));
+    let started = Instant::now();
+    let out = run(&f, &sh(&f, "while :; do :; done"));
+    // SIGKILL (soft and hard limits are equal); SIGXCPU accepted too.
+    assert!(
+        matches!(
+            out.status,
+            ExecStatus::Exited(137) | ExecStatus::Exited(152)
+        ),
+        "{:?}",
+        out.status
+    );
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+// RUN-14: with no explicit configuration, memory and tasks are bounded and core dumps are off.
+#[test]
+fn default_limits_apply() {
+    let f = fixture(32);
+    let out = run(&f, &sh(&f, "cat /proc/self/limits"));
+    assert!(out.status.success());
+    let text = stdout(&out);
+    let limit = |name: &str| {
+        let line = text
+            .lines()
+            .find(|l| l.starts_with(name))
+            .unwrap_or_else(|| panic!("{name} missing:\n{text}"));
+        let fields: Vec<&str> = line[name.len()..].split_whitespace().collect();
+        (fields[0].to_string(), fields[1].to_string())
+    };
+    let mem = DEFAULT_MEMORY_BYTES.to_string();
+    assert_eq!(limit("Max data size"), (mem.clone(), mem));
+    let tasks = DEFAULT_TASKS.to_string();
+    assert_eq!(limit("Max processes"), (tasks.clone(), tasks));
+    assert_eq!(limit("Max core file size"), ("0".into(), "0".into()));
 }

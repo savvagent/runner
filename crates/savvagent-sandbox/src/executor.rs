@@ -14,6 +14,7 @@ use crate::egress::EgressAllowlist;
 use crate::env::{EnvPolicy, build_env, encode_block, process_env};
 use crate::error::{Error, Result};
 use crate::helper::{HELPER_FAILED, TRUSTED_PATH};
+use crate::limits::ResourceLimits;
 use crate::proxy::EgressProxy;
 use crate::subid::{SlotIds, SubordinateIds};
 
@@ -46,6 +47,9 @@ pub struct SandboxConfig {
     pub private: Vec<PathBuf>,
     /// Output kept per stream by [`Executor::run`].
     pub max_output: usize,
+    /// Memory, task and CPU limits for every command (see [`ResourceLimits`]). Defaults to
+    /// [`ResourceLimits::default`].
+    pub limits: ResourceLimits,
 }
 
 impl SandboxConfig {
@@ -71,6 +75,7 @@ impl SandboxConfig {
                 .map(PathBuf::from)
                 .collect(),
             max_output: DEFAULT_MAX_OUTPUT,
+            limits: ResourceLimits::default(),
         }
     }
 }
@@ -332,6 +337,7 @@ impl Executor {
                 return Err(Error::not_absolute("hidden path", p));
             }
         }
+        config.limits.validate()?;
         Ok(Self {
             config,
             runner,
@@ -406,6 +412,7 @@ impl Executor {
         cmd.arg(&self.config.helper).arg("init");
         let SlotIds { uid, gid } = self.config.slot;
         cmd.args(["--uid", &uid.to_string(), "--gid", &gid.to_string()]);
+        cmd.args(self.config.limits.helper_args());
         cmd.arg("--socket-dir").arg(proxy.dir());
         cmd.args(["--port", &PROXY_PORT.to_string()]);
         cmd.arg("--ip").arg(&self.ip);
