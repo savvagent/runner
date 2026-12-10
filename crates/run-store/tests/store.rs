@@ -523,3 +523,14 @@ fn transcript_lines_are_0600_and_redacted() {
         "{\"type\":\"user\",\"text\":\"[REDACTED]\"}\nsecond line\n"
     );
 }
+
+#[test]
+fn redact_text_replaces_registered_secrets_and_token_shapes() {
+    let (_dir, store) = store();
+    let run = store.create_run("job-9", "RUN-9", at(0)).expect("create");
+    assert!(run.register_secret("hunter2-very-secret"));
+    let text = run.redact_text("key hunter2-very-secret and sav_clm_NhgnOICZyAAAAAAAAAAAAAAAAAAAA");
+    assert!(!text.contains("hunter2-very-secret"), "{text}");
+    assert!(!text.contains("sav_clm_"), "{text}");
+    assert!(text.starts_with("key "));
+}

@@ -199,6 +199,12 @@ impl Run {
         self.redactor.register(secret)
     }
 
+    /// `text` with every registered secret and token shape replaced: for text that leaves the
+    /// machine (a Tracker request built from the agent's report), redacted like every write.
+    pub fn redact_text(&self, text: &str) -> String {
+        String::from_utf8_lossy(&self.redactor.redact(text.as_bytes())).into_owned()
+    }
+
     /// Writes `contract.md`.
     pub fn write_contract(&self, text: &str) -> Result<(), StoreError> {
         self.write_file(CONTRACT_FILE, text.as_bytes())

@@ -95,6 +95,7 @@ fn minimal_file_gets_defaults() {
     assert_eq!(config.policy.fix_allowance_lines, 20);
     // The rest of the defaults (spec A2).
     assert_eq!(config.policy.max_resumes, 3);
+    assert_eq!(config.policy.max_diff_lines, None);
     assert_eq!(
         config.policy.human_only,
         [
@@ -192,6 +193,8 @@ fn out_of_range_numbers() {
         ("policy", "retries", "11"),
         ("policy", "max_resumes", "11"),
         ("policy", "fix_allowance_lines", "1001"),
+        ("policy", "max_diff_lines", "0"),
+        ("policy", "max_diff_lines", "1000001"),
         ("policy", "max_job_minutes", "1441"),
         ("gate", "baseline_red_limit", "10001"),
         ("budget", "retry_context_bytes", "1048577"),
@@ -433,4 +436,10 @@ fn load_from_repo_reads_dot_savvagent_and_refuses_a_symlinked_dir() {
         .expect_err("refused")
         .to_string();
     assert!(message.contains("not a directory"), "{message}");
+}
+
+#[test]
+fn max_diff_lines_is_optional_and_read_when_set() {
+    let config = parse(&format!("{MINIMAL}[policy]\nmax_diff_lines = 400\n")).expect("valid");
+    assert_eq!(config.policy.max_diff_lines, Some(400));
 }
