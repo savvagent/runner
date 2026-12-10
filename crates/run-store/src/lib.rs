@@ -3,8 +3,9 @@
 //! Each job gets `runs/<job>/` (mode 0700) under the store root, default
 //! `$XDG_DATA_HOME/savvagent-runner/runs` (else `~/.local/share/savvagent-runner/runs`), holding
 //! 0600 files: `events.jsonl`, `transcript.jsonl` (the agent's raw output), `contract.md`,
-//! `report.json`, `gate-<name>.log` and `summary.json` with the phase timeline, cost and detector
-//! hits. Tokens never appear in any of them: every write is redacted (see [`redact`]).
+//! `report.json`, `baseline.json`, `gate-<name>.log` and `summary.json` with the phase timeline,
+//! cost and detector hits. Tokens never appear in any of them: every write is redacted (see
+//! [`redact`]).
 //!
 //! Reads (`run`, `list`, `summary`, `events`) have no side effects.
 
