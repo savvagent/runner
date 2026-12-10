@@ -21,6 +21,9 @@
 pub mod auth;
 pub mod backoff;
 pub mod client;
+pub mod dispatch;
+pub mod keeper;
+pub mod recovery;
 pub mod secret;
 pub mod state;
 #[cfg(feature = "testkit")]
@@ -29,6 +32,9 @@ pub mod tower;
 pub mod transport;
 
 pub use client::{McpClient, McpError};
+pub use dispatch::{ClaimHandle, DispatchConfig, DispatchError, Dispatcher, Resolution};
+pub use keeper::{ClaimKeeper, LostReason, LostSignal};
+pub use recovery::{RecoveryReport, recover};
 pub use secret::Secret;
 pub use tower::{ClaimRef, FailureKind, TowerApi};
 pub use transport::{HttpTransport, Transport, TransportError};

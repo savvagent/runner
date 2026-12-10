@@ -327,6 +327,29 @@ impl TowerApi {
         Ok(out.job)
     }
 
+    /// `fail_job` for a claim that came back without a token (Tower accepts that only for a
+    /// claim that has none).
+    pub async fn fail_job_without_token(
+        &self,
+        job: &str,
+        attempts: i32,
+        kind: FailureKind,
+        error: &str,
+    ) -> Result<Job, McpError> {
+        let out: JobOut = self
+            .call(
+                "fail_job",
+                json!({
+                    "job": job,
+                    "expectedAttempts": attempts,
+                    "failureKind": kind,
+                    "error": error,
+                }),
+            )
+            .await?;
+        Ok(out.job)
+    }
+
     /// `get_job`.
     pub async fn get_job(&self, job: &str) -> Result<Job, McpError> {
         let out: JobOut = self.call("get_job", json!({ "job": job })).await?;

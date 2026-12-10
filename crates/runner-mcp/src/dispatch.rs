@@ -1,0 +1,408 @@
+//! The dispatcher (design §6.1): one agent identity per slot, finding and claiming work for a
+//! free slot, and resolving each claim exactly once.
+//!
+//! A claim is written to the state file before anything else is done with it, then held by the
+//! [`ClaimKeeper`]. A crash between Tower's answer and that write orphans the claim until its TTL
+//! (an hour) passes, which the design accepts.
+//!
+//! While the endpoint is unreachable, dispatch backs off (5 s doubling to 5 minutes); with no
+//! claimable job it polls every minute. A refused `claim_jobs` (someone else took the job, its
+//! issue closed, a lost race) moves on to the next ready job.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use savvagent_run_store::RunStore;
+use serde_json::Value;
+use time::OffsetDateTime;
+
+use crate::backoff::Backoff;
+use crate::keeper::{CLAIM_TTL_SECS, ClaimKeeper, LostSignal, claim_ref};
+use crate::state::{ClaimRecord, StateDir, StateError};
+use crate::tower::{ClaimRef, ClaimedJob, FailureKind, Job, TowerApi};
+use crate::{McpError, Secret};
+
+/// How long a slot waits before looking again when no job is claimable.
+pub const IDLE_POLL: Duration = Duration::from_secs(60);
+const UNREACHABLE_INITIAL: Duration = Duration::from_secs(5);
+const UNREACHABLE_MAX: Duration = Duration::from_secs(300);
+/// Tower's identity-name limit.
+const MAX_NAME_LEN: usize = 64;
+
+/// What the dispatcher needs to know about this runner.
+#[derive(Debug, Clone)]
+pub struct DispatchConfig {
+    /// Registered repo slugs to take work from, in order.
+    pub repos: Vec<String>,
+    /// How many slots (1-based) to register.
+    pub slots: u32,
+    /// This machine's name.
+    pub host: String,
+    /// The identity-name prefix, `runner` by default.
+    pub name_prefix: String,
+}
+
+/// Why the dispatcher could not do what was asked.
+#[derive(Debug, thiserror::Error)]
+pub enum DispatchError {
+    #[error(transparent)]
+    Mcp(#[from] McpError),
+    #[error(transparent)]
+    State(#[from] StateError),
+    #[error("slot {0} is not configured")]
+    UnknownSlot(u32),
+    #[error("no claim is held for job {0}")]
+    NotHeld(String),
+}
+
+/// A slot's registered identity.
+#[derive(Debug, Clone)]
+pub struct SlotIdentity {
+    pub slot: u32,
+    pub name: String,
+    pub agent_token: Secret,
+}
+
+/// A claim a slot holds.
+#[derive(Debug)]
+pub struct ClaimHandle {
+    pub job: String,
+    pub ticket_ref: Option<String>,
+    pub slot: u32,
+    /// The claim generation.
+    pub attempts: i32,
+    /// The issue's context bundle from `claim_jobs` (untrusted text inside); `None` for a claim
+    /// recovered after a restart.
+    pub context: Option<Value>,
+    /// Fires when the claim is lost: stop the slot at once.
+    pub lost: LostSignal,
+}
+
+/// How a claim ends.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Resolution {
+    Complete { result: String },
+    Fail { kind: FailureKind, error: String },
+}
+
+/// The identity name for `slot`: `<prefix>@<host>.<slot>`. Tower allows 1 to 64 of
+/// `A-Z a-z 0-9 . _ @ -` (so not the design's `runner@<host>/<slot>`); other characters
+/// become `-`, and the host is shortened to fit, always keeping `.<slot>` so slots stay distinct.
+pub fn identity_name(prefix: &str, host: &str, slot: u32) -> String {
+    let prefix = sanitize(prefix, "runner");
+    let suffix = format!(".{slot}");
+    let room = MAX_NAME_LEN.saturating_sub(prefix.len() + 1 + suffix.len());
+    let host: String = sanitize(host, "host").chars().take(room.max(1)).collect();
+    let name = format!("{prefix}@{host}{suffix}");
+    name.chars().take(MAX_NAME_LEN).collect()
+}
+
+/// `value` in the identity alphabet (without `@`), or `fallback` when empty.
+fn sanitize(value: &str, fallback: &str) -> String {
+    let mapped: String = value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if mapped.is_empty() {
+        fallback.to_owned()
+    } else {
+        mapped
+    }
+}
+
+/// The dispatcher: the slots' identities, the keeper and the state file.
+#[derive(Debug)]
+pub struct Dispatcher {
+    api: Arc<TowerApi>,
+    config: DispatchConfig,
+    state: Arc<StateDir>,
+    store: RunStore,
+    keeper: ClaimKeeper,
+    slots: Vec<SlotIdentity>,
+}
+
+impl Dispatcher {
+    /// Registers `runner@<host>.<slot>` for each slot (resuming it with `takeover`: the state
+    /// directory's lock proves no other runner on it is alive) and starts the keeper. Waits out an
+    /// unreachable endpoint with backoff.
+    pub async fn start(
+        api: Arc<TowerApi>,
+        config: DispatchConfig,
+        state: StateDir,
+        store: RunStore,
+    ) -> Result<Self, DispatchError> {
+        let state = Arc::new(state);
+        let host = sanitize(&config.host, "host")
+            .chars()
+            .take(MAX_NAME_LEN)
+            .collect::<String>();
+        let mut slots = Vec::new();
+        for slot in 1..=config.slots {
+            let name = identity_name(&config.name_prefix, &config.host, slot);
+            let registration = retry_transient(|| api.register_agent(&name, &host, true)).await?;
+            if !store.register_secret(registration.agent_token.expose()) {
+                tracing::warn!(slot, "agent token too short to be redacted from run files");
+            }
+            slots.push(SlotIdentity {
+                slot,
+                name: registration.name,
+                agent_token: registration.agent_token,
+            });
+        }
+        let keeper = ClaimKeeper::spawn(Arc::clone(&api), Arc::clone(&state), store.clone());
+        Ok(Self {
+            api,
+            config,
+            state,
+            store,
+            keeper,
+            slots,
+        })
+    }
+
+    pub fn identities(&self) -> &[SlotIdentity] {
+        &self.slots
+    }
+
+    pub fn identity(&self, slot: u32) -> Result<&SlotIdentity, DispatchError> {
+        self.slots
+            .iter()
+            .find(|s| s.slot == slot)
+            .ok_or(DispatchError::UnknownSlot(slot))
+    }
+
+    pub fn api(&self) -> &Arc<TowerApi> {
+        &self.api
+    }
+
+    pub fn state(&self) -> &Arc<StateDir> {
+        &self.state
+    }
+
+    pub fn store(&self) -> &RunStore {
+        &self.store
+    }
+
+    pub fn keeper(&self) -> &ClaimKeeper {
+        &self.keeper
+    }
+
+    /// Stops the keeper and releases the state directory's lock. Claims stay in the state file
+    /// for the next start's [`crate::recover`].
+    pub async fn shutdown(self) {
+        let Self { keeper, state, .. } = self;
+        keeper.shutdown().await;
+        drop(state);
+    }
+
+    /// Waits for and claims the next job for `slot`: `ready` for each repo in order, then
+    /// `claim_jobs` on the first job that can be taken, with a TTL of an hour.
+    pub async fn next_claim(&self, slot: u32) -> Result<ClaimHandle, DispatchError> {
+        let identity = self.identity(slot)?.clone();
+        let mut backoff = Backoff::new(UNREACHABLE_INITIAL, UNREACHABLE_MAX);
+        loop {
+            match self.claim_round(&identity).await {
+                Ok(Some(handle)) => return Ok(handle),
+                Ok(None) => {
+                    backoff.reset();
+                    tokio::time::sleep(IDLE_POLL).await;
+                }
+                Err(DispatchError::Mcp(err)) if err.is_transient() => {
+                    let delay = backoff.next_delay();
+                    tracing::warn!(slot, error = %err, ?delay, "dispatch backing off");
+                    tokio::time::sleep(delay).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// One pass over the repos: the first job claimed, or `None` when nothing could be.
+    async fn claim_round(
+        &self,
+        identity: &SlotIdentity,
+    ) -> Result<Option<ClaimHandle>, DispatchError> {
+        for repo in &self.config.repos {
+            let jobs = self.api.ready(repo, &identity.agent_token).await?;
+            for job in jobs {
+                if let Some(handle) = self.try_claim(identity, &job).await? {
+                    return Ok(Some(handle));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    async fn try_claim(
+        &self,
+        identity: &SlotIdentity,
+        job: &Job,
+    ) -> Result<Option<ClaimHandle>, DispatchError> {
+        let claimed = match self
+            .api
+            .claim_jobs(
+                &[job.id.as_str()],
+                CLAIM_TTL_SECS,
+                &identity.name,
+                &identity.agent_token,
+            )
+            .await
+        {
+            Ok(claimed) => claimed,
+            Err(err @ McpError::Unreachable(_)) => return Err(err.into()),
+            Err(err) => {
+                tracing::info!(job = %job.id, error = %err, "claim refused; trying the next job");
+                return Ok(None);
+            }
+        };
+        let Some(ClaimedJob {
+            job,
+            context,
+            claim_token,
+            ..
+        }) = claimed.into_iter().next()
+        else {
+            return Ok(None);
+        };
+        let Some(claim_token) = claim_token else {
+            // A claim the runner can't prove is not one it keeps.
+            tracing::warn!(job = %job.id, "claim returned no token; failing it");
+            self.api
+                .fail_job_without_token(
+                    &job.id,
+                    job.attempts,
+                    FailureKind::Other,
+                    "claim returned no token",
+                )
+                .await?;
+            return Ok(None);
+        };
+        let record = ClaimRecord {
+            job: job.id.clone(),
+            ticket_ref: job.ticket_ref.clone(),
+            slot: identity.slot,
+            attempts: job.attempts,
+            claim_token,
+            claimed_at: OffsetDateTime::now_utc(),
+        };
+        if let Err(err) = self.state.put(record.clone()) {
+            // Without the state file a restart couldn't resolve it: give it back now.
+            tracing::error!(job = %job.id, error = %err, "could not persist a claim; failing it");
+            let claim = claim_ref(&record);
+            let _ = self
+                .api
+                .fail_job(
+                    &claim,
+                    FailureKind::Other,
+                    "runner could not persist its claim",
+                )
+                .await;
+            return Err(err.into());
+        }
+        if !self.store.register_secret(record.claim_token.expose()) {
+            tracing::warn!(job = %job.id, "claim token too short to be redacted from run files");
+        }
+        let lost = self
+            .keeper
+            .hold(record, identity.agent_token.clone(), false);
+        Ok(Some(ClaimHandle {
+            job: job.id,
+            ticket_ref: job.ticket_ref,
+            slot: identity.slot,
+            attempts: job.attempts,
+            context,
+            lost,
+        }))
+    }
+
+    /// Completes or fails `job`'s claim, retrying while the endpoint is unreachable (the keeper
+    /// keeps renewing meanwhile). Once Tower answers, the claim is released and its record
+    /// removed; a refusal that isn't about the claim (a bad token) keeps the record for a
+    /// restart and returns the error.
+    pub async fn resolve(&self, job: &str, resolution: Resolution) -> Result<(), DispatchError> {
+        let gate = self.keeper.gate(job);
+        let _guard = match &gate {
+            Some(gate) => Some(gate.lock().await),
+            None => None,
+        };
+        let claim: ClaimRef = self
+            .keeper
+            .claim_ref(job)
+            .or_else(|| self.state.record(job).map(|r| claim_ref(&r)))
+            .ok_or_else(|| DispatchError::NotHeld(job.to_owned()))?;
+        let outcome = retry_transient(|| async {
+            match &resolution {
+                Resolution::Complete { result } => self.api.complete_job(&claim, result).await,
+                Resolution::Fail { kind, error } => self.api.fail_job(&claim, *kind, error).await,
+            }
+        })
+        .await;
+        match outcome {
+            Ok(_) => {
+                self.keeper.release(job);
+                self.state.remove(job)?;
+                Ok(())
+            }
+            Err(err) => {
+                self.keeper.release(job);
+                if err.is_claim_refusal() {
+                    self.state.remove(job)?;
+                }
+                Err(err.into())
+            }
+        }
+    }
+}
+
+/// Runs `call` until it succeeds or fails with a non-transient error, backing off 5 s doubling
+/// to 5 minutes in between.
+pub(crate) async fn retry_transient<T, F, Fut>(mut call: F) -> Result<T, McpError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, McpError>>,
+{
+    let mut backoff = Backoff::new(UNREACHABLE_INITIAL, UNREACHABLE_MAX);
+    loop {
+        match call().await {
+            Err(err) if err.is_transient() => {
+                let delay = backoff.next_delay();
+                tracing::warn!(error = %err, ?delay, "endpoint unavailable; retrying");
+                tokio::time::sleep(delay).await;
+            }
+            other => return other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::identity_name;
+
+    #[test]
+    fn names_use_the_tower_alphabet_and_keep_the_slot() {
+        assert_eq!(identity_name("runner", "spad", 1), "runner@spad.1");
+        assert_eq!(
+            identity_name("runner", "my host/x", 2),
+            "runner@my-host-x.2"
+        );
+        assert_eq!(identity_name("runner", "", 3), "runner@host.3");
+        let long = identity_name("runner", &"h".repeat(200), 12);
+        assert_eq!(long.len(), 64);
+        assert!(long.ends_with(".12"), "{long}");
+        assert_ne!(
+            identity_name("runner", &"h".repeat(200), 1),
+            identity_name("runner", &"h".repeat(200), 2)
+        );
+        assert!(
+            identity_name("runner", "host-ü", 1)
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._@-".contains(&b))
+        );
+    }
+}

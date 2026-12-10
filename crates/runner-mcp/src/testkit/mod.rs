@@ -79,6 +79,7 @@ struct Inner {
     calls: Vec<Call>,
     refuse_renewals: HashMap<String, String>,
     refuse_claims: HashMap<String, String>,
+    refuse_finishes: HashMap<String, String>,
     omit_token: Vec<String>,
     minted: u64,
 }
@@ -139,6 +140,14 @@ impl FakeTower {
     pub fn refuse_claims(&self, job: &str, code: &str) {
         self.lock()
             .refuse_claims
+            .insert(job.to_owned(), code.to_owned());
+    }
+
+    /// Refuse every `complete_job` and `fail_job` of `job` with Tower code `code` (not
+    /// retriable).
+    pub fn refuse_finishes(&self, job: &str, code: &str) {
+        self.lock()
+            .refuse_finishes
             .insert(job.to_owned(), code.to_owned());
     }
 
@@ -475,14 +484,22 @@ impl Inner {
     fn held(&mut self, args: &Value, allow_lapsed: bool) -> Result<&mut FakeJob, (String, bool)> {
         let id = args["job"].as_str().unwrap_or("").to_owned();
         let now = Instant::now();
-        let job = self.job_mut(&id)?;
-        if job.status != "in-progress" {
+        if self
+            .jobs
+            .iter()
+            .any(|j| j.id == id && j.status != "in-progress")
+        {
             return Err(refuse("not_claim_holder"));
         }
+        // A claim answered without its token (`omit_claim_token`) acts as one that has none.
+        let tokenless = self.omit_token.contains(&id);
+        let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) else {
+            return Err(refuse("job_not_found"));
+        };
         let Some(claim) = job.claim.as_ref() else {
             return Err(refuse("not_claim_holder"));
         };
-        if args["claimToken"].as_str() != Some(claim.token.as_str()) {
+        if !tokenless && args["claimToken"].as_str() != Some(claim.token.as_str()) {
             return Err(refuse("not_claim_holder"));
         }
         if let Some(expected) = args.get("expectedAttempts").and_then(Value::as_i64)
@@ -512,6 +529,9 @@ impl Inner {
     }
 
     fn finish(&mut self, tool: &str, args: &Value) -> ToolResult {
+        if let Some(code) = self.refuse_finishes.get(args["job"].as_str().unwrap_or("")) {
+            return Err(refuse(code));
+        }
         let kind = args.get("failureKind").and_then(Value::as_str);
         if tool == "fail_job" && kind.is_some_and(|k| !FAILURE_KINDS.contains(&k)) {
             return Err(refuse("invalid_argument"));
