@@ -154,7 +154,8 @@ impl Git {
 
     /// Runs git to completion or `timeout`. git runs in its own process group, and on timeout
     /// the whole group is killed, helpers (`git-remote-https`, ssh) included. Output is read
-    /// up to [`MAX_GIT_STDOUT`] and [`MAX_GIT_STDERR`]; once git has exited, its streams get
+    /// up to [`MAX_GIT_STDOUT`] (more is an error, never a silently cut-off result) and
+    /// [`MAX_GIT_STDERR`] (cut off); once git has exited, its streams get
     /// [`DRAIN_TIMEOUT`] to finish, so a helper that kept a pipe open can't block the runner.
     fn exec_for<I, S>(
         &self,
@@ -194,7 +195,8 @@ impl Git {
             });
             rx
         }
-        let stdout = drain(child.stdout.take(), MAX_GIT_STDOUT);
+        // One byte past the cap tells a full read from a cut-off one.
+        let stdout = drain(child.stdout.take(), MAX_GIT_STDOUT + 1);
         let stderr = drain(child.stderr.take(), MAX_GIT_STDERR);
         let deadline = Instant::now() + timeout;
         let status = loop {
@@ -224,6 +226,13 @@ impl Git {
             action,
             detail: "its output did not finish after it exited".to_owned(),
         })?;
+        // Output cut off at the cap must never pass for the whole of it.
+        if stdout.len() as u64 > MAX_GIT_STDOUT {
+            return Err(PrepareError::Git {
+                action,
+                detail: format!("its output is larger than {MAX_GIT_STDOUT} bytes"),
+            });
+        }
         Ok((status, stdout, stderr))
     }
 
@@ -644,6 +653,31 @@ pub(crate) mod tests {
         assert!(
             marker.exists(),
             "control: the filter should run without the isolation"
+        );
+    }
+
+    #[test]
+    fn output_past_the_cap_is_an_error_not_a_cut_off_result() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (seed, _) = origin_and_clone(tmp.path(), &[("a.txt", "1")]);
+        let big = vec![b'x'; usize::try_from(MAX_GIT_STDOUT).expect("size") + 10];
+        fs::write(seed.join("big"), &big).expect("write");
+        let git = Git::new(&seed);
+        let sha = git
+            .text(
+                "hash-object",
+                &[
+                    OsStr::new("hash-object"),
+                    OsStr::new("-w"),
+                    OsStr::new("big"),
+                ],
+            )
+            .expect("hash");
+        let res = git.run("cat-file", ["cat-file", "blob", sha.as_str()]);
+        assert!(
+            matches!(&res, Err(PrepareError::Git { detail, .. }) if detail.contains("larger")),
+            "{:?}",
+            res.map(|v| v.len())
         );
     }
 

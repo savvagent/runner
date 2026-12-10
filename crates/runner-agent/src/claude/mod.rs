@@ -53,7 +53,6 @@ use time::OffsetDateTime;
 use crate::adapter::{AdapterInfo, AgentAdapter, AgentError, AgentRun, ApiKey, RunRequest};
 use crate::event::AgentEvent;
 use crate::launch::{LaunchSpec, LaunchedProcess, Launcher};
-pub use crate::model_proxy::MODEL_HOST;
 use crate::model_proxy::ModelProxy;
 
 /// The adapter's id.

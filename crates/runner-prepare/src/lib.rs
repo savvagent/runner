@@ -34,4 +34,7 @@ pub use junit::{
     parse_junit, read_junit,
 };
 pub use prepare::{PrepareRequest, Prepared, discard, prepare, run_bootstrap};
-pub use scan::{MAX_SCAN_OBJECT_BYTES, MAX_SCAN_OBJECTS, ObjectKind, SecretFinding, scan_push};
+pub use scan::{
+    MAX_SCAN_OBJECT_BYTES, MAX_SCAN_OBJECTS, MAX_SCAN_TOTAL_BYTES, ObjectKind, SCAN_DEADLINE,
+    SecretFinding, scan_push,
+};

@@ -214,10 +214,15 @@ the flags against `claude --help` and re-recording the fixtures in
 The model API key never enters the sandbox. Each run starts a model endpoint in the runner
 (`model_proxy`), reached inside the sandbox on `127.0.0.1:3129` through `ANTHROPIC_BASE_URL`.
 The agent's `ANTHROPIC_API_KEY` is a random per-run token that only that endpoint accepts. The
-endpoint checks the token, allows one `GET` or `POST` under `/v1/` per connection with strict
-HTTP framing, swaps the token for the real key and forwards to `api.anthropic.com` over TLS. The
-model API is not on the sandbox's egress allowlist. The key and the token are both redacted from
-the transcript. A dedicated key with a spend cap is still the right choice for unattended runs.
+endpoint checks the token and forwards one request per connection, with strict HTTP framing,
+to `api.anthropic.com` over TLS with the real key in place of the token. It forwards only the
+model calls Claude Code makes (`POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET
+/v1/models`), refuses bodies that ask the API to reach further (MCP servers, server tools such as
+web fetch, uploaded files) and drops unknown `anthropic-beta` flags, so code in the sandbox that
+reads the token can't use the key to get past the egress allowlist or read other data under the
+key. The model API is not on the sandbox's egress allowlist. The key and the token are both redacted from
+the transcript. The proxy doesn't meter spend (`--max-budget-usd` binds Claude Code, not other
+processes in the sandbox), so use a dedicated key with a spend cap for unattended runs.
 `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is left off; the adapter's module docs say why.
 
 The live smoke tests (`crates/runner-agent/tests/live.rs`) run a real `claude` in the sandbox.

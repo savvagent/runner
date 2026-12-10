@@ -13,11 +13,13 @@
 //! user can't reach it directly; the helper reaches it because it runs as namespace root, which is
 //! the runner's uid on the host.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -39,6 +41,37 @@ const MAX_DENIALS: usize = 100;
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
+/// Live connections by id: a clone of each stream, shut down when the proxy is dropped.
+type Open = Arc<Mutex<HashMap<u64, UnixStream>>>;
+
+/// A connection's entry in [`Open`], removed when the connection's thread ends.
+struct Tracked {
+    open: Open,
+    id: u64,
+}
+
+impl Tracked {
+    fn new(open: &Open, conn: &UnixStream) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        if let (Ok(clone), Ok(mut map)) = (conn.try_clone(), open.lock()) {
+            map.insert(id, clone);
+        }
+        Self {
+            open: Arc::clone(open),
+            id,
+        }
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.open.lock() {
+            map.remove(&self.id);
+        }
+    }
+}
+
 /// A running proxy. Dropping it stops accepting and removes its directory.
 pub(crate) struct EgressProxy {
     dir: PathBuf,
@@ -47,6 +80,8 @@ pub(crate) struct EgressProxy {
     stop: Arc<AtomicBool>,
     denials: Arc<Mutex<Vec<String>>>,
     threads: Vec<JoinHandle<()>>,
+    /// The connections being served, so dropping the proxy can cut them off.
+    open: Open,
     /// Held, never accepted, for as long as the command may run.
     _lifeline: UnixListener,
 }
@@ -109,18 +144,15 @@ impl EgressProxy {
             stop: Arc::new(AtomicBool::new(false)),
             denials: Arc::new(Mutex::new(Vec::new())),
             threads: Vec::new(),
+            open: Arc::new(Mutex::new(HashMap::new())),
             _lifeline: lifeline,
         };
-        // One connection cap for the whole command, egress and services together.
-        let active = Arc::new(AtomicUsize::new(0));
+        // Each socket has its own connection cap, so idle egress tunnels can't crowd out a
+        // service (the model endpoint) or the other way round.
         let egress = {
-            let (stop, denials, active) = (
-                Arc::clone(&proxy.stop),
-                Arc::clone(&proxy.denials),
-                Arc::clone(&active),
-            );
+            let (stop, denials) = (Arc::clone(&proxy.stop), Arc::clone(&proxy.denials));
             let allow = Arc::new(allow);
-            accept_loop(listener, Arc::clone(&stop), active, move |conn| {
+            accept_loop(listener, stop, Arc::clone(&proxy.open), move |conn| {
                 let _ = handle(conn, &allow, &denials);
             })
         };
@@ -131,7 +163,7 @@ impl EgressProxy {
             let t = accept_loop(
                 listener,
                 Arc::clone(&proxy.stop),
-                Arc::clone(&active),
+                Arc::clone(&proxy.open),
                 move |conn| svc.serve(conn),
             )?;
             proxy.threads.push(t);
@@ -152,26 +184,34 @@ impl Drop for EgressProxy {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         // Wake each blocking accept so its loop sees the flag, and wait for the loops to end
-        // before their sockets are removed. (Connections already handed to a thread run on.)
+        // before their sockets are removed.
         for socket in &self.sockets {
             let _ = UnixStream::connect(socket);
         }
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+        // Then cut off the connections still being served: their threads see EOF or a failed
+        // write and end, instead of serving a sandbox that is gone.
+        if let Ok(mut open) = self.open.lock() {
+            for (_, conn) in open.drain() {
+                let _ = conn.shutdown(std::net::Shutdown::Both);
+            }
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
 /// Accept connections on `listener` until `stop`, giving each its own thread running `handle`,
-/// within the command's connection cap.
+/// within this socket's connection cap, and tracking each in `open`.
 fn accept_loop(
     listener: UnixListener,
     stop: Arc<AtomicBool>,
-    active: Arc<AtomicUsize>,
+    open: Open,
     handle: impl Fn(UnixStream) + Send + Sync + 'static,
 ) -> Result<JoinHandle<()>> {
     let handle = Arc::new(handle);
+    let active = Arc::new(AtomicUsize::new(0));
     thread::Builder::new()
         .name("sandbox-proxy".into())
         .spawn(move || {
@@ -189,11 +229,13 @@ fn accept_loop(
                     continue;
                 };
                 let handle = Arc::clone(&handle);
+                let tracked = Tracked::new(&open, &conn);
                 // If the thread can't start, the closure (and with it the slot) is dropped.
                 let _ = thread::Builder::new()
                     .name("sandbox-proxy-conn".into())
                     .spawn(move || {
                         let _slot = slot;
+                        let _tracked = tracked;
                         handle(conn);
                     });
             }
@@ -482,6 +524,34 @@ mod tests {
         let dir = proxy.dir().to_path_buf();
         drop(proxy);
         assert!(!dir.exists());
+    }
+
+    /// Reads until EOF, then reports that it ended.
+    struct Waiter(Mutex<std::sync::mpsc::Sender<()>>);
+    impl LoopbackService for Waiter {
+        fn serve(&self, mut conn: UnixStream) {
+            let mut sink = Vec::new();
+            let _ = conn.read_to_end(&mut sink);
+            if let Ok(tx) = self.0.lock() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    #[test]
+    fn dropping_the_proxy_cuts_off_connections_being_served() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let svc: Arc<dyn LoopbackService> = Arc::new(Waiter(Mutex::new(tx)));
+        let proxy =
+            EgressProxy::start(tmp.path(), EgressAllowlist::new(), &[(4000, svc)]).expect("start");
+        // The client stays open: only the proxy's drop can end the service's read.
+        let _client = UnixStream::connect(proxy.dir().join("svc-4000.sock")).expect("connect");
+        thread::sleep(Duration::from_millis(100));
+        assert!(rx.try_recv().is_err(), "still being served");
+        drop(proxy);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the service's connection ended with the proxy");
     }
 
     #[test]

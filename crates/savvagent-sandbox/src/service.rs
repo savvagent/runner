@@ -10,11 +10,16 @@ use std::os::unix::net::UnixStream;
 
 /// A handler for connections a sandboxed command opens to a loopback port.
 ///
-/// `serve` runs on its own thread, once per connection, and owns the stream; the bytes on it come
-/// from sandboxed code and are untrusted. The number of connections served at once is capped per
-/// command (the cap the egress proxy uses), and a service should bound how long it waits on the
-/// stream, so that a stalled client can't hold a thread forever.
+/// The number of connections served at once is capped per service socket (the egress proxy has
+/// its own cap), so a stalled client can hold at most its share of threads.
 pub trait LoopbackService: Send + Sync + 'static {
+    /// Serve one connection. It runs on its own thread and owns the stream. The bytes on it come
+    /// from sandboxed code and are untrusted. It should:
+    /// - bound how long it waits on the stream;
+    /// - end when the peer closes, or when a read or write fails. When the sandboxed command's
+    ///   proxy is dropped, the stream is shut down under it, so a service still serving a
+    ///   finished command stops at its next read or write;
+    /// - never panic while it holds a secret, and never write one to the stream.
     fn serve(&self, conn: UnixStream);
 }
 

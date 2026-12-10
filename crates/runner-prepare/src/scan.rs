@@ -19,10 +19,16 @@
 //!    or too many objects to scan, a git failure), means "do not push": hand the job to a human
 //!    with the findings, which name the object and kind of secret, never the secret itself.
 //!
-//! Token shapes match anywhere in raw objects, so a file that holds a sample key (a test of a
-//! redactor, say) is a finding too; that is for the human to judge.
+//! Nothing may run in the sandbox between the scan and the push: the slot can write the worktree's
+//! object store, and the push must send what was scanned.
+//!
+//! Matching is on raw bytes only: a secret that is encoded (base64, say), split or compressed
+//! inside a file passes, so an empty result means "no known secret in plain sight", not "no
+//! secret". Token shapes match anywhere in raw objects, so a file that holds a sample key (a test
+//! of a redactor, say) is a finding too; that is for the human to judge.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use savvagent_run_store::redact::SecretKind;
 
@@ -33,8 +39,16 @@ use crate::git::Git;
 pub const MAX_SCAN_OBJECTS: usize = 100_000;
 /// The largest object one scan reads; a larger one fails the scan.
 pub const MAX_SCAN_OBJECT_BYTES: u64 = 8 << 20;
-/// Objects are read in batches of at most this many bytes of content.
+/// The most object content one scan reads in all; past it the scan fails.
+pub const MAX_SCAN_TOTAL_BYTES: u64 = 512 << 20;
+/// How long one scan may take in all; past it the scan fails.
+pub const SCAN_DEADLINE: Duration = Duration::from_secs(10 * 60);
+/// Objects are read in batches of at most this many bytes of output (content plus each object's
+/// header line), well inside what one git call may print.
 const BATCH_BYTES: u64 = 8 << 20;
+/// Room for one object's `--batch` header line and trailing newline (a SHA-256 header is about 85
+/// bytes).
+const BATCH_HEADER_BYTES: u64 = 128;
 /// The longest path kept in a finding.
 const MAX_PATH_CHARS: usize = 300;
 
@@ -75,10 +89,33 @@ fn is_full_sha(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Unicode format characters that can reorder or hide text a human reads: bidi controls,
+/// zero-width characters, the soft hyphen and the byte-order mark.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
 fn printable(path: &str) -> String {
     path.chars()
         .take(MAX_PATH_CHARS)
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| {
+            if c.is_control() || is_format_char(c) {
+                '?'
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -98,7 +135,15 @@ pub fn scan_push(
     exclude: &[&str],
     find: &dyn Fn(&[u8]) -> Option<SecretKind>,
 ) -> Result<Vec<SecretFinding>, PrepareError> {
+    let started = Instant::now();
     let git = Git::new(repo);
+    // A shallow repository hides history from rev-list the way grafts would.
+    let shallow = git.run("rev-parse", ["rev-parse", "--is-shallow-repository"])?;
+    if String::from_utf8_lossy(&shallow).trim() != "false" {
+        return Err(scan_error(
+            "the repository is shallow, so its history can't be listed",
+        ));
+    }
     for sha in std::iter::once(&head).chain(exclude) {
         if !is_full_sha(sha) {
             return Err(PrepareError::invalid(
@@ -141,8 +186,22 @@ pub fn scan_push(
         input.into_bytes(),
     )?;
     let check = String::from_utf8_lossy(&check);
+    // One line per object asked for, no more and no fewer: zip alone would drop the tail.
+    let lines: Vec<&str> = check
+        .strip_suffix('\n')
+        .unwrap_or(&check)
+        .split('\n')
+        .collect();
+    if lines.len() != objects.len() {
+        return Err(scan_error(format!(
+            "git described {} objects of the {} asked for",
+            lines.len(),
+            objects.len()
+        )));
+    }
     let mut sized = Vec::with_capacity(objects.len());
-    for ((sha, path), line) in objects.into_iter().zip(check.lines()) {
+    let mut total: u64 = 0;
+    for ((sha, path), line) in objects.into_iter().zip(lines) {
         let mut f = line.split(' ');
         let (Some(got), Some(kind), Some(size), None) = (f.next(), f.next(), f.next(), f.next())
         else {
@@ -158,16 +217,30 @@ pub fn scan_push(
                 "object {sha} is {size} bytes, more than the {MAX_SCAN_OBJECT_BYTES} a scan reads"
             )));
         }
+        total = total.saturating_add(size);
+        if total > MAX_SCAN_TOTAL_BYTES {
+            return Err(scan_error(format!(
+                "more than {MAX_SCAN_TOTAL_BYTES} bytes of objects to push, more than a scan reads"
+            )));
+        }
         sized.push((sha, path, kind, size));
     }
 
     let mut findings = Vec::new();
     let mut start = 0;
     while start < sized.len() {
+        if started.elapsed() > SCAN_DEADLINE {
+            return Err(scan_error(format!(
+                "the scan took longer than {} s",
+                SCAN_DEADLINE.as_secs()
+            )));
+        }
         let mut end = start;
         let mut bytes = 0;
-        while end < sized.len() && (end == start || bytes + sized[end].3 <= BATCH_BYTES) {
-            bytes += sized[end].3;
+        while end < sized.len()
+            && (end == start || bytes + sized[end].3 + BATCH_HEADER_BYTES <= BATCH_BYTES)
+        {
+            bytes += sized[end].3 + BATCH_HEADER_BYTES;
             end += 1;
         }
         let batch = &sized[start..end];
@@ -201,6 +274,12 @@ pub fn scan_push(
             rest = rest.get(nl + 2 + len..).unwrap_or_default();
         }
         start = end;
+    }
+    if started.elapsed() > SCAN_DEADLINE {
+        return Err(scan_error(format!(
+            "the scan took longer than {} s",
+            SCAN_DEADLINE.as_secs()
+        )));
     }
     Ok(findings)
 }
@@ -367,6 +446,23 @@ mod tests {
         sh_git(&seed, &["replace", leak.trim(), clean.trim()]);
         let found = scan(&seed, &base).expect("scan");
         assert_eq!(found.len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn a_shallow_repository_is_refused() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (seed, _) = origin_and_clone(tmp.path(), &[("a.txt", "1")]);
+        let base = head(&seed);
+        commit(&seed, "leak.txt", REGISTERED, "oops");
+        commit(&seed, "b.txt", "2", "next");
+        // Cut history at HEAD: rev-list would no longer reach the leaking commit.
+        fs::write(seed.join(".git/shallow"), format!("{}\n", head(&seed))).expect("shallow");
+        assert!(scan(&seed, &base).is_err());
+    }
+
+    #[test]
+    fn paths_are_made_printable() {
+        assert_eq!(printable("a\u{202E}b\u{200B}c\nd"), "a?b?c?d");
     }
 
     #[test]
