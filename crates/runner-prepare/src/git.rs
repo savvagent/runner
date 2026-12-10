@@ -74,6 +74,10 @@ impl Git {
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_LFS_SKIP_SMUDGE", "1")
             .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+            // Objects are what they are: a replace ref or a grafts file must not make git show
+            // the runner (the pre-push scan, say) a different object than a push sends.
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_GRAFT_FILE", "/dev/null")
             .args([
                 "-c",
                 "core.hooksPath=/dev/null",
@@ -93,7 +97,7 @@ impl Git {
     }
 
     /// Runs git with `args` and [`GIT_TIMEOUT`].
-    fn run<I, S>(&self, action: &'static str, args: I) -> Result<Vec<u8>, PrepareError>
+    pub(crate) fn run<I, S>(&self, action: &'static str, args: I) -> Result<Vec<u8>, PrepareError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
@@ -113,7 +117,35 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let (status, stdout, stderr) = self.exec_for(action, args, timeout)?;
+        self.run_input(action, args, timeout, None)
+    }
+
+    /// Runs git with `args` and [`GIT_TIMEOUT`], writing `input` to its stdin.
+    pub(crate) fn run_with_input<I, S>(
+        &self,
+        action: &'static str,
+        args: I,
+        input: Vec<u8>,
+    ) -> Result<Vec<u8>, PrepareError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.run_input(action, args, GIT_TIMEOUT, Some(input))
+    }
+
+    fn run_input<I, S>(
+        &self,
+        action: &'static str,
+        args: I,
+        timeout: Duration,
+        input: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, PrepareError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let (status, stdout, stderr) = self.exec_for(action, args, timeout, input)?;
         if status.success() {
             return Ok(stdout);
         }
@@ -129,17 +161,28 @@ impl Git {
         action: &'static str,
         args: I,
         timeout: Duration,
+        input: Option<Vec<u8>>,
     ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), PrepareError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut child = self
-            .command()
+        let mut cmd = self.command();
+        if input.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
+        let mut child = cmd
             .args(args)
             .process_group(0)
             .spawn()
             .map_err(|e| PrepareError::io(format!("start git {action}"), e))?;
+        // Written from its own thread, so a large input can't block on a git that is busy
+        // writing output nobody reads yet; dropping the pipe at the end gives git its EOF.
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            std::thread::spawn(move || {
+                let _ = std::io::Write::write_all(&mut stdin, &input);
+            });
+        }
         fn drain(stream: Option<impl Read + Send + 'static>, max: u64) -> mpsc::Receiver<Vec<u8>> {
             let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
@@ -351,6 +394,7 @@ impl Git {
                 &refname,
             ],
             GIT_TIMEOUT,
+            None,
         )?;
         match status.code() {
             Some(0) => Ok(true),
@@ -622,6 +666,8 @@ pub(crate) mod tests {
             ("GIT_TERMINAL_PROMPT", "0"),
             ("GIT_LFS_SKIP_SMUDGE", "1"),
             ("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"),
+            ("GIT_NO_REPLACE_OBJECTS", "1"),
+            ("GIT_GRAFT_FILE", "/dev/null"),
         ] {
             assert!(
                 envs.contains(&(name.to_owned(), Some(value.to_owned()))),
@@ -635,6 +681,8 @@ pub(crate) mod tests {
             "GIT_TERMINAL_PROMPT",
             "GIT_LFS_SKIP_SMUDGE",
             "GIT_SSH_COMMAND",
+            "GIT_NO_REPLACE_OBJECTS",
+            "GIT_GRAFT_FILE",
         ];
         assert!(
             envs.iter()
