@@ -67,7 +67,9 @@ pub(crate) fn run(
         program: program.clone(),
         source,
     })?;
-    let writer = stdin.map(|bytes| {
+    // The writer is never joined: a grandchild holding the pipe open must not hang the runner.
+    // It ends when the pipe's last reader goes, which the group kill below ensures.
+    if let Some(bytes) = stdin {
         let mut pipe = child.stdin.take();
         let bytes = bytes.to_vec();
         std::thread::spawn(move || {
@@ -76,38 +78,35 @@ pub(crate) fn run(
                 // of ours, its exit status says what happened.
                 let _ = pipe.write_all(&bytes);
             }
-        })
-    });
+        });
+    }
     let out = drain(child.stdout.take());
     let err = drain(child.stderr.take());
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() >= deadline => {
-                kill_group(&child);
-                let _ = child.wait();
-                return Err(ProcError::TimedOut { program, timeout });
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(source) => {
-                kill_group(&child);
-                let _ = child.wait();
-                return Err(ProcError::Io { program, source });
-            }
-        }
-    };
-    if let Some(writer) = writer {
-        let _ = writer.join();
+    let waited = wait_unreaped(&child, Instant::now() + timeout);
+    // Whatever the program left running in its group (a credential helper, an ssh master)
+    // goes with it, so it can't hold the output pipes open; only then is the program reaped.
+    kill_group(&child);
+    let status = child.wait();
+    match waited {
+        Ok(()) => {}
+        Err(None) => return Err(ProcError::TimedOut { program, timeout }),
+        Err(Some(source)) => return Err(ProcError::Io { program, source }),
     }
-    let collect = |rx: mpsc::Receiver<std::io::Result<Vec<u8>>>| {
-        rx.recv_timeout(DRAIN_TIMEOUT)
-            .unwrap_or_else(|_| Ok(Vec::new()))
-            .map_err(|source| ProcError::Io {
+    let status = status.map_err(|source| ProcError::Io {
+        program: program.clone(),
+        source,
+    })?;
+    let collect =
+        |rx: mpsc::Receiver<std::io::Result<Vec<u8>>>| match rx.recv_timeout(DRAIN_TIMEOUT) {
+            Ok(result) => result.map_err(|source| ProcError::Io {
                 program: program.clone(),
                 source,
-            })
-    };
+            }),
+            Err(_) => Err(ProcError::Io {
+                program: program.clone(),
+                source: std::io::Error::other("its output did not end after it exited"),
+            }),
+        };
     let stdout = collect(out)?;
     let stderr = collect(err)?;
     Ok(Output {
@@ -115,6 +114,23 @@ pub(crate) fn run(
         stdout,
         stderr,
     })
+}
+
+/// Waits for the program to exit without reaping it (`WNOWAIT`), so its process group id stays
+/// its own until the caller has killed the group. `Err(None)` at the deadline.
+fn wait_unreaped(child: &Child, deadline: Instant) -> Result<(), Option<std::io::Error>> {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    let pid = Pid::from_child(child);
+    loop {
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        match waitid(WaitId::Pid(pid), options) {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) if Instant::now() >= deadline => return Err(None),
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(err) => return Err(Some(err.into())),
+        }
+    }
 }
 
 /// Reads a stream to the end on its own thread, keeping at most [`MAX_OUTPUT`] bytes and
@@ -182,6 +198,27 @@ mod tests {
         cmd.arg("30");
         let started = Instant::now();
         let err = run(cmd, None, Duration::from_millis(200)).expect_err("times out");
+        assert!(matches!(err, ProcError::TimedOut { .. }), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_grandchild_holding_the_pipes_is_killed_with_the_program() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & echo started"]);
+        let started = Instant::now();
+        let out = run(cmd, Some(&[b'x'; 200_000]), Duration::from_secs(20)).expect("runs");
+        assert!(out.success());
+        assert_eq!(out.stdout, b"started\n");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_grandchild_past_the_timeout_is_killed_too() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & wait"]);
+        let started = Instant::now();
+        let err = run(cmd, None, Duration::from_millis(300)).expect_err("times out");
         assert!(matches!(err, ProcError::TimedOut { .. }), "{err}");
         assert!(started.elapsed() < Duration::from_secs(10));
     }

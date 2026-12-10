@@ -41,6 +41,13 @@ pub struct DeliveryRecord {
     pub head_moved_noted: bool,
     /// Whether the watcher has noted that it cannot read the PR.
     pub unreadable_noted: bool,
+    /// Whether the watcher has noted that `merge = auto` could not merge the PR.
+    #[serde(default)]
+    pub merge_failed_noted: bool,
+    /// Set while a `file_issue` for `follow_ups[follow_ups_filed]` may have reached Tracker
+    /// without being recorded, so a restart treats a duplicate answer as the runner's own.
+    #[serde(default)]
+    pub follow_up_in_flight: bool,
     /// The merge commit, once the PR is merged.
     pub merge_sha: Option<String>,
     /// How many `merge_sha` pieces (one per check) were sent.
@@ -64,6 +71,8 @@ impl DeliveryRecord {
             review_noted: false,
             head_moved_noted: false,
             unreadable_noted: false,
+            merge_failed_noted: false,
+            follow_up_in_flight: false,
             merge_sha: None,
             merge_evidence_sent: 0,
         }

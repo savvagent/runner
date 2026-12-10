@@ -31,6 +31,8 @@ pub async fn send_delivery(
     let api = dispatcher.api();
     let key = record.key.clone();
 
+    // A crash between a call and the save after it sends that one piece again on restart: a
+    // repeated evidence note or escalation, never a missing one.
     while record.evidence_sent < record.evidence.len() {
         let claim = dispatcher
             .claim(job)
@@ -43,16 +45,21 @@ pub async fn send_delivery(
 
     let prefixes = Prefixes::from_config(config);
     while record.follow_ups_filed < record.follow_ups.len() {
+        // Filed before a crash, the retry is answered "duplicate": still the runner's to hold.
+        let resumed = record.follow_up_in_flight;
+        record.follow_up_in_flight = true;
+        record.save(run)?;
         let issue = &record.follow_ups[record.follow_ups_filed];
         let answer = api.file_issue(issue).await?;
         let filed = &answer["filed"];
-        let created = filed["result"].as_str() == Some("created");
+        let ours = filed["result"].as_str() == Some("created") || resumed;
         let new_key = filed["issue"]["key"].as_str().filter(|k| is_issue_key(k));
-        if let (true, Some(new_key)) = (created, new_key) {
+        if let (true, Some(new_key)) = (ours, new_key) {
             api.escalate_issue(&triage_escalation(new_key, &key, &prefixes))
                 .await?;
         }
         record.follow_ups_filed += 1;
+        record.follow_up_in_flight = false;
         record.save(run)?;
     }
 

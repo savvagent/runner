@@ -441,8 +441,8 @@ impl Dispatcher {
     /// the claim's gate like [`Dispatcher::resolve`]. When the server took it (`await_deploy`
     /// moved the job, or `close_issue` closed the issue), or refused because the claim is no
     /// longer ours, the claim is released and its record removed: nothing renews it after this.
-    /// `await_deploy` answering anything but moved is returned as a protocol error, and the
-    /// claim stays held.
+    /// `await_deploy` answering anything but moved (or already finished) is returned as a
+    /// protocol error, and the claim stays held.
     pub async fn hand_off(&self, job: &str, key: &str, how: HandOff) -> Result<(), DispatchError> {
         if self.claim(job).is_none() {
             return Err(DispatchError::NotHeld(job.to_owned()));
@@ -459,7 +459,8 @@ impl Dispatcher {
             let result = match how {
                 HandOff::AwaitDeploy => {
                     match self.api.await_deploy(key, &claim.claim_token).await? {
-                        AwaitDeploy::Moved => Ok(()),
+                        // Already finished: an earlier hand-off (or a close) got there first.
+                        AwaitDeploy::Moved | AwaitDeploy::AlreadyFinished(_) => Ok(()),
                         other => Err(McpError::Protocol(format!(
                             "await_deploy did not move job {job}: {other:?}"
                         ))),

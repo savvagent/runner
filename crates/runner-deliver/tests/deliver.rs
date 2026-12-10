@@ -86,7 +86,7 @@ impl Job {
             pusher: &pusher,
             forge: self.forge.as_ref(),
             gate: &mut self.gate,
-            now: T0,
+            now: &|| T0,
         };
         deliver(&mut cx, delivery).expect("deliver runs")
     }
@@ -133,7 +133,7 @@ fn a_green_delivery_pushes_the_commit_opens_the_pr_and_enters_review() {
     assert_eq!(pr.base, "main");
     assert!(pr.body.starts_with("Refs RUN-9\n"), "{}", pr.body);
     assert!(pr.body.contains("Made widgets work."), "{}", pr.body);
-    assert!(pr.body.contains("| AC-1 |"), "{}", pr.body);
+    assert!(pr.body.contains("| `AC-1` |"), "{}", pr.body);
     // Untrusted text can't close, link or mention anything.
     assert!(!pr.body.contains("#4"), "{}", pr.body);
     assert!(!pr.body.contains("@alice"), "{}", pr.body);
@@ -305,4 +305,63 @@ fn a_commit_not_made_by_the_runner_is_not_pushed() {
     );
     assert_eq!(j.repos.remote_head(), None);
     drop(j.store_dir);
+}
+
+#[test]
+fn a_branch_already_on_the_remote_is_not_overwritten_on_the_first_push() {
+    let mut j = job("");
+    // A branch of that name is already on the remote (an earlier delivery, say).
+    git(
+        &j.repos.clone,
+        &["push", "-q", "origin", &format!("main:refs/heads/{BRANCH}")],
+    );
+    let commit = j.repos.commit_as_runner("widgets.rs", "x\n");
+    let step = j.deliver(&delivery(&commit, "s"));
+    assert!(
+        matches!(&step, DeliverStep::Fail { kind: FailureKind::ToolError, note } if note.contains("must be removed first")),
+        "{step:?}"
+    );
+    assert_eq!(
+        j.repos.remote_head().as_deref(),
+        Some(j.repos.base.as_str())
+    );
+}
+
+#[test]
+fn a_push_that_landed_before_a_crash_is_not_pushed_twice() {
+    let mut j = job("");
+    let commit = j.repos.commit_as_runner("widgets.rs", "x\n");
+    // The push landed, but the runner stopped before recording it.
+    git(
+        &j.repos.clone,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{commit}:refs/heads/{BRANCH}"),
+        ],
+    );
+    j.gate.exits.push_back(0);
+    let step = j.deliver(&delivery(&commit, "s"));
+    assert!(matches!(step, DeliverStep::InReview(_)), "{step:?}");
+    assert_eq!(j.repos.remote_head().as_deref(), Some(commit.as_str()));
+}
+
+#[test]
+fn an_open_pr_for_the_branch_is_adopted_not_duplicated() {
+    let mut j = job("");
+    *j.forge.existing.lock().unwrap() = Some(savvagent_runner_deliver::PrRef {
+        number: 7,
+        url: PR_URL.to_owned(),
+    });
+    let commit = j.repos.commit_as_runner("widgets.rs", "x\n");
+    j.gate.exits.push_back(0);
+    let step = j.deliver(&delivery(&commit, "s"));
+    let DeliverStep::InReview(record) = step else {
+        panic!("{step:?}");
+    };
+    assert_eq!(record.pr.map(|p| p.number), Some(7));
+    let log = j.forge.log.lock().unwrap();
+    assert!(log.opened.is_empty());
+    assert_eq!(log.bodies.len(), 1);
 }

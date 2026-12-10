@@ -99,7 +99,11 @@ pub struct BodyParts<'a> {
 pub fn pr_body(run: &Run, parts: &BodyParts<'_>) -> String {
     let mut table = String::from("| Check | How the runner proved it |\n|---|---|\n");
     for (id, proof) in parts.checks {
-        table.push_str(&format!("| {id} | {} |\n", describe_proof(run, proof)));
+        table.push_str(&format!(
+            "| {} | {} |\n",
+            cell(run, id),
+            describe_proof(run, proof)
+        ));
     }
     let tail = format!(
         "\n## Evidence\n\n{table}\nCommit `{}`. The runner runs `gate.full` on this commit after \

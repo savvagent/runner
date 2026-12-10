@@ -30,7 +30,7 @@ impl FullGateRun {
 }
 
 /// Runs `gate.full`. The tree has been handed to the slot.
-pub trait FullGate {
+pub trait FullGate: Send {
     fn run(&mut self, root: &Path, config: &RunnerConfig) -> Result<FullGateRun, DeliverError>;
 }
 

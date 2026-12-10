@@ -46,7 +46,7 @@ pub enum PushError {
 }
 
 /// The git operations delivery needs, behind a trait so deliver can be tested without a forge.
-pub trait Pusher {
+pub trait Pusher: Send + Sync {
     /// Pushes as [`PushRequest`] says. A refused push whose remote branch already holds `sha`
     /// (an earlier push the runner did not get to record) counts as pushed.
     fn push(&self, req: &PushRequest<'_>) -> Result<(), PushError>;

@@ -318,3 +318,54 @@ async fn a_claim_lost_in_review_ends_the_watch_failed() {
     assert!(w.fake.calls_named("record_evidence").is_empty());
     assert!(w.fake.calls_named("await_deploy").is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_after_a_closed_pr_still_fails_the_job() {
+    let w = in_review("", Vec::new()).await;
+    // The phase was written before a crash; `fail_job` was not sent.
+    w.run.set_phase(Phase::Failed, T0).unwrap();
+    w.forge.answer(Ok(PrStatus {
+        state: PrState::Closed,
+        head_sha: GATED.to_owned(),
+    }));
+    assert_eq!(w.watch().await, WatchEnd::Closed);
+    assert_eq!(
+        w.fake.failure_of("job-9"),
+        Some(("OTHER".to_owned(), "PR closed by reviewer".to_owned()))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_after_the_merge_was_seen_finishes_it_without_polling() {
+    let w = in_review("", Vec::new()).await;
+    let mut record = DeliveryRecord::load(&w.run).unwrap().unwrap();
+    record.merge_sha = Some(MERGE.to_owned());
+    record.merge_evidence_sent = 1;
+    record.save(&w.run).unwrap();
+    assert!(matches!(w.watch().await, WatchEnd::Merged { .. }));
+    assert!(w.forge.log.lock().unwrap().status_calls.is_empty());
+    let evidence = w.fake.calls_named("record_evidence");
+    assert_eq!(evidence.len(), 1, "only the piece not yet sent");
+    assert_eq!(evidence[0].args["evidence"]["check"], "AC-2");
+    assert_eq!(w.fake.calls_named("await_deploy").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_filed_before_a_crash_is_still_held_for_triage() {
+    let w = in_review("", vec![follow_up("Tidy widgets")]).await;
+    let mut record = DeliveryRecord::load(&w.run).unwrap().unwrap();
+    record.evidence_sent = record.evidence.len();
+    record.follow_up_in_flight = true;
+    record.save(&w.run).unwrap();
+    // Tracker already has it: the retry is answered as a duplicate.
+    w.fake.duplicate_title("Tidy widgets");
+    send_delivery(&w.d, "job-9", &w.run, &w.config)
+        .await
+        .unwrap();
+    let escalations = w.fake.calls_named("escalate_issue");
+    assert_eq!(escalations.len(), 1);
+    assert_eq!(escalations[0].args["key"], "RUN-900");
+    let record = DeliveryRecord::load(&w.run).unwrap().unwrap();
+    assert!(!record.follow_up_in_flight);
+    assert_eq!(record.follow_ups_filed, 1);
+}

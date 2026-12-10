@@ -103,8 +103,11 @@ pub async fn watch_pr(
                     .await;
             }
             PrState::Closed => {
-                run.set_phase(Phase::Failed, now())?;
-                dispatcher
+                // Terminal already: a restart after the phase was written, before `fail_job`.
+                if !run.summary()?.current.is_terminal() {
+                    run.set_phase(Phase::Failed, now())?;
+                }
+                let failed = dispatcher
                     .resolve(
                         job,
                         Resolution::Fail {
@@ -112,8 +115,13 @@ pub async fn watch_pr(
                             error: CLOSED_UNMERGED.to_owned(),
                         },
                     )
-                    .await?;
-                return Ok(WatchEnd::Closed);
+                    .await;
+                return match failed {
+                    Ok(()) => Ok(WatchEnd::Closed),
+                    Err(DispatchError::NotHeld(_)) => Ok(WatchEnd::Lost),
+                    Err(DispatchError::Mcp(err)) if err.is_claim_refusal() => Ok(WatchEnd::Lost),
+                    Err(err) => Err(err.into()),
+                };
             }
             PrState::Open => {
                 if status.head_sha != gated {
@@ -134,6 +142,20 @@ pub async fn watch_pr(
                     let head = gated.clone();
                     if let Err(err) = blocking(&forge, move |f| f.merge(pr.number, &head)).await {
                         tracing::warn!(job, error = %run.redact_text(&err.to_string()), "cannot merge the PR");
+                        if !record.merge_failed_noted {
+                            api.add_issue_note(
+                                &record.key,
+                                &format!(
+                                    "runner: cannot merge {} (merge = auto); it will try again \
+                                     each check: {}",
+                                    pr.url,
+                                    one_line(&outbound(run, &err.to_string()))
+                                ),
+                            )
+                            .await?;
+                            record.merge_failed_noted = true;
+                            record.save(run)?;
+                        }
                     }
                 }
             }
@@ -152,6 +174,7 @@ async fn finish_merge(
     now: &impl Fn() -> OffsetDateTime,
 ) -> Result<WatchEnd, DeliverError> {
     let url = record.pr.as_ref().map(|pr| pr.url.clone());
+    // One `merge_sha` per acceptance check; an issue with no checks has nothing to prove.
     while record.merge_evidence_sent < record.evidence.len() {
         let claim = dispatcher
             .claim(job)
@@ -181,7 +204,19 @@ async fn finish_merge(
         AfterMerge::AwaitDeploy => HandOff::AwaitDeploy,
         AfterMerge::Close => HandOff::Close,
     };
-    dispatcher.hand_off(job, &record.key, how).await?;
+    match dispatcher.hand_off(job, &record.key, how).await {
+        Ok(()) => {}
+        // A restart after the server took the hand-off but before the claim's record was
+        // removed: the job is no longer ours to hand on.
+        Err(DispatchError::NotHeld(_)) => {}
+        Err(DispatchError::Mcp(err)) if err.is_claim_refusal() => {
+            tracing::warn!(
+                job,
+                "the merged job's claim was refused at hand-off; nothing more to do"
+            );
+        }
+        Err(err) => return Err(err.into()),
+    }
     Ok(WatchEnd::Merged { merge_sha })
 }
 

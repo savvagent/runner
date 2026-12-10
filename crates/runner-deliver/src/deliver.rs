@@ -56,7 +56,8 @@ pub struct DeliverContext<'a> {
     pub pusher: &'a dyn Pusher,
     pub forge: &'a dyn Forge,
     pub gate: &'a mut dyn FullGate,
-    pub now: OffsetDateTime,
+    /// The time each phase and event is written at.
+    pub now: &'a (dyn Fn() -> OffsetDateTime + Sync),
 }
 
 /// What the orchestrator (RUN-11) does after a deliver pass. Each step's phase is written.
@@ -102,7 +103,7 @@ pub fn deliver(
     }
     match cx.run.summary()?.current {
         Phase::Verifying => {
-            cx.run.set_phase(Phase::Delivering, cx.now)?;
+            cx.run.set_phase(Phase::Delivering, (cx.now)())?;
         }
         Phase::Delivering => {}
         other => {
@@ -128,7 +129,8 @@ pub fn deliver(
         return fail(cx, FailureKind::ToolError, "there is no commit to deliver");
     }
     let email = cx.identity.email();
-    if commits.iter().any(|(a, c)| a != email || c != email) {
+    let ours = |e: &str| e.eq_ignore_ascii_case(email);
+    if commits.iter().any(|(a, c)| !ours(a) || !ours(c)) {
         return fail(
             cx,
             FailureKind::ToolError,
@@ -183,10 +185,16 @@ pub fn deliver(
                 .chars()
                 .take(MAX_NOTE_OUTPUT)
                 .collect();
+            let hint = if record.pushed.is_none() {
+                " (the runner pushes a new branch only where none exists: a branch of that name \
+                 on the remote, from an earlier delivery or someone else, must be removed first)"
+            } else {
+                ""
+            };
             return fail(
                 cx,
                 FailureKind::ToolError,
-                &format!("the push was rejected:\n{output}"),
+                &format!("the push was rejected{hint}:\n{output}"),
             );
         }
         Err(err) => return Err(err.into()),
@@ -232,7 +240,12 @@ pub fn deliver(
     // 5. gate.full on the pushed commit, in the sandbox.
     cx.handoff.hand_over(cx.root)?;
     let ran = cx.gate.run(cx.root, cx.config);
-    cx.handoff.reclaim(cx.root)?;
+    if let Err(err) = cx.handoff.reclaim(cx.root) {
+        if let Err(gate) = &ran {
+            tracing::error!(error = %gate, "the full gate failed, and then reclaiming the tree");
+        }
+        return Err(err.into());
+    }
     cx.tree.reset_to(commit)?;
     let ran = ran?;
     cx.run.write_gate_output("full", &ran.log)?;
@@ -248,8 +261,9 @@ pub fn deliver(
                 ),
             );
         };
+        cx.run
+            .set_phase(Phase::Retrying { attempt: n }, (cx.now)())?;
         cx.handoff.hand_over(cx.root)?;
-        cx.run.set_phase(Phase::Retrying { attempt: n }, cx.now)?;
         let note = format!(
             "runner: the full gate is red on {commit} ({}); retry {n}, the fix goes to PR {}",
             ran.describe(),
@@ -260,7 +274,7 @@ pub fn deliver(
             context: RetryContext {
                 attempt: n + 1,
                 reason: RetryReason::GateFailed,
-                details: String::from_utf8_lossy(&ran.log).into_owned(),
+                details: cx.run.redact_text(&String::from_utf8_lossy(&ran.log)),
             },
             note,
         });
@@ -275,12 +289,14 @@ pub fn deliver(
             check_evidence(cx.run, check, proof, commit, &cx.config.gate.full, &pr.url)
         })
         .collect();
+    // Nothing was sent yet: the run only now enters `in_review`, and `deliver` refuses a run
+    // that is already there, so these never reset what `send_delivery` sent.
     record.evidence_sent = 0;
     record.follow_ups = delivery.follow_ups.clone();
     record.follow_ups_filed = 0;
     record.review_noted = false;
     record.save(cx.run)?;
-    cx.run.set_phase(Phase::InReview, cx.now)?;
+    cx.run.set_phase(Phase::InReview, (cx.now)())?;
     event(cx, "in_review", &pr.url)?;
     Ok(DeliverStep::InReview(record))
 }
@@ -317,7 +333,7 @@ fn fail(
     kind: FailureKind,
     why: &str,
 ) -> Result<DeliverStep, DeliverError> {
-    cx.run.set_phase(Phase::Failed, cx.now)?;
+    cx.run.set_phase(Phase::Failed, (cx.now)())?;
     let note = format!("runner: {why}");
     event(cx, "fail", &note)?;
     Ok(DeliverStep::Fail { kind, note })
@@ -347,7 +363,7 @@ fn escalate_secret(
         check: Some("The pre-push secret scan passes on the next delivery".to_owned()),
         cost: None,
     };
-    cx.run.set_phase(Phase::Escalated, cx.now)?;
+    cx.run.set_phase(Phase::Escalated, (cx.now)())?;
     let note = format!("runner: {summary}; nothing was pushed");
     event(cx, "escalate", &note)?;
     Ok(DeliverStep::Escalate {
@@ -359,8 +375,7 @@ fn escalate_secret(
 
 /// Appends a `{"kind": "deliver", ...}` record to the run's events.
 fn event(cx: &DeliverContext<'_>, action: &str, detail: &str) -> Result<(), DeliverError> {
-    let at = cx
-        .now
+    let at = (cx.now)()
         .format(&time::format_description::well_known::Rfc3339)
         .map_err(|err| DeliverError::Invalid(err.to_string()))?;
     cx.run.append_event(&serde_json::json!({
