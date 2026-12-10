@@ -42,9 +42,13 @@ The same checks CI runs:
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo deny --locked check
 ```
 
-or, with [just](https://github.com/casey/just), `just ci`.
+or, with [just](https://github.com/casey/just), `just ci`. The dependency check needs
+[cargo-deny](https://github.com/EmbarkStudios/cargo-deny) at the version CI uses:
+`cargo install --locked cargo-deny@0.22.2`. Its policy (advisories, licenses, bans, sources) is in
+`deny.toml`.
 
 ## Sandbox
 

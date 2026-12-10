@@ -16,8 +16,9 @@ Savvagent only over the public MCP endpoint.
   uid, namespaces, egress allowlist), and its `savvagent-sandbox-helper` binary. The README's
   "Sandbox" section covers the design and the host setup its tests need.
 - `rust-toolchain.toml`: the pinned toolchain (stable). The workspace uses edition 2024.
-- `.github/workflows/ci.yml`: the CI gates (fmt, clippy, test) on pull requests and pushes to
-  `main`.
+- `.github/workflows/ci.yml`: the CI gates (fmt, clippy, test, deny) on pull requests and pushes
+  to `main`.
+- `deny.toml`: the cargo-deny policy (advisories, licenses, bans, sources).
 - `justfile`: `just ci` runs the same gates locally.
 
 ## Development Workflow
@@ -56,13 +57,18 @@ Run from the worktree root, before opening the PR and after every review fix.
 - format: `cargo fmt --all --check`
 - lint: `cargo clippy --workspace --all-targets -- -D warnings`
 - test: `cargo test --workspace`
-- all: `just ci` (runs format, lint and test in that order, stopping at the first failure)
+- deny: `cargo deny --locked check` (dependency advisories, licenses, bans and sources, per
+  `deny.toml`; must end `advisories ok, bans ok, licenses ok, sources ok`)
+- all: `just ci` (runs format, lint, test and deny in that order, stopping at the first failure)
 - evidence: report the test counts from `cargo test`; an ignored or skipped test is not a pass.
 - known red: none
 - toolchain: stable via `rust-toolchain.toml` (with rustfmt and clippy); CI installs the same
   toolchain from that file with `rustup toolchain install` on ubuntu-latest and caches with
   `Swatinem/rust-cache` (saved from `main` only). CI adds `--locked`, so a stale `Cargo.lock`
-  fails there. Third-party actions are pinned to commit SHAs.
+  fails there. Third-party actions are pinned to commit SHAs. cargo-deny 0.22.2 is a one-time
+  install on every agent or developer machine (`cargo install --locked cargo-deny@0.22.2`;
+  `just ci` needs it); CI runs the same version through `EmbarkStudios/cargo-deny-action`, whose
+  image installs the toolchain from `rust-toolchain.toml`. Upgrade both together.
 
 ### Design docs
 - mode: tracker (the spec and plan go in the PR body)
@@ -83,8 +89,8 @@ Run from the worktree root, before opening the PR and after every review fix.
 
 ### Ship
 - deploy: none (no service: a merge to `main` is the finish line)
-- merge gate: the `CI` workflow's check runs `fmt`, `clippy` and `test` (shown in the UI as
-  `CI / fmt` and so on) all green on the PR's head SHA
+- merge gate: the `CI` workflow's check runs `fmt`, `clippy`, `test` and `deny` (shown in the UI
+  as `CI / fmt` and so on) all green on the PR's head SHA
 - merge gate ignore: none
 - pre-merge checks: none
 - verify: the merge gate on the merge commit (`CI` on the push to `main`)
