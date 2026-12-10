@@ -403,9 +403,9 @@ fn ac4_timeout_kills_the_command_and_everything_it_started() {
     let f = fixture(20);
     let script = "setsid sh -c 'while :; do date +%s%N > tick; sleep 0.1; done' & \
                   sh -c 'trap \"\" TERM HUP; sleep 300' & sleep 300";
-    let req = ExecRequest::new("sh", &f.workspace, Duration::from_secs(2)).args(["-c", script]);
+    let req = ExecRequest::new("sh", &f.workspace, Duration::from_secs(3)).args(["-c", script]);
     let started = Instant::now();
-    let out = f.exec.run(&req).expect("run");
+    let out = run(&f, &req);
     assert_eq!(out.status, ExecStatus::TimedOut);
     assert!(
         started.elapsed() < Duration::from_secs(15),
