@@ -16,7 +16,8 @@ env:
   CARGO_TERM_COLOR: always
 
 # Third-party actions are pinned to commit SHAs. The toolchain comes from rust-toolchain.toml
-# through the runner image's rustup, so no toolchain action runs here.
+# through the runner image's rustup, so no toolchain action runs here (the deny job's action
+# installs it the same way inside its own container).
 jobs:
   fmt:
     runs-on: ubuntu-latest
