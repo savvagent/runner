@@ -1,0 +1,144 @@
+//! The traits every coding-agent adapter implements (design §6.4).
+
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
+
+use savvagent_run_store::Run;
+use savvagent_sandbox::ExecStatus;
+
+use crate::event::AgentEvent;
+
+/// Why an adapter call failed. Messages never carry the API key or the contract.
+#[derive(Debug, thiserror::Error)]
+pub enum AgentError {
+    /// The installed agent's version is outside the range this adapter was tested with, or its
+    /// version can't be read.
+    #[error("{agent} version {found} is not supported (supported: {supported})")]
+    Version {
+        agent: &'static str,
+        found: String,
+        supported: String,
+    },
+    /// The request or the adapter's configuration can't be used.
+    #[error("invalid configuration: {0}")]
+    Invalid(String),
+    /// The agent process could not be started or controlled.
+    #[error("cannot {what}: {source}")]
+    Launch {
+        what: &'static str,
+        #[source]
+        source: savvagent_sandbox::Error,
+    },
+    /// An I/O failure talking to the agent process.
+    #[error("cannot {what}: {source}")]
+    Io {
+        what: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
+    /// `resume` was called while the agent is still running.
+    #[error("the agent is still running")]
+    Busy,
+}
+
+/// A model API key. It is handed to the agent only through the sandbox's environment, never in
+/// argv; `Debug` never prints it.
+#[derive(Clone)]
+pub struct ApiKey(String);
+
+impl ApiKey {
+    /// Refuses an empty or whitespace-only key, and one with a control character (it could not
+    /// travel in an environment variable intact).
+    pub fn new(key: impl Into<String>) -> Result<Self, AgentError> {
+        let key = key.into();
+        if key.trim().is_empty() || key.chars().any(char::is_control) {
+            return Err(AgentError::Invalid(
+                "the API key is empty or contains control characters".into(),
+            ));
+        }
+        Ok(Self(key))
+    }
+
+    /// The key itself, to put in the sandbox environment.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ApiKey([REDACTED])")
+    }
+}
+
+/// What preflight found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterInfo {
+    /// The adapter's id, as [`AgentAdapter::id`].
+    pub id: &'static str,
+    /// The installed agent's version.
+    pub version: String,
+}
+
+/// One agent run on one job.
+pub struct RunRequest {
+    /// The job's worktree: the agent's working directory, handed to the slot beforehand.
+    pub worktree: PathBuf,
+    /// A directory for this job's agent state (its configuration and sessions), empty before the
+    /// first start and kept until the job ends, so `resume` finds the session and nothing from an
+    /// earlier job reaches this one. It must be the slot's and visible in the sandbox (under the
+    /// slot's home).
+    pub agent_home: PathBuf,
+    /// The rendered `contract.md`, sent on the agent's stdin.
+    pub contract: String,
+    /// Wall-clock limit for each agent process; the sandbox is killed when it passes.
+    pub timeout: Duration,
+    /// Egress rules beyond the model API (package registries, the git remote), in
+    /// [`savvagent_sandbox::EgressAllowlist`] syntax.
+    pub extra_egress: Vec<String>,
+    /// A spend cap the agent enforces on itself, if it supports one.
+    pub max_budget_usd: Option<f64>,
+    /// The run whose `transcript.jsonl` receives every raw line the agent writes, the text the
+    /// events leave out. The adapter registers its API key with the run's redactor first.
+    pub transcript: Option<Run>,
+}
+
+impl std::fmt::Debug for RunRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunRequest")
+            .field("worktree", &self.worktree)
+            .field("agent_home", &self.agent_home)
+            .field("contract_bytes", &self.contract.len())
+            .field("timeout", &self.timeout)
+            .field("extra_egress", &self.extra_egress)
+            .field("max_budget_usd", &self.max_budget_usd)
+            .field("transcript", &self.transcript.as_ref().map(Run::job))
+            .finish()
+    }
+}
+
+/// A coding agent the runner can drive.
+pub trait AgentAdapter: Send + Sync {
+    /// A stable id, such as `claude-code`.
+    fn id(&self) -> &'static str;
+    /// Check the agent is installed at a supported version and the host's configuration is safe
+    /// to run it with, before claiming work for it. (Credentials are only checked to be present
+    /// when the adapter is built; a wrong key shows up as the agent's first failure.)
+    fn preflight(&self) -> Result<AdapterInfo, AgentError>;
+    /// Start the agent on a job.
+    fn start(&self, req: RunRequest) -> Result<Box<dyn AgentRun>, AgentError>;
+}
+
+/// A started agent.
+pub trait AgentRun: Send {
+    /// Every event of the run, across resumes, in order. Each agent process ends with one
+    /// [`AgentEvent::Exit`]. The channel stays open for the life of the run.
+    fn events(&self) -> &Receiver<AgentEvent>;
+    /// Continue the same session with a new message, once the agent has exited. The message is
+    /// sent as is: build any message holding text the runner didn't write with
+    /// [`contract::resume_message`](crate::contract::resume_message).
+    fn resume(&mut self, message: &str) -> Result<(), AgentError>;
+    /// Kill the agent if it is running, and return how its last process ended.
+    fn stop(&mut self) -> Result<ExecStatus, AgentError>;
+}

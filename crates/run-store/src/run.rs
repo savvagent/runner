@@ -15,6 +15,7 @@ pub(crate) const SUMMARY_FILE: &str = "summary.json";
 pub(crate) const EVENTS_FILE: &str = "events.jsonl";
 const CONTRACT_FILE: &str = "contract.md";
 const REPORT_FILE: &str = "report.json";
+const TRANSCRIPT_FILE: &str = "transcript.jsonl";
 
 /// Where and what kind of JSON error, without serde_json's message: that can quote the stored
 /// value (an unknown phase name, say), which is untrusted text that would reach a terminal.
@@ -178,6 +179,23 @@ impl Run {
             serde_json::to_vec(event).map_err(|err| StoreError::InvalidValue(err.to_string()))?;
         line.push(b'\n');
         fsx::append(&path, &self.redactor.redact(&line))
+    }
+
+    /// Appends one line of the agent's raw output to `transcript.jsonl`, redacted like every
+    /// other write. A trailing newline is added when `line` has none.
+    pub fn append_transcript(&self, line: &[u8]) -> Result<(), StoreError> {
+        let mut bytes = self.redactor.redact(line);
+        if bytes.last() != Some(&b'\n') {
+            bytes.push(b'\n');
+        }
+        fsx::append(&self.dir.join(TRANSCRIPT_FILE), &bytes)
+    }
+
+    /// Registers a secret with the store this run belongs to; see
+    /// [`RunStore::register_secret`](crate::RunStore::register_secret).
+    #[must_use = "a false return means the secret is too short to be redacted"]
+    pub fn register_secret(&self, secret: &str) -> bool {
+        self.redactor.register(secret)
     }
 
     /// Writes `contract.md`.

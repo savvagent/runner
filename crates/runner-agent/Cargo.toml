@@ -1,0 +1,25 @@
+[package]
+name = "savvagent-runner-agent"
+description = "The coding-agent boundary of savvagent-runner: the contract, the adapter traits and the Claude Code adapter."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+savvagent-run-store = { path = "../run-store" }
+savvagent-runner-config = { path = "../runner-config" }
+savvagent-sandbox = { path = "../savvagent-sandbox" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

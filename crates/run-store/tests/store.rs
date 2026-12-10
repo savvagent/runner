@@ -503,3 +503,20 @@ fn a_corrupt_summary_does_not_echo_its_contents() {
     assert!(message.contains("unexpected contents at line"), "{message}");
     assert!(!message.contains("pwned"), "{message}");
 }
+
+#[test]
+fn transcript_lines_are_0600_and_redacted() {
+    let (_tmp, store) = store();
+    let run = store.create_run("job-1", "RUN-7", at(0)).expect("created");
+    assert!(run.register_secret("the-registered-model-key"));
+    run.append_transcript(br#"{"type":"user","text":"the-registered-model-key"}"#)
+        .expect("line");
+    run.append_transcript(b"second line\n").expect("line");
+    let path = run.dir().join("transcript.jsonl");
+    assert_eq!(mode(&path), 0o600);
+    let text = std::fs::read_to_string(&path).expect("read");
+    assert_eq!(
+        text,
+        "{\"type\":\"user\",\"text\":\"[REDACTED]\"}\nsecond line\n"
+    );
+}

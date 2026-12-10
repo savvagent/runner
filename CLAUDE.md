@@ -15,6 +15,9 @@ Savvagent only over the public MCP endpoint.
 - `crates/savvagent-sandbox/`: the sandbox `Executor` every repo-code command runs through (slot
   uid, namespaces, egress allowlist), and its `savvagent-sandbox-helper` binary. The README's
   "Sandbox" section covers the design and the host setup its tests need.
+- `crates/runner-agent/`: `savvagent-runner-agent`, the agent boundary: `contract.md` rendering,
+  the `AgentAdapter`/`AgentRun`/`AgentEvent` interfaces and the Claude Code print-mode adapter
+  (pinned `claude` version range, recorded stream fixtures under `tests/fixtures/`).
 - `rust-toolchain.toml`: the pinned toolchain (stable). The workspace uses edition 2024.
 - `.github/workflows/ci.yml`: the CI gates (fmt, clippy, test, deny) on pull requests and pushes
   to `main`.
@@ -113,7 +116,9 @@ Hand these to the repo owner with the exact command or statement; never perform 
 
 ### Invariants
 - Tokens (claim, lease, agent, API keys) never appear in argv, logs, or files the slot user can
-  read.
+  read. The one exception, by design (runner spec §6.4): the model API key the agent itself
+  needs is set in the agent's sandbox environment, so the slot can read it there. It is never in
+  argv or logs (the transcript is redacted), and it must be a dedicated, spend-capped key.
 - No dependency on any savvagent-services crate: the runner talks to Savvagent only over the
   public MCP endpoint.
 - The agent never sees Tower or Tracker tools; the runner owns the protocol.
