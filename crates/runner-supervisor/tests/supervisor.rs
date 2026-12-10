@@ -12,8 +12,8 @@ use savvagent_run_store::{Phase, Run, RunStore};
 use savvagent_runner_agent::{AgentError, AgentEvent, AgentRun, ExecStatus};
 use savvagent_runner_config::RunnerConfig;
 use savvagent_runner_supervisor::{
-    ChannelSource, Clock, Ledger, ManualClock, NoHandoff, Outcome, RepoPath, ScriptedSource, Step,
-    Supervisor, SupervisorSettings, Worktree, WorktreeError,
+    ChannelSource, Clock, Handoff, HandoffError, ManualClock, NoHandoff, Outcome, RepoPath,
+    ScriptedSource, Step, Supervisor, SupervisorParts, SupervisorSettings, Worktree, WorktreeError,
 };
 use time::OffsetDateTime;
 use time::macros::datetime;
@@ -33,6 +33,7 @@ struct AgentLog {
 struct FakeAgent {
     rx: Receiver<AgentEvent>,
     log: Arc<Mutex<AgentLog>>,
+    fail_stop: bool,
 }
 
 impl FakeAgent {
@@ -43,6 +44,7 @@ impl FakeAgent {
             Self {
                 rx,
                 log: Arc::clone(&log),
+                fail_stop: false,
             },
             tx,
             log,
@@ -62,6 +64,9 @@ impl AgentRun for FakeAgent {
 
     fn stop(&mut self) -> Result<ExecStatus, AgentError> {
         self.log.lock().unwrap().stops += 1;
+        if self.fail_stop {
+            return Err(AgentError::Invalid("cannot stop".into()));
+        }
         Ok(ExecStatus::Signaled(9))
     }
 }
@@ -74,6 +79,10 @@ struct TreeState {
     fingerprint_changes_at: Vec<OffsetDateTime>,
     at_base: Vec<RepoPath>,
     reverted: Vec<RepoPath>,
+    /// `.git` entries only the authoritative walk finds.
+    nested: Vec<RepoPath>,
+    fail_fingerprint: bool,
+    fail_revert: bool,
 }
 
 struct FakeTree {
@@ -83,6 +92,9 @@ struct FakeTree {
 
 impl Worktree for FakeTree {
     fn fingerprint(&mut self) -> Result<[u8; 32], WorktreeError> {
+        if self.state.lock().unwrap().fail_fingerprint {
+            return Err(WorktreeError::Unsupported("unreadable"));
+        }
         let now = self.clock.now();
         let n = self
             .state
@@ -107,7 +119,13 @@ impl Worktree for FakeTree {
     }
 
     fn nested_git_entries(&mut self) -> Result<Vec<RepoPath>, WorktreeError> {
-        Ok(Vec::new())
+        let state = self.state.lock().unwrap();
+        Ok(state
+            .nested
+            .iter()
+            .filter(|p| !state.reverted.contains(p))
+            .cloned()
+            .collect())
     }
 
     fn exists_at_base(&mut self, path: &RepoPath) -> Result<bool, WorktreeError> {
@@ -115,7 +133,25 @@ impl Worktree for FakeTree {
     }
 
     fn revert(&mut self, path: &RepoPath) -> Result<(), WorktreeError> {
-        self.state.lock().unwrap().reverted.push(path.clone());
+        let mut state = self.state.lock().unwrap();
+        if state.fail_revert {
+            return Err(WorktreeError::Unsupported("cannot revert"));
+        }
+        state.reverted.push(path.clone());
+        Ok(())
+    }
+}
+
+struct FailingHandoff;
+
+impl Handoff for FailingHandoff {
+    fn reclaim(&self, _root: &std::path::Path) -> Result<(), HandoffError> {
+        Err(HandoffError {
+            action: "reclaim",
+            detail: "refused".into(),
+        })
+    }
+    fn hand_over(&self, _root: &std::path::Path) -> Result<(), HandoffError> {
         Ok(())
     }
 }
@@ -138,30 +174,42 @@ fn config(extra: &str) -> RunnerConfig {
 }
 
 fn harness(config: &RunnerConfig) -> Harness {
-    harness_started(config, T0)
+    harness_with(config, T0, Arc::new(NoHandoff), |_| {})
 }
 
 fn harness_started(config: &RunnerConfig, started: OffsetDateTime) -> Harness {
+    harness_with(config, started, Arc::new(NoHandoff), |_| {})
+}
+
+/// `prepare` runs on the fresh run before the supervisor is built from it.
+fn harness_with(
+    config: &RunnerConfig,
+    started: OffsetDateTime,
+    handoff: Arc<dyn Handoff>,
+    prepare: impl FnOnce(&Run),
+) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let store = RunStore::open(dir.path().join("runs"));
     let run = store.create_run("job-8", "RUN-8", T0).unwrap();
     run.set_phase(Phase::Preparing, T0).unwrap();
     run.set_phase(Phase::Working, T0).unwrap();
+    prepare(&run);
     let clock = ManualClock::new(T0);
     let tree = Arc::new(Mutex::new(TreeState::default()));
-    let ledger = Ledger::new(&config.policy, &config.budget, started, 0);
     let sup = Supervisor::new(
         run.clone(),
         config,
         SupervisorSettings::from_config(config),
-        ledger,
-        Box::new(FakeTree {
-            clock: clock.clone(),
-            state: Arc::clone(&tree),
-        }),
-        PathBuf::from("/nonexistent-worktree"),
-        Arc::new(NoHandoff),
-        Arc::new(clock.clone()),
+        started,
+        SupervisorParts {
+            worktree: Box::new(FakeTree {
+                clock: clock.clone(),
+                state: Arc::clone(&tree),
+            }),
+            root: PathBuf::from("/nonexistent-worktree"),
+            handoff,
+            clock: Arc::new(clock.clone()),
+        },
     )
     .unwrap();
     Harness {
@@ -622,4 +670,137 @@ fn the_channel_source_drives_an_attempt() {
     let outcome = h.sup.run_attempt(&mut agent, &mut ChannelSource).unwrap();
     assert_eq!(outcome, Outcome::Exited { code: Some(0) });
     assert_eq!(agent_events(&h.run), 3);
+}
+
+// ---- review round: seeding, drains and failure paths ----
+
+#[test]
+fn a_rebuilt_supervisor_continues_from_the_stores_retries_and_cost() {
+    let cfg = config("[policy]\nretries = 2\n[budget]\nper_job_usd = 1.0\n");
+    let mut h = harness_with(&cfg, T0, Arc::new(NoHandoff), |run| {
+        run.set_phase(Phase::Retrying { attempt: 1 }, T0).unwrap();
+        run.add_cost(0.75, T0).unwrap();
+    });
+    assert_eq!(h.sup.ledger().retries_used(), 1);
+    assert!((h.sup.ledger().cost_usd() - 0.75).abs() < 1e-9);
+    let (mut agent, _tx, _log) = FakeAgent::new();
+    let mut source = ScriptedSource::new(h.clock.clone(), [wait(16 * MIN), exit(None)]);
+    let outcome = h.sup.run_attempt(&mut agent, &mut source).unwrap();
+    assert!(matches!(outcome, Outcome::Retry { .. }), "{outcome:?}");
+    assert_eq!(
+        h.run.summary().unwrap().current,
+        Phase::Retrying { attempt: 2 }
+    );
+    // Spend carried over: 0.75 recorded before plus 0.3 now passes the 1.00 cap.
+    let mut next = ScriptedSource::new(h.clock.clone(), [usage(0.3), exit(Some(0))]);
+    assert!(matches!(
+        h.sup.run_attempt(&mut agent, &mut next).unwrap(),
+        Outcome::Escalated { .. }
+    ));
+}
+
+#[test]
+fn usage_read_while_draining_is_charged() {
+    let mut h = harness(&config(""));
+    let (mut agent, _tx, _log) = FakeAgent::new();
+    let mut source = ScriptedSource::new(
+        h.clock.clone(),
+        [
+            tool("Grep", 3),
+            tool("Grep", 3),
+            tool("Grep", 3),
+            usage(0.4),
+            exit(None),
+        ],
+    );
+    assert!(matches!(
+        h.sup.run_attempt(&mut agent, &mut source).unwrap(),
+        Outcome::Retry { .. }
+    ));
+    assert!((h.run.summary().unwrap().cost_usd - 0.4).abs() < 1e-9);
+    assert_eq!(source.remaining(), 0);
+}
+
+#[test]
+fn what_the_full_check_finds_after_a_stop_is_the_same_offence() {
+    let mut h = harness(&config(""));
+    change(&h, T0 + MIN, ".github/a.yml");
+    // Visible only to the authoritative walk that follows the stop.
+    h.tree.lock().unwrap().nested = vec![RepoPath::parse("src/.git").unwrap()];
+    let (mut agent, _tx, log) = FakeAgent::new();
+    let mut source = ScriptedSource::new(h.clock.clone(), [wait(MIN), exit(None), exit(Some(0))]);
+    let outcome = h.sup.run_attempt(&mut agent, &mut source).unwrap();
+    assert_eq!(outcome, Outcome::Exited { code: Some(0) });
+    assert_eq!(h.tree.lock().unwrap().reverted.len(), 2);
+    assert_eq!(log.lock().unwrap().resumes.len(), 1);
+    assert_eq!(h.run.summary().unwrap().detector_hits.len(), 1);
+}
+
+#[test]
+fn an_agent_that_cannot_be_stopped_escalates() {
+    let mut h = harness(&config(""));
+    let (mut agent, _tx, _log) = FakeAgent::new();
+    agent.fail_stop = true;
+    let mut source = ScriptedSource::new(h.clock.clone(), [wait(16 * MIN)]);
+    let Outcome::Escalated { note } = h.sup.run_attempt(&mut agent, &mut source).unwrap() else {
+        panic!("expected escalation");
+    };
+    assert!(note.as_str().starts_with("runner: escalated: "), "{note:?}");
+    assert!(actions(&h.run).contains(&"escalate".to_owned()));
+    assert_eq!(h.run.summary().unwrap().current, Phase::Escalated);
+}
+
+#[test]
+fn a_failed_revert_escalates() {
+    let mut h = harness(&config(""));
+    change(&h, T0, ".github/a.yml");
+    h.tree.lock().unwrap().fail_revert = true;
+    let (mut agent, _tx, log) = FakeAgent::new();
+    let mut source = ScriptedSource::new(h.clock.clone(), [exit(Some(0))]);
+    let outcome = h.sup.run_attempt(&mut agent, &mut source).unwrap();
+    assert!(matches!(outcome, Outcome::Escalated { .. }), "{outcome:?}");
+    assert!(log.lock().unwrap().resumes.is_empty());
+    assert_eq!(h.run.summary().unwrap().current, Phase::Escalated);
+}
+
+#[test]
+fn a_failed_reclaim_escalates() {
+    let cfg = config("");
+    let mut h = harness_with(&cfg, T0, Arc::new(FailingHandoff), |_| {});
+    let (mut agent, _tx, _log) = FakeAgent::new();
+    let mut source = ScriptedSource::new(h.clock.clone(), [exit(Some(0))]);
+    let outcome = h.sup.run_attempt(&mut agent, &mut source).unwrap();
+    assert!(matches!(outcome, Outcome::Escalated { .. }), "{outcome:?}");
+    assert_eq!(h.run.summary().unwrap().current, Phase::Escalated);
+}
+
+#[test]
+fn a_drain_that_never_sees_the_exit_is_not_resumed() {
+    let mut h = harness(&config(""));
+    change(&h, T0 + MIN, ".github/a.yml");
+    let (mut agent, _tx, log) = FakeAgent::new();
+    // The stopped process's Exit comes only after the drain timeout.
+    let mut source = ScriptedSource::new(
+        h.clock.clone(),
+        [wait(MIN), wait(2 * MIN), exit(None), exit(Some(0))],
+    );
+    let outcome = h.sup.run_attempt(&mut agent, &mut source).unwrap();
+    assert!(matches!(outcome, Outcome::Escalated { .. }), "{outcome:?}");
+    assert!(log.lock().unwrap().resumes.is_empty());
+    assert!(actions(&h.run).contains(&"drain_incomplete".to_owned()));
+}
+
+#[test]
+fn a_worktree_unreadable_for_ten_polls_escalates() {
+    let mut h = harness(&config(""));
+    h.tree.lock().unwrap().fail_fingerprint = true;
+    let (mut agent, _tx, _log) = FakeAgent::new();
+    let mut source = ScriptedSource::new(h.clock.clone(), [wait(14 * MIN)]);
+    let outcome = h.sup.run_attempt(&mut agent, &mut source).unwrap();
+    assert!(matches!(outcome, Outcome::Escalated { .. }), "{outcome:?}");
+    let failures = actions(&h.run)
+        .iter()
+        .filter(|a| *a == "poll_failed")
+        .count();
+    assert_eq!(failures, 10);
 }

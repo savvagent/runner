@@ -200,7 +200,10 @@ crosses them, and a pattern without `/` matches at any depth. With no `[scope]`,
 change anything except `.github/**` and `.savvagent/**`. Whatever the config says, it may never
 touch `.savvagent/**` or anything named `.git`, or create a nested repository. Reverts open every
 path from the worktree root with `O_NOFOLLOW`, so a symlink the agent planted is never followed,
-and replace files rather than writing through them. What the supervisor offers for Tracker is a
+and replace files rather than writing through them. Files git ignores still count against
+`scope.deny` and the built-in rules (but not `scope.allow`, since build output is ignored too).
+git runs with no host configuration and never enters a submodule; a base commit that has
+submodules is not supported yet. What the supervisor offers for Tracker is a
 note built only from the runner's own words and numbers; the agent's text stays in the run record.
 
 ## License

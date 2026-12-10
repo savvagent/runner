@@ -7,6 +7,6 @@ mod scope;
 mod stall;
 
 pub use budget::{BudgetDetector, BudgetHit};
-pub use repeat::{LOOP_REPEATS, LOOP_WINDOW, LoopDetector, LoopHit};
+pub use repeat::{LOOP_REPEATS, LOOP_WINDOW, LoopDetector, LoopHit, MAX_TRACKED_FAILURES};
 pub use scope::{Rule, ScopeError, ScopePolicy, Violation};
 pub use stall::StallDetector;

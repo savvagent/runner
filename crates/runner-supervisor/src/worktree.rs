@@ -39,6 +39,12 @@ pub trait Worktree {
     /// Every path that differs from the base commit, tracked or untracked (not ignored). A nested
     /// repository is listed as a directory entry (`sub/`).
     fn changed_paths(&mut self) -> Result<Vec<RepoPath>, WorktreeError>;
+    /// Paths git ignores (`.gitignore`, which the agent controls), a wholly ignored directory as
+    /// one path. Scope holds them to its deny and built-in rules only: build output is ignored
+    /// too, and must not count as outside `scope.allow`. The default lists nothing.
+    fn ignored_paths(&mut self) -> Result<Vec<RepoPath>, WorktreeError> {
+        Ok(Vec::new())
+    }
     /// Every entry named `.git` below the root (the root's own `.git` excluded). git never lists
     /// these inside a tracked directory, so the authoritative check walks the tree for them.
     fn nested_git_entries(&mut self) -> Result<Vec<RepoPath>, WorktreeError>;

@@ -38,6 +38,7 @@ pub use note::{Detector, EscalationReason, TrackerNote};
 pub use path::{PathError, RepoPath};
 pub use source::{ChannelSource, EventSource, Next, ScriptedSource, Step};
 pub use supervisor::{
-    DEFAULT_DRAIN, DEFAULT_POLL, Outcome, Supervisor, SupervisorError, SupervisorSettings,
+    DEFAULT_DRAIN, DEFAULT_POLL, MAX_POLL_FAILURES, Outcome, Supervisor, SupervisorError,
+    SupervisorParts, SupervisorSettings,
 };
 pub use worktree::{Handoff, HandoffError, NoHandoff, Worktree, WorktreeError};

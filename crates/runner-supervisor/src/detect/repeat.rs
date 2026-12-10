@@ -1,9 +1,12 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// How many recent tool calls the loop detector remembers.
 pub const LOOP_WINDOW: usize = 20;
 /// How many identical calls (or failures of one test) make a loop.
 pub const LOOP_REPEATS: usize = 3;
+/// How many failing test ids of one gate run are tracked; gate output is shaped by the agent's
+/// code, so the list is capped.
+pub const MAX_TRACKED_FAILURES: usize = 10_000;
 
 /// What the loop detector found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +70,7 @@ impl LoopDetector {
     /// since, counts once more; a test no longer failing is forgotten. Fires for the first test
     /// (in id order) that reaches [`LOOP_REPEATS`].
     pub fn observe_gate_failures(&mut self, failing: &[String]) -> Option<LoopHit> {
+        let failing: BTreeSet<&String> = failing.iter().take(MAX_TRACKED_FAILURES).collect();
         self.failing.retain(|test, _| failing.contains(test));
         for test in failing {
             let (count, edited) = self.failing.entry(test.clone()).or_insert((0, true));

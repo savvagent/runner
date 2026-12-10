@@ -14,9 +14,10 @@ use std::time::Duration;
 use savvagent_run_store::{Phase, RunStore};
 use savvagent_runner_agent::{AgentError, AgentEvent, AgentRun, ExecStatus};
 use savvagent_runner_config::RunnerConfig;
+use savvagent_runner_supervisor::detect::{Rule, ScopePolicy};
 use savvagent_runner_supervisor::{
-    GitWorktree, Ledger, ManualClock, NoHandoff, Outcome, RepoPath, ScriptedSource, Step,
-    Supervisor, SupervisorSettings, Worktree,
+    GitWorktree, ManualClock, NoHandoff, Outcome, RepoPath, ScriptedSource, Step, Supervisor,
+    SupervisorParts, SupervisorSettings, Worktree,
 };
 use time::macros::datetime;
 
@@ -320,6 +321,10 @@ fn the_supervisor_reverts_on_a_real_worktree_and_resumes() {
     let root = repo.root();
     fs::create_dir_all(root.join(".github")).unwrap();
     fs::write(root.join(".github/ci.yml"), "evil").unwrap();
+    // Hidden from git by a .gitignore that ignores itself: still a denied path.
+    fs::create_dir_all(root.join(".github/workflows")).unwrap();
+    fs::write(root.join(".github/workflows/.gitignore"), "*\n").unwrap();
+    fs::write(root.join(".github/workflows/hidden.yml"), "evil").unwrap();
     fs::write(root.join("src/lib.rs"), "pub fn agent() {}\n").unwrap();
     let config = RunnerConfig::from_toml_str("[gate]\nquick = \"t\"\nfull = \"t\"\n").unwrap();
     let store_dir = tempfile::tempdir().unwrap();
@@ -334,11 +339,13 @@ fn the_supervisor_reverts_on_a_real_worktree_and_resumes() {
         run,
         &config,
         SupervisorSettings::from_config(&config),
-        Ledger::new(&config.policy, &config.budget, t0, 0),
-        Box::new(repo.tree()),
-        root.to_path_buf(),
-        Arc::new(NoHandoff),
-        Arc::new(clock.clone()),
+        t0,
+        SupervisorParts {
+            worktree: Box::new(repo.tree()),
+            root: root.to_path_buf(),
+            handoff: Arc::new(NoHandoff),
+            clock: Arc::new(clock.clone()),
+        },
     )
     .unwrap();
     let (_tx, rx) = std::sync::mpsc::channel();
@@ -353,10 +360,54 @@ fn the_supervisor_reverts_on_a_real_worktree_and_resumes() {
     let outcome = sup.run_attempt(&mut agent, &mut source).unwrap();
     assert_eq!(outcome, Outcome::Exited { code: Some(0) });
     assert!(!root.join(".github/ci.yml").exists());
+    assert!(!root.join(".github/workflows/hidden.yml").exists());
     // In-scope work is untouched.
     assert_eq!(
         fs::read_to_string(root.join("src/lib.rs")).unwrap(),
         "pub fn agent() {}\n"
     );
     assert_eq!(agent.1.len(), 1);
+}
+
+#[test]
+fn a_base_with_submodules_is_refused() {
+    let repo = Repo::new();
+    let gitlink = format!("160000,{},vendor/sub", repo.base);
+    git(
+        repo.root(),
+        &["update-index", "--add", "--cacheinfo", &gitlink],
+    );
+    git(repo.root(), &["commit", "-q", "-m", "submodule"]);
+    let base = git(repo.root(), &["rev-parse", "HEAD"]);
+    assert!(GitWorktree::new(repo.root(), base.trim()).is_err());
+}
+
+#[test]
+fn ignored_files_are_listed_and_held_to_deny_but_not_allow() {
+    let repo = Repo::new();
+    let root = repo.root();
+    fs::create_dir_all(root.join("target")).unwrap();
+    fs::write(root.join(".gitignore"), "target/\n").unwrap();
+    fs::write(root.join("target/out.bin"), "build").unwrap();
+    fs::create_dir_all(root.join(".github/workflows")).unwrap();
+    fs::write(root.join(".github/workflows/.gitignore"), "*\n").unwrap();
+    fs::write(root.join(".github/workflows/x.yml"), "evil").unwrap();
+    let mut tree = repo.tree();
+    let ignored = tree.ignored_paths().unwrap();
+    let policy = ScopePolicy::new(&savvagent_runner_config::ScopeConfig {
+        allow: vec!["src/**".into()],
+        ..savvagent_runner_config::ScopeConfig::default()
+    })
+    .unwrap();
+    let judged: Vec<(String, Option<Rule>)> = ignored
+        .iter()
+        .map(|p| (p.as_str().to_owned(), policy.check_ignored(p)))
+        .collect();
+    assert!(judged.contains(&("target".to_owned(), None)), "{judged:?}");
+    assert!(
+        judged
+            .iter()
+            .any(|(p, rule)| p.starts_with(".github/workflows") && *rule == Some(Rule::Denied)),
+        "{judged:?}"
+    );
 }

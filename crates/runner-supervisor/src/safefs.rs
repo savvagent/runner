@@ -240,26 +240,31 @@ pub(crate) fn find_git_entries(root: &OwnedFd) -> io::Result<Vec<String>> {
     let mut found = Vec::new();
     let mut visited = 0usize;
     // Directories are opened when popped, so open descriptors stay bounded by depth, not width.
-    let mut stack: Vec<(Rc<OwnedFd>, CString, String)> = Vec::new();
+    let mut stack: Vec<(Rc<OwnedFd>, CString, String, usize)> = Vec::new();
     let top = Rc::new(rustix::fs::openat(
         root,
         c".",
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )?);
-    let mut current: Option<(Rc<OwnedFd>, String)> = Some((top, String::new()));
+    let mut current: Option<(Rc<OwnedFd>, String, usize)> = Some((top, String::new(), 0));
     loop {
-        let (dir, rel) = if let Some(c) = current.take() {
+        let (dir, rel, depth) = if let Some(c) = current.take() {
             c
-        } else if let Some((parent, name, rel)) = stack.pop() {
+        } else if let Some((parent, name, rel, depth)) = stack.pop() {
             let fd = open_dir_at(&*parent, &name)?;
             if rustix::fs::fstat(&fd)?.st_dev != root_dev {
                 continue;
             }
-            (Rc::new(fd), rel)
+            (Rc::new(fd), rel, depth)
         } else {
             break;
         };
+        if depth >= MAX_REMOVE_DEPTH {
+            return Err(io::Error::other(
+                "directory tree too deep to search for .git",
+            ));
+        }
         for entry in Dir::read_from(&*dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -295,7 +300,7 @@ pub(crate) fn find_git_entries(root: &OwnedFd) -> io::Result<Vec<String>> {
                 _ => false,
             };
             if is_dir {
-                stack.push((Rc::clone(&dir), name.to_owned(), child_rel));
+                stack.push((Rc::clone(&dir), name.to_owned(), child_rel, depth + 1));
             }
         }
     }

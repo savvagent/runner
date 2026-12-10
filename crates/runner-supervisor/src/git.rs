@@ -2,6 +2,7 @@
 
 use std::ffi::OsStr;
 use std::io::Read as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -20,12 +21,18 @@ const MAX_GIT_STDOUT: u64 = 64 << 20;
 const MAX_GIT_STDERR: u64 = 16 << 10;
 /// How much of git's stderr an error keeps.
 const MAX_DETAIL: usize = 500;
+/// How long to wait for git's output to finish once git has exited.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The agent's worktree and the commit its branch started from.
 ///
-/// git runs as the runner with a cleared environment and no system or global configuration, with
-/// hooks, fsmonitor and optional locks off and pathspecs taken literally, so nothing in the tree
-/// or the host's configuration can make it run a program or match more than the named path.
+/// git runs as the runner with a cleared environment (no `HOME`), no system or global
+/// configuration and no host attributes or excludes file, with hooks, fsmonitor and optional
+/// locks off and pathspecs taken literally, so nothing in the host's configuration can make it
+/// run a program or match more than the named path. It never enters a submodule (an agent could
+/// plant a configuration with filter drivers there), and a base commit that has submodules is
+/// refused: v1 does not supervise such repositories. Each git runs in its own process group,
+/// killed whole on a timeout.
 #[derive(Debug, Clone)]
 pub struct GitWorktree {
     root: PathBuf,
@@ -40,7 +47,8 @@ struct TreeEntry {
 }
 
 impl GitWorktree {
-    /// `base` must be a full commit id (40 or 64 lowercase hex digits).
+    /// `base` must be a full commit id (40 or 64 lowercase hex digits) of a tree with no
+    /// submodules.
     pub fn new(root: impl Into<PathBuf>, base: &str) -> Result<Self, WorktreeError> {
         let valid = (base.len() == 40 || base.len() == 64)
             && base
@@ -52,10 +60,21 @@ impl GitWorktree {
                 detail: "the base must be a full commit id".to_owned(),
             });
         }
-        Ok(Self {
+        let tree = Self {
             root: root.into(),
             base: base.to_owned(),
-        })
+        };
+        let listing = tree.output(
+            "ls-tree",
+            &["ls-tree", "-r", "-z", "--full-tree", &tree.base],
+        )?;
+        let has_submodule = listing
+            .split(|b| *b == 0)
+            .any(|record| record.starts_with(b"160000 "));
+        if has_submodule {
+            return Err(WorktreeError::Unsupported("a base commit with submodules"));
+        }
+        Ok(tree)
     }
 
     /// The worktree root.
@@ -66,10 +85,8 @@ impl GitWorktree {
     fn command(&self) -> Command {
         let mut cmd = Command::new("git");
         cmd.env_clear();
-        for name in ["PATH", "HOME"] {
-            if let Some(value) = std::env::var_os(name) {
-                cmd.env(name, value);
-            }
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
         }
         cmd.env("LC_ALL", "C")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -88,20 +105,26 @@ impl GitWorktree {
                 "core.untrackedCache=false",
                 "-c",
                 "core.quotePath=false",
+                "-c",
+                "core.attributesFile=/dev/null",
+                "-c",
+                "core.excludesFile=/dev/null",
                 "--no-optional-locks",
             ])
+            .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         cmd
     }
 
-    /// Runs git; `Ok((success, stdout))`. Output past the caps is an error.
-    fn run<S: AsRef<OsStr>>(
+    /// Runs git, which must succeed; its stdout. Output past the cap, or output that did not
+    /// finish, is an error.
+    fn output<S: AsRef<OsStr>>(
         &self,
         action: &'static str,
         args: &[S],
-    ) -> Result<(bool, Vec<u8>), WorktreeError> {
+    ) -> Result<Vec<u8>, WorktreeError> {
         let mut child = self
             .command()
             .args(args)
@@ -112,37 +135,31 @@ impl GitWorktree {
             })?;
         let stdout = drain(child.stdout.take(), MAX_GIT_STDOUT);
         let stderr = drain(child.stderr.take(), MAX_GIT_STDERR);
-        let status = wait(&mut child, action)?;
-        let out = stdout.recv().unwrap_or_default();
-        let err = stderr.recv().unwrap_or_default();
+        let status = wait(&mut child, action);
+        let out = stdout.recv_timeout(DRAIN_TIMEOUT);
+        let err = stderr.recv_timeout(DRAIN_TIMEOUT);
+        // Anything git left running in its group goes now.
+        kill_group(&child);
+        let status = status?;
+        let unfinished = || WorktreeError::Git {
+            action,
+            detail: "its output did not finish".to_owned(),
+        };
+        let out = out.map_err(|_| unfinished())?.map_err(|_| unfinished())?;
+        let err = err.ok().and_then(Result::ok).unwrap_or_default();
+        if !status.success() {
+            return Err(WorktreeError::Git {
+                action,
+                detail: detail(&err),
+            });
+        }
         if out.len() as u64 > MAX_GIT_STDOUT {
             return Err(WorktreeError::Git {
                 action,
                 detail: "output too large".to_owned(),
             });
         }
-        if !status.success() && status.code() != Some(1) {
-            return Err(WorktreeError::Git {
-                action,
-                detail: detail(&err),
-            });
-        }
-        Ok((status.success(), out))
-    }
-
-    /// Runs git that must succeed.
-    fn output<S: AsRef<OsStr>>(
-        &self,
-        action: &'static str,
-        args: &[S],
-    ) -> Result<Vec<u8>, WorktreeError> {
-        match self.run(action, args)? {
-            (true, out) => Ok(out),
-            (false, _) => Err(WorktreeError::Git {
-                action,
-                detail: "exited 1".to_owned(),
-            }),
-        }
+        Ok(out)
     }
 
     fn status(&self) -> Result<Vec<u8>, WorktreeError> {
@@ -154,7 +171,7 @@ impl GitWorktree {
                 "-z",
                 "--untracked-files=all",
                 "--no-renames",
-                "--ignore-submodules=none",
+                "--ignore-submodules=all",
             ],
         )
     }
@@ -292,6 +309,7 @@ impl Worktree for GitWorktree {
                 "--no-renames",
                 "--no-ext-diff",
                 "--no-textconv",
+                "--ignore-submodules=all",
                 &self.base,
                 "--",
             ],
@@ -311,6 +329,28 @@ impl Worktree for GitWorktree {
         paths.sort();
         paths.dedup();
         Ok(paths)
+    }
+
+    fn ignored_paths(&mut self) -> Result<Vec<RepoPath>, WorktreeError> {
+        let out = self.output(
+            "ls-files",
+            &[
+                "ls-files",
+                "-z",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+            ],
+        )?;
+        out.split(|b| *b == 0)
+            .filter(|r| !r.is_empty())
+            .map(|record| {
+                // A trailing `/` here means "a wholly ignored directory", not a nested repository.
+                let record = record.strip_suffix(b"/").unwrap_or(record);
+                RepoPath::parse_bytes(record).map_err(WorktreeError::from)
+            })
+            .collect()
     }
 
     fn nested_git_entries(&mut self) -> Result<Vec<RepoPath>, WorktreeError> {
@@ -355,20 +395,34 @@ impl Worktree for GitWorktree {
 }
 
 /// Reads a stream to the end on its own thread, keeping at most `max + 1` bytes (so the caller
-/// can tell it overflowed).
-fn drain(stream: Option<impl std::io::Read + Send + 'static>, max: u64) -> mpsc::Receiver<Vec<u8>> {
+/// can tell it overflowed). A read error is reported, never passed off as complete output.
+fn drain(
+    stream: Option<impl std::io::Read + Send + 'static>,
+    max: u64,
+) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(s) = stream {
-            let mut limited = s.take(max + 1);
-            let _ = limited.read_to_end(&mut buf);
-            // Keep reading past the cap so git never blocks on a full pipe.
-            let _ = std::io::copy(&mut limited.into_inner(), &mut std::io::sink());
-        }
-        let _ = tx.send(buf);
+        let result = match stream {
+            Some(s) => {
+                let mut limited = s.take(max + 1);
+                limited.read_to_end(&mut buf).and_then(|_| {
+                    // Keep reading past the cap so git never blocks on a full pipe.
+                    std::io::copy(&mut limited.into_inner(), &mut std::io::sink())
+                })
+            }
+            None => Ok(0),
+        };
+        let _ = tx.send(result.map(|_| buf));
     });
     rx
+}
+
+/// SIGKILL to the process group git leads (it was started with `process_group(0)`).
+fn kill_group(child: &Child) {
+    if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
 }
 
 fn wait(
@@ -380,7 +434,7 @@ fn wait(
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
+                kill_group(child);
                 let _ = child.wait();
                 return Err(WorktreeError::Git {
                     action,

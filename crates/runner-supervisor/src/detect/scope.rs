@@ -109,6 +109,21 @@ impl ScopePolicy {
         })
     }
 
+    /// The rule an ignored `path` (a file, or a wholly ignored directory) breaks, if any: only the
+    /// built-in rules and `scope.deny` apply, since build output is ignored too. A directory is
+    /// also judged by a child path, so `.github/**` catches an ignored `.github`.
+    pub fn check_ignored(&self, path: &RepoPath) -> Option<Rule> {
+        let p = path.as_str();
+        let child = format!("{p}/.savvagent-scope-probe");
+        if path.has_git_component() || self.built_in.is_match(p) || self.built_in.is_match(&child) {
+            return Some(Rule::BuiltIn);
+        }
+        if self.deny.is_match(p) || self.deny.is_match(&child) {
+            return Some(Rule::Denied);
+        }
+        None
+    }
+
     /// The rule `path` breaks, if any, most serious first. `exists_at_base` is asked only for a
     /// path matching `scope.immutable`.
     pub fn check<E>(

@@ -92,6 +92,32 @@ pub struct Supervisor {
     retry_context_bytes: usize,
 }
 
+/// What the supervisor watches and acts through, besides the run and the config.
+pub struct SupervisorParts {
+    /// The agent's worktree.
+    pub worktree: Box<dyn Worktree>,
+    /// The worktree's root, for [`Handoff`].
+    pub root: PathBuf,
+    /// Moves the tree between the slot and the runner.
+    pub handoff: Arc<dyn Handoff>,
+    /// The only source of time.
+    pub clock: Arc<dyn Clock>,
+}
+
+/// How many polls in a row may fail to read the worktree before the run is escalated: an agent
+/// must not be able to switch the mid-run checks off by making its tree unreadable.
+pub const MAX_POLL_FAILURES: u32 = 10;
+
+/// How a stop went.
+enum Drain {
+    /// The stopped process's `Exit` was read.
+    Exited,
+    /// No `Exit` within the drain timeout: a late one could be mistaken for a resumed process's.
+    Incomplete,
+    /// `AgentRun::stop` failed.
+    StopFailed(String),
+}
+
 /// State of one attempt.
 struct Attempt {
     stall: StallDetector,
@@ -100,24 +126,38 @@ struct Attempt {
     running: bool,
     /// The last tool call, for the stall message: (tool, paths).
     last_call: Option<(String, Vec<String>)>,
+    /// Polls in a row that couldn't read the worktree.
+    poll_failures: u32,
 }
 
 /// Why an escalation was decided, with any detail for the local record.
 type Escalation = (EscalationReason, String);
 
 impl Supervisor {
-    /// A supervisor for `run`, whose agent works in `root` (a git worktree `worktree` reads).
-    #[allow(clippy::too_many_arguments)]
+    /// A supervisor for `run`, for a job that started working at `started` (the start of its
+    /// wall clock). The ledger is built from the run's summary, so its retry count and spend
+    /// agree with the store even when the supervisor is rebuilt mid-job.
     pub fn new(
         run: Run,
         config: &RunnerConfig,
         settings: SupervisorSettings,
-        ledger: Ledger,
-        worktree: Box<dyn Worktree>,
-        root: PathBuf,
-        handoff: Arc<dyn Handoff>,
-        clock: Arc<dyn Clock>,
+        started: OffsetDateTime,
+        parts: SupervisorParts,
     ) -> Result<Self, SupervisorError> {
+        let summary = run.summary()?;
+        let mut ledger = Ledger::new(&config.policy, &config.budget, started, summary.retries);
+        if !ledger.add_cost(summary.cost_usd) {
+            return Err(StoreError::InvalidValue(
+                "the run's recorded cost is not a valid amount".to_owned(),
+            )
+            .into());
+        }
+        let SupervisorParts {
+            worktree,
+            root,
+            handoff,
+            clock,
+        } = parts;
         Ok(Self {
             run,
             settings,
@@ -167,6 +207,7 @@ impl Supervisor {
             next_poll: now + self.settings.poll,
             running: true,
             last_call: None,
+            poll_failures: 0,
         };
         loop {
             if let Some(outcome) = self.due_checks(agent, source, &mut attempt)? {
@@ -292,13 +333,17 @@ impl Supervisor {
         }
         if now >= attempt.next_poll {
             attempt.next_poll = now + self.settings.poll;
+            let mut failed = false;
             match self.worktree.fingerprint() {
                 Ok(fingerprint) => {
                     if attempt.stall.observe_fingerprint(fingerprint, now) {
                         self.loops.observe_edit();
                     }
                 }
-                Err(err) => self.record_action("poll_failed", None, &err.to_string())?,
+                Err(err) => {
+                    failed = true;
+                    self.record_action("poll_failed", None, &err.to_string())?;
+                }
             }
             // Best effort while the agent runs: the slot owns the tree and may hide parts of it;
             // the check on exit is the authoritative one.
@@ -307,7 +352,23 @@ impl Supervisor {
                     return self.handle_scope(agent, source, attempt, found);
                 }
                 Ok(_) => {}
-                Err(err) => self.record_action("scope_check_failed", None, &err.to_string())?,
+                Err(err) => {
+                    failed = true;
+                    self.record_action("scope_check_failed", None, &err.to_string())?;
+                }
+            }
+            attempt.poll_failures = if failed { attempt.poll_failures + 1 } else { 0 };
+            if attempt.poll_failures >= MAX_POLL_FAILURES {
+                let detail =
+                    format!("{MAX_POLL_FAILURES} polls in a row could not read the worktree");
+                return self
+                    .escalate(
+                        agent,
+                        source,
+                        attempt,
+                        (EscalationReason::WorktreeUnreadable, detail),
+                    )
+                    .map(Some);
             }
         }
         Ok(None)
@@ -361,6 +422,11 @@ impl Supervisor {
         let mut paths = self.worktree.changed_paths()?;
         paths.extend(self.worktree.nested_git_entries()?);
         let mut found = self.classify(paths)?;
+        for path in self.worktree.ignored_paths()? {
+            if let Some(rule) = self.scope.check_ignored(&path) {
+                found.push(Violation { rule, path });
+            }
+        }
         found.extend(extra);
         // Nested repositories first: removing one brings back base files under it.
         found.sort();
@@ -392,8 +458,15 @@ impl Supervisor {
         found: Vec<Violation>,
     ) -> Result<Option<Outcome>, SupervisorError> {
         if attempt.running {
-            if let Err(detail) = self.stop_and_drain(agent, source) {
-                attempt.running = false;
+            attempt.running = false;
+            let detail = match self.stop_and_drain(agent, source)? {
+                Drain::Exited => None,
+                Drain::StopFailed(detail) => Some(detail),
+                // The agent is about to be resumed: a late Exit from the stopped process would
+                // read as the resumed one ending, so don't resume.
+                Drain::Incomplete => Some("the stopped agent's exit was not seen".to_owned()),
+            };
+            if let Some(detail) = detail {
                 return self
                     .escalate(
                         agent,
@@ -403,7 +476,6 @@ impl Supervisor {
                     )
                     .map(Some);
             }
-            attempt.running = false;
             if let Err(err) = self.handoff.reclaim(&self.root) {
                 let detail = err.to_string();
                 return self
@@ -539,7 +611,9 @@ impl Supervisor {
             .record_detector_hit(detector.name(), &details, now)?;
         if attempt.running {
             attempt.running = false;
-            if let Err(detail) = self.stop_and_drain(agent, source) {
+            // An incomplete drain is recorded and is no reason to escalate here: a retry starts
+            // a fresh agent run, which a late event of this one can't reach.
+            if let Drain::StopFailed(detail) = self.stop_and_drain(agent, source)? {
                 return self.escalate(
                     agent,
                     source,
@@ -582,7 +656,7 @@ impl Supervisor {
     ) -> Result<Outcome, SupervisorError> {
         if attempt.running {
             attempt.running = false;
-            if let Err(stop) = self.stop_and_drain(agent, source) {
+            if let Drain::StopFailed(stop) = self.stop_and_drain(agent, source)? {
                 self.record_action("stop_failed", None, &stop)?;
             }
         }
@@ -598,30 +672,29 @@ impl Supervisor {
         &mut self,
         agent: &mut dyn AgentRun,
         source: &mut dyn EventSource,
-    ) -> Result<(), String> {
-        let stopped = agent.stop().map_err(|err| err.to_string());
-        self.record_action("stop", None, "")
-            .map_err(|e| e.to_string())?;
-        stopped?;
+    ) -> Result<Drain, SupervisorError> {
+        let stopped = agent.stop();
+        self.record_action("stop", None, "")?;
+        if let Err(err) = stopped {
+            return Ok(Drain::StopFailed(err.to_string()));
+        }
         let deadline = self.clock.now() + self.settings.drain_timeout;
         loop {
             let left = since(deadline, self.clock.now());
             if left.is_zero() {
-                // AgentRun::stop is expected to return only once the process's Exit is queued;
-                // say so in the record when it wasn't.
-                self.record_action("drain_incomplete", None, "")
-                    .map_err(|e| e.to_string())?;
-                return Ok(());
+                // AgentRun::stop is expected to return only once the process's Exit is queued.
+                self.record_action("drain_incomplete", None, "")?;
+                return Ok(Drain::Incomplete);
             }
             match source.next(agent, left) {
                 Next::Event(event) => {
-                    self.record_event(&event).map_err(|e| e.to_string())?;
+                    self.record_event(&event)?;
                     if matches!(event, AgentEvent::Exit { .. }) {
-                        return Ok(());
+                        return Ok(Drain::Exited);
                     }
                 }
                 Next::Timeout => {}
-                Next::Closed => return Ok(()),
+                Next::Closed => return Ok(Drain::Exited),
             }
         }
     }
