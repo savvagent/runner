@@ -1,0 +1,586 @@
+//! A fake Savvagent MCP server for tests (feature `testkit`): an in-memory Tower with the claim
+//! rules the runner relies on, a log of every call, knobs to make it unreachable or refuse, an
+//! in-process [`Transport`] (for paused-time tests: no sockets) and the same handler served over
+//! HTTP on 127.0.0.1 (for wire tests).
+//!
+//! The rules mirror Tower's (savvagent-services `tower-core/src/jobs.rs`): a claim's TTL is
+//! clamped to 60..=3600 s (900 by default); renewing needs the claim's token and, when given, the
+//! matching `expectedAttempts`, and can't revive an expired claim; `complete_job` and `fail_job`
+//! accept an expired claim's token until someone reclaims the job; refusals are JSON-RPC errors
+//! with `data.code` and `data.retriable`. Time is `tokio::time::Instant`, so expiry follows a
+//! paused test clock.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::time::Instant;
+
+use crate::transport::{BoxFuture, Transport, TransportError};
+
+/// The failure kinds `fail_job` accepts.
+const FAILURE_KINDS: [&str; 8] = [
+    "CONTEXT_MISSING",
+    "TOOL_ERROR",
+    "HALLUCINATED_API",
+    "INFINITE_LOOP",
+    "SPEC_AMBIGUOUS",
+    "GATE_FAILED",
+    "BLOCKED_ON_HUMAN",
+    "OTHER",
+];
+
+/// One message the fake was sent (a `tools/call`), or tried to be sent while unreachable.
+#[derive(Debug, Clone)]
+pub struct Call {
+    pub tool: String,
+    pub args: Value,
+    pub at: Instant,
+    /// False when the fake was unreachable and refused it.
+    pub reached: bool,
+}
+
+/// A job's claim as the fake holds it.
+#[derive(Debug, Clone)]
+pub struct FakeClaim {
+    pub attempts: i32,
+    pub token: String,
+    pub expires_at: Instant,
+    pub agent: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct FakeJob {
+    id: String,
+    ticket: String,
+    repo: String,
+    status: &'static str,
+    attempts: i32,
+    claim: Option<FakeClaim>,
+    failure: Option<(String, String)>,
+    result: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct FakeAgent {
+    name: String,
+    token: String,
+    seen: Instant,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    unreachable: bool,
+    sse: bool,
+    jobs: Vec<FakeJob>,
+    agents: Vec<FakeAgent>,
+    calls: Vec<Call>,
+    refuse_renewals: HashMap<String, String>,
+    refuse_claims: HashMap<String, String>,
+    refuse_finishes: HashMap<String, String>,
+    omit_token: Vec<String>,
+    rotate_tokens: bool,
+    minted: u64,
+}
+
+/// The fake server.
+#[derive(Debug, Default)]
+pub struct FakeTower {
+    inner: Mutex<Inner>,
+}
+
+type ToolResult = Result<Value, (String, bool)>;
+
+fn refuse(code: &str) -> (String, bool) {
+    (code.to_owned(), false)
+}
+
+impl FakeTower {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Adds a pending job for issue `ticket` in `repo`.
+    pub fn add_job(&self, id: &str, ticket: &str, repo: &str) {
+        self.lock().jobs.push(FakeJob {
+            id: id.to_owned(),
+            ticket: ticket.to_owned(),
+            repo: repo.to_owned(),
+            status: "pending",
+            attempts: 0,
+            claim: None,
+            failure: None,
+            result: None,
+        });
+    }
+
+    /// While false, every message fails as unreachable (and is logged with `reached: false`).
+    pub fn set_reachable(&self, reachable: bool) {
+        self.lock().unreachable = !reachable;
+    }
+
+    /// Answer over HTTP as `text/event-stream` instead of JSON.
+    pub fn answer_as_sse(&self, sse: bool) {
+        self.lock().sse = sse;
+    }
+
+    /// Refuse every `renew_claim` of `job` with Tower code `code` (not retriable).
+    pub fn refuse_renewals(&self, job: &str, code: &str) {
+        self.lock()
+            .refuse_renewals
+            .insert(job.to_owned(), code.to_owned());
+    }
+
+    /// Refuse every `claim_jobs` naming `job` with Tower code `code` (not retriable).
+    pub fn refuse_claims(&self, job: &str, code: &str) {
+        self.lock()
+            .refuse_claims
+            .insert(job.to_owned(), code.to_owned());
+    }
+
+    /// Refuse every `complete_job` and `fail_job` of `job` with Tower code `code` (not
+    /// retriable).
+    pub fn refuse_finishes(&self, job: &str, code: &str) {
+        self.lock()
+            .refuse_finishes
+            .insert(job.to_owned(), code.to_owned());
+    }
+
+    /// Answer every successful `renew_claim` with a fresh `claimToken`, which replaces the old
+    /// one (Tower may rotate a claim's token on renewal).
+    pub fn rotate_tokens_on_renew(&self) {
+        self.lock().rotate_tokens = true;
+    }
+
+    /// Answer a claim of `job` without its `claimToken`.
+    pub fn omit_claim_token(&self, job: &str) {
+        self.lock().omit_token.push(job.to_owned());
+    }
+
+    /// Every `tools/call` so far, in order.
+    pub fn calls(&self) -> Vec<Call> {
+        self.lock().calls.clone()
+    }
+
+    /// The calls of one tool that reached the fake.
+    pub fn calls_named(&self, tool: &str) -> Vec<Call> {
+        self.calls()
+            .into_iter()
+            .filter(|c| c.tool == tool && c.reached)
+            .collect()
+    }
+
+    /// The calls of one tool, reached or not.
+    pub fn attempts_named(&self, tool: &str) -> Vec<Call> {
+        self.calls()
+            .into_iter()
+            .filter(|c| c.tool == tool)
+            .collect()
+    }
+
+    /// The job's live or lapsed claim.
+    pub fn claim_of(&self, job: &str) -> Option<FakeClaim> {
+        self.lock()
+            .jobs
+            .iter()
+            .find(|j| j.id == job)
+            .and_then(|j| j.claim.clone())
+    }
+
+    /// `pending`, `in-progress`, `completed` or `failed`.
+    pub fn job_status(&self, job: &str) -> Option<&'static str> {
+        self.lock()
+            .jobs
+            .iter()
+            .find(|j| j.id == job)
+            .map(|j| j.status)
+    }
+
+    /// A failed job's failure kind and error.
+    pub fn failure_of(&self, job: &str) -> Option<(String, String)> {
+        self.lock()
+            .jobs
+            .iter()
+            .find(|j| j.id == job)
+            .and_then(|j| j.failure.clone())
+    }
+
+    /// A completed job's result text.
+    pub fn result_of(&self, job: &str) -> Option<String> {
+        self.lock()
+            .jobs
+            .iter()
+            .find(|j| j.id == job)
+            .and_then(|j| j.result.clone())
+    }
+
+    /// An in-process transport to this fake: no sockets, so paused-time tests stay
+    /// deterministic.
+    pub fn transport(self: &Arc<Self>) -> Arc<dyn Transport> {
+        Arc::new(InProcess(Arc::clone(self)))
+    }
+
+    /// Serves the fake over HTTP on 127.0.0.1 at `/mcp`, requiring `Authorization: Bearer
+    /// <token>`. After [`FakeTower::answer_as_sse`], answers come as an SSE stream.
+    pub async fn serve_http(
+        self: &Arc<Self>,
+        token: &str,
+    ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+        use axum::body::Bytes;
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::{IntoResponse, Response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let fake = Arc::clone(self);
+        let expected = format!("Bearer {token}");
+        let handler = move |headers: HeaderMap, body: Bytes| {
+            let fake = Arc::clone(&fake);
+            let expected = expected.clone();
+            async move {
+                let authorized = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    == Some(expected.as_str());
+                if !authorized {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                let Ok(message) = serde_json::from_slice::<Value>(&body) else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                match fake.deliver(message) {
+                    Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    Ok(None) => StatusCode::ACCEPTED.into_response(),
+                    Ok(Some(answer)) => {
+                        let sse = fake.lock().sse;
+                        let (kind, body) = if sse {
+                            (
+                                "text/event-stream",
+                                format!("event: message\ndata: {answer}\n\n"),
+                            )
+                        } else {
+                            ("application/json", answer.to_string())
+                        };
+                        Response::builder()
+                            .header(header::CONTENT_TYPE, kind)
+                            .body(axum::body::Body::from(body))
+                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                    }
+                }
+            }
+        };
+        let app = axum::Router::new().route("/mcp", axum::routing::post(handler));
+        let task = tokio::spawn(async move {
+            // The fake lives as long as the test; a serve error ends it.
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok((addr, task))
+    }
+
+    /// One JSON-RPC message in, its answer out (`Ok(None)` for a notification).
+    fn deliver(&self, message: Value) -> Result<Option<Value>, TransportError> {
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = message.get("id").cloned();
+        let tool = (method == "tools/call").then(|| {
+            (
+                message["params"]["name"].as_str().unwrap_or("").to_owned(),
+                message["params"]["arguments"].clone(),
+            )
+        });
+        let mut inner = self.lock();
+        if inner.unreachable {
+            if let Some((tool, args)) = tool {
+                inner.calls.push(Call {
+                    tool,
+                    args,
+                    at: Instant::now(),
+                    reached: false,
+                });
+            }
+            return Err(TransportError::Unreachable("connection refused".into()));
+        }
+        let Some(id) = id else { return Ok(None) };
+        let outcome = match (method, tool) {
+            ("initialize", _) => Ok(json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fake-tower", "version": "0"},
+            })),
+            ("tools/call", Some((tool, args))) => {
+                inner.calls.push(Call {
+                    tool: tool.clone(),
+                    args: args.clone(),
+                    at: Instant::now(),
+                    reached: true,
+                });
+                inner.call(&tool, &args).map(|value| {
+                    json!({
+                        "structuredContent": value,
+                        "content": [{"type": "text", "text": value.to_string()}],
+                    })
+                })
+            }
+            _ => Err(("method_not_found".to_owned(), false)),
+        };
+        Ok(Some(match outcome {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err((code, retriable)) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32602,
+                    "message": format!("refused: {code}"),
+                    "data": {"code": code, "retriable": retriable},
+                },
+            }),
+        }))
+    }
+}
+
+impl Inner {
+    fn mint(&mut self, prefix: &str) -> String {
+        self.minted += 1;
+        format!("{prefix}fake{:016}", self.minted)
+    }
+
+    fn job_mut(&mut self, id: &str) -> Result<&mut FakeJob, (String, bool)> {
+        self.jobs
+            .iter_mut()
+            .find(|j| j.id == id)
+            .ok_or_else(|| refuse("job_not_found"))
+    }
+
+    /// Checks an `agentToken` argument, when one is given: it must be an identity's current
+    /// token.
+    fn check_agent(&mut self, args: &Value) -> Result<Option<String>, (String, bool)> {
+        let Some(token) = args.get("agentToken").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let now = Instant::now();
+        let agent = self
+            .agents
+            .iter_mut()
+            .find(|a| a.token == token)
+            .ok_or_else(|| refuse("invalid_agent_token"))?;
+        agent.seen = now;
+        Ok(Some(agent.name.clone()))
+    }
+
+    fn call(&mut self, tool: &str, args: &Value) -> ToolResult {
+        match tool {
+            "register_agent" => self.register_agent(args),
+            "ready" => {
+                self.check_agent(args)?;
+                let repo = args.get("repo").and_then(Value::as_str);
+                let now = Instant::now();
+                let jobs: Vec<Value> = self
+                    .jobs
+                    .iter()
+                    .filter(|j| repo.is_none_or(|r| r == j.repo))
+                    .filter(|j| {
+                        j.status == "pending"
+                            || (j.status == "in-progress"
+                                && j.claim.as_ref().is_some_and(|c| c.expires_at <= now))
+                    })
+                    .map(job_json)
+                    .collect();
+                Ok(json!({ "jobs": jobs }))
+            }
+            "claim_jobs" => self.claim_jobs(args),
+            "renew_claim" => self.renew_claim(args),
+            "complete_job" | "fail_job" => self.finish(tool, args),
+            "get_job" => {
+                let id = args["job"].as_str().unwrap_or("");
+                let job = self.job_mut(id)?;
+                Ok(json!({ "job": job_json(job) }))
+            }
+            "record_evidence" | "escalate_issue" | "add_issue_note" | "file_issue"
+            | "close_issue" => Ok(json!({ "ok": true })),
+            _ => Err(refuse("unknown_tool")),
+        }
+    }
+
+    fn register_agent(&mut self, args: &Value) -> ToolResult {
+        let name = args["name"].as_str().unwrap_or("");
+        let valid = (1..=64).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'-'));
+        if !valid {
+            return Err(refuse("invalid_argument"));
+        }
+        let takeover = args["takeover"].as_bool().unwrap_or(false);
+        let now = Instant::now();
+        let token = self.mint("sav_agt_");
+        let host = args.get("host").cloned().unwrap_or(Value::Null);
+        match self
+            .agents
+            .iter_mut()
+            .find(|a| a.name.eq_ignore_ascii_case(name))
+        {
+            Some(agent) => {
+                if !takeover && now.duration_since(agent.seen) < Duration::from_secs(120) {
+                    return Err(refuse("agent_in_use"));
+                }
+                agent.token = token.clone();
+                agent.seen = now;
+            }
+            None => self.agents.push(FakeAgent {
+                name: name.to_owned(),
+                token: token.clone(),
+                seen: now,
+            }),
+        }
+        Ok(json!({ "agent": {"name": name, "host": host}, "agentToken": token }))
+    }
+
+    fn claim_jobs(&mut self, args: &Value) -> ToolResult {
+        let agent = self.check_agent(args)?;
+        let ids: Vec<String> = args["jobs"]
+            .as_array()
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ttl = args["ttl"].as_i64().unwrap_or(900).clamp(60, 3600);
+        let now = Instant::now();
+        for id in &ids {
+            if let Some(code) = self.refuse_claims.get(id) {
+                return Err(refuse(code));
+            }
+            let job = self.job_mut(id)?;
+            let lapsed = job.claim.as_ref().is_some_and(|c| c.expires_at <= now);
+            if !(job.status == "pending" || (job.status == "in-progress" && lapsed)) {
+                return Err(refuse("already_claimed"));
+            }
+        }
+        let mut out = Vec::new();
+        for id in ids {
+            let token = self.mint("sav_clm_");
+            let omit = self.omit_token.contains(&id);
+            let job = self.job_mut(&id)?;
+            job.status = "in-progress";
+            job.attempts += 1;
+            job.claim = Some(FakeClaim {
+                attempts: job.attempts,
+                token: token.clone(),
+                expires_at: now + Duration::from_secs(ttl.unsigned_abs()),
+                agent: agent.clone(),
+            });
+            let mut value = job_json(job);
+            value["context"] = json!({"issue": {"key": job.ticket}});
+            if !omit {
+                value["claimToken"] = json!(token);
+            }
+            out.push(value);
+        }
+        Ok(json!({ "jobs": out }))
+    }
+
+    /// The claim `args` acts for, checked like Tower: the token, and `expectedAttempts` when
+    /// given. `allow_lapsed` accepts an expired claim nobody has reclaimed.
+    fn held(&mut self, args: &Value, allow_lapsed: bool) -> Result<&mut FakeJob, (String, bool)> {
+        let id = args["job"].as_str().unwrap_or("").to_owned();
+        let now = Instant::now();
+        if self
+            .jobs
+            .iter()
+            .any(|j| j.id == id && j.status != "in-progress")
+        {
+            return Err(refuse("not_claim_holder"));
+        }
+        // A claim answered without its token (`omit_claim_token`) acts as one that has none.
+        let tokenless = self.omit_token.contains(&id);
+        let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) else {
+            return Err(refuse("job_not_found"));
+        };
+        let Some(claim) = job.claim.as_ref() else {
+            return Err(refuse("not_claim_holder"));
+        };
+        if !tokenless && args["claimToken"].as_str() != Some(claim.token.as_str()) {
+            return Err(refuse("not_claim_holder"));
+        }
+        let expected = args.get("expectedAttempts").and_then(Value::as_i64);
+        if expected.is_some_and(|expected| expected != i64::from(claim.attempts)) {
+            return Err(refuse("not_claim_holder"));
+        }
+        if !allow_lapsed && claim.expires_at <= now {
+            return Err(refuse("not_claim_holder"));
+        }
+        Ok(job)
+    }
+
+    fn renew_claim(&mut self, args: &Value) -> ToolResult {
+        self.check_agent(args)?;
+        let id = args["job"].as_str().unwrap_or("");
+        if let Some(code) = self.refuse_renewals.get(id) {
+            return Err(refuse(code));
+        }
+        let ttl = args["ttl"].as_i64().unwrap_or(900).clamp(60, 3600);
+        let now = Instant::now();
+        let new_token = self.rotate_tokens.then(|| self.mint("sav_clm_"));
+        let job = self.held(args, false)?;
+        if let Some(claim) = job.claim.as_mut() {
+            claim.expires_at = now + Duration::from_secs(ttl.unsigned_abs());
+            if let Some(token) = &new_token {
+                claim.token.clone_from(token);
+            }
+        }
+        let mut answer = json!({ "job": job_json(job) });
+        if let Some(token) = new_token {
+            answer["claimToken"] = json!(token);
+        }
+        Ok(answer)
+    }
+
+    fn finish(&mut self, tool: &str, args: &Value) -> ToolResult {
+        if let Some(code) = self.refuse_finishes.get(args["job"].as_str().unwrap_or("")) {
+            return Err(refuse(code));
+        }
+        let kind = args.get("failureKind").and_then(Value::as_str);
+        if tool == "fail_job" && kind.is_some_and(|k| !FAILURE_KINDS.contains(&k)) {
+            return Err(refuse("invalid_argument"));
+        }
+        let job = self.held(args, true)?;
+        job.claim = None;
+        if tool == "complete_job" {
+            job.status = "completed";
+            job.result = args["result"].as_str().map(str::to_owned);
+        } else {
+            job.status = "failed";
+            job.failure = Some((
+                kind.unwrap_or("").to_owned(),
+                args["error"].as_str().unwrap_or("").to_owned(),
+            ));
+        }
+        Ok(json!({ "job": job_json(job) }))
+    }
+}
+
+fn job_json(job: &FakeJob) -> Value {
+    json!({
+        "id": job.id,
+        "attempts": job.attempts,
+        "status": job.status,
+        "ticketRef": job.ticket,
+        "title": job.ticket,
+        "ticketStale": false,
+    })
+}
+
+struct InProcess(Arc<FakeTower>);
+
+impl Transport for InProcess {
+    fn send(&self, message: Value) -> BoxFuture<'_, Result<Option<Value>, TransportError>> {
+        Box::pin(async move { self.0.deliver(message) })
+    }
+}
