@@ -5,8 +5,18 @@ agent (Claude Code first) on each one in a sandbox. The coordination protocol, v
 decision that a job is done and the delivery of its pull request are owned by the runner's code,
 not by the model. It talks to Savvagent only over the public MCP endpoint.
 
-This repository is at its bootstrap stage: the binary prints its version and help, and the runner
-itself lands in later stories.
+The runner itself is still landing story by story. Today the binary reads its run store:
+
+```sh
+savvagent-runner status          # one line per job: issue, phase, elapsed, retries, cost
+savvagent-runner show <job>      # a job's phase timeline and detector hits
+savvagent-runner logs <job>      # a job's raw events
+```
+
+The run store lives in `$XDG_DATA_HOME/savvagent-runner/runs/` (by default
+`~/.local/share/savvagent-runner/runs/`), one private directory per job; `--runs-dir` points the
+commands elsewhere. A target repository describes its gates, scope and thresholds in
+`.savvagent/runner.toml`.
 
 ## Platform support
 

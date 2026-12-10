@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "job": "job-103",
+  "issue": "RUN-12",
+  "current": {"phase": "escalated"},
+  "started_at": "2026-12-09T08:00:00Z",
+  "updated_at": "2026-12-09T08:00:45Z",
+  "retries": 0,
+  "cost_usd": 0.0,
+  "timeline": [
+    {"phase": "claimed", "at": "2026-12-09T08:00:00Z"},
+    {"phase": "escalated", "at": "2026-12-09T08:00:45Z"}
+  ],
+  "detector_hits": []
+}
