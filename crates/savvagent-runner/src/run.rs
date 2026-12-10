@@ -1,0 +1,507 @@
+//! `savvagent-runner run`: reads the host configuration and the three secrets, builds every slot's
+//! sandbox and agent and every repository's pusher and forge, and runs the
+//! [`Runner`](savvagent_runner_slot::Runner) until SIGINT or SIGTERM.
+//!
+//! The order matters. The secrets are read first and registered with the run store's redactor
+//! before any run exists; everything that can be checked on this machine (directories, sandbox
+//! host setup, the `claude` version) is built before the first call to Savvagent, so a bad host
+//! fails without registering agent identities.
+
+use std::fmt::Display;
+use std::fs::{DirBuilder, Permissions};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use savvagent_run_store::RunStore;
+use savvagent_runner_agent::claude::{ClaudeCodeAdapter, ClaudeConfig};
+use savvagent_runner_agent::{AgentAdapter as _, ApiKey};
+use savvagent_runner_deliver::{GhCli, GhSettings, GitPusher};
+use savvagent_runner_mcp::McpClient;
+use savvagent_runner_mcp::auth;
+use savvagent_runner_mcp::state::StateDir;
+use savvagent_runner_mcp::{
+    DispatchConfig, Dispatcher, HttpTransport, Secret, TowerApi, Transport,
+};
+use savvagent_runner_prepare::SandboxCommand;
+use savvagent_runner_slot::{ExecutorWorkshop, RepoTools, Runner, RunnerSettings, SlotTools};
+use savvagent_runner_supervisor::CommitIdentity;
+use savvagent_sandbox::{Executor, SandboxConfig, SubordinateIds};
+use tokio::signal::unix::{Signal, SignalKind, signal};
+
+use crate::host_config::{HostConfig, RepoConfig, default_path_from_env};
+
+/// The longest runtime directory path: the egress and model sockets inside it must fit in a
+/// unix socket address (108 bytes).
+const MAX_RUNTIME_DIR_BYTES: usize = 64;
+
+/// Why `run` stopped. The text never holds a secret.
+#[derive(Debug)]
+pub struct RunError(String);
+
+impl Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RunError {}
+
+/// An error mapper that says what was being done.
+fn ctx<E: Display>(what: impl Display) -> impl FnOnce(E) -> RunError {
+    move |err| RunError(format!("{what}: {err}"))
+}
+
+/// The three secrets, in the order they are read.
+pub struct Secrets {
+    pub savvagent: Secret,
+    pub anthropic: Secret,
+    pub github: Secret,
+}
+
+impl Secrets {
+    /// From the environment, else the keyring. The errors say where to put a missing one.
+    pub fn read() -> Result<Self, RunError> {
+        Ok(Self {
+            savvagent: auth::api_token().map_err(|e| RunError(e.to_string()))?,
+            anthropic: auth::anthropic_api_key().map_err(|e| RunError(e.to_string()))?,
+            github: auth::github_token().map_err(|e| RunError(e.to_string()))?,
+        })
+    }
+
+    /// Registers every secret with the store's redactor. A secret too short to be redacted is
+    /// refused: it could not be kept out of a run record.
+    pub fn register(&self, store: &RunStore) -> Result<(), RunError> {
+        for (what, secret) in [
+            ("Savvagent API token", &self.savvagent),
+            ("Anthropic API key", &self.anthropic),
+            ("GitHub token", &self.github),
+        ] {
+            if !store.register_secret(secret.expose()) {
+                return Err(RunError(format!(
+                    "the {what} is too short to be a real one (it could not be redacted from run records)"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Where the runner keeps its directories.
+#[derive(Debug, Clone)]
+pub struct Layout {
+    /// `$XDG_STATE_HOME/savvagent-runner`.
+    state: PathBuf,
+    /// `$XDG_RUNTIME_DIR/savvagent-runner`.
+    runtime: PathBuf,
+}
+
+impl Layout {
+    pub fn new(state: PathBuf, runtime: PathBuf) -> Self {
+        Self { state, runtime }
+    }
+
+    /// From `XDG_STATE_HOME` (else `~/.local/state`) and `XDG_RUNTIME_DIR`, which must be an
+    /// absolute path: there is no fallback to a shared directory such as `/tmp`.
+    pub fn from_env() -> Result<Self, RunError> {
+        let state = StateDir::default_path().map_err(ctx("state directory"))?;
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| {
+                RunError(
+                    "XDG_RUNTIME_DIR is not set to an absolute path (the sandbox's sockets live there)"
+                        .into(),
+                )
+            })?;
+        Ok(Self::new(state, runtime.join("savvagent-runner")))
+    }
+
+    pub fn state(&self) -> &Path {
+        &self.state
+    }
+
+    /// Slot `n`'s home, `<state>/slots/<n>`.
+    pub fn slot_home(&self, n: u32) -> PathBuf {
+        self.state.join("slots").join(n.to_string())
+    }
+
+    /// Slot `n`'s runtime directory, `<runtime>/<n>`.
+    pub fn runtime_dir(&self, n: u32) -> PathBuf {
+        self.runtime.join(n.to_string())
+    }
+
+    /// The gh configuration directory of repository `slug`.
+    pub fn gh_dir(&self, slug: &str) -> PathBuf {
+        self.state.join("gh").join(slug)
+    }
+
+    /// Makes slot `n`'s home and runtime directory and returns them.
+    ///
+    /// The runtime directory is 0700: the sandbox's sockets are in it and the slot must not
+    /// reach them. The home is 0711 (owner only may list or write, anyone may pass through): the
+    /// runner makes each job's agent home inside it and hands that, 0700, to the slot's uid, so
+    /// the slot has to be able to walk through the home to it.
+    pub fn prepare_slot(&self, n: u32) -> Result<(PathBuf, PathBuf), RunError> {
+        let home = self.slot_home(n);
+        let runtime = self.runtime_dir(n);
+        if runtime.as_os_str().len() > MAX_RUNTIME_DIR_BYTES {
+            return Err(RunError(format!(
+                "the runtime directory {} is longer than {MAX_RUNTIME_DIR_BYTES} bytes; the \
+                 sandbox's socket paths would not fit (use a shorter XDG_RUNTIME_DIR)",
+                runtime.display()
+            )));
+        }
+        if let Some(slots) = home.parent() {
+            private_dir(slots, 0o700)?;
+        }
+        private_dir(&home, 0o711)?;
+        private_dir(&self.runtime, 0o700)?;
+        private_dir(&runtime, 0o700)?;
+        Ok((home, runtime))
+    }
+
+    /// Makes repository `slug`'s gh configuration directory (0700) and returns it.
+    pub fn prepare_gh(&self, slug: &str) -> Result<PathBuf, RunError> {
+        let parent = self.state.join("gh");
+        private_dir(&parent, 0o700)?;
+        let dir = self.gh_dir(slug);
+        private_dir(&dir, 0o700)?;
+        Ok(dir)
+    }
+}
+
+/// Creates `path` (and missing parents, with the same mode) if needed, then insists it is a real
+/// directory owned by this user and sets its mode.
+fn private_dir(path: &Path, mode: u32) -> Result<(), RunError> {
+    let what = || format!("directory {}", path.display());
+    DirBuilder::new()
+        .recursive(true)
+        .mode(mode)
+        .create(path)
+        .map_err(ctx(what()))?;
+    // `symlink_metadata`: a symlink put there by someone else is refused, not followed.
+    let meta = std::fs::symlink_metadata(path).map_err(ctx(what()))?;
+    if !meta.is_dir() {
+        return Err(RunError(format!("{} is not a directory", path.display())));
+    }
+    if meta.uid() != rustix::process::getuid().as_raw() {
+        return Err(RunError(format!(
+            "{} is not owned by the runner's user",
+            path.display()
+        )));
+    }
+    std::fs::set_permissions(path, Permissions::from_mode(mode)).map_err(ctx(what()))
+}
+
+/// One pusher and one forge per configured repository.
+pub fn build_repos(
+    config: &HostConfig,
+    layout: &Layout,
+    github: &Secret,
+    store: &RunStore,
+) -> Result<Vec<RepoTools>, RunError> {
+    config
+        .repos
+        .iter()
+        .map(|repo| build_repo(config, repo, layout, github, store))
+        .collect()
+}
+
+fn build_repo(
+    config: &HostConfig,
+    repo: &RepoConfig,
+    layout: &Layout,
+    github: &Secret,
+    store: &RunStore,
+) -> Result<RepoTools, RunError> {
+    let pusher = GitPusher::new(&repo.clone, &repo.remote)
+        .map_err(ctx(format!("repository {}", repo.slug)))?;
+    let forge = GhCli::new(
+        GhSettings {
+            program: config.gh.clone(),
+            repo: repo.github.clone(),
+            host: "github.com".to_owned(),
+            token: github.clone(),
+            config_dir: layout.prepare_gh(&repo.slug)?,
+            merge_author_email: None,
+        },
+        store,
+    )
+    .map_err(ctx(format!("repository {}", repo.slug)))?;
+    Ok(RepoTools {
+        slug: repo.slug.clone(),
+        clone: repo.clone.clone(),
+        remote: repo.remote.clone(),
+        default_branch: repo.trunk.clone(),
+        pusher: Arc::new(pusher),
+        forge: Arc::new(forge),
+    })
+}
+
+/// The sandbox and agent of slot `n` (1-based).
+pub fn build_slot(
+    config: &HostConfig,
+    layout: &Layout,
+    ids: &SubordinateIds,
+    n: u32,
+    key: &ApiKey,
+) -> Result<SlotTools, RunError> {
+    let what = format!("slot {n}");
+    let (home, runtime) = layout.prepare_slot(n)?;
+    let slot = ids.slot(n).map_err(ctx(&what))?;
+    let sandbox = SandboxConfig::new(slot, home, config.helper.clone(), runtime);
+    let exec = Arc::new(Executor::new(sandbox).map_err(ctx(&what))?);
+    let claude = ClaudeConfig::new(&config.claude, key.clone()).map_err(ctx(&what))?;
+    let adapter = ClaudeCodeAdapter::new(claude, exec.clone());
+    let info = adapter.preflight().map_err(ctx(&what))?;
+    eprintln!(
+        "savvagent-runner: slot {n}: {} {}",
+        crate::commands::printable(info.id),
+        crate::commands::printable(&info.version)
+    );
+    Ok(SlotTools {
+        workshop: Arc::new(ExecutorWorkshop::new(exec, SandboxCommand::new())),
+        adapter: Arc::new(adapter),
+    })
+}
+
+/// SIGINT and SIGTERM, registered up front so none is missed while the runner starts.
+struct Signals {
+    int: Signal,
+    term: Signal,
+}
+
+impl Signals {
+    fn new() -> Result<Self, RunError> {
+        Ok(Self {
+            int: signal(SignalKind::interrupt()).map_err(ctx("cannot watch SIGINT"))?,
+            term: signal(SignalKind::terminate()).map_err(ctx("cannot watch SIGTERM"))?,
+        })
+    }
+
+    async fn wait(&mut self) {
+        tokio::select! {
+            _ = self.int.recv() => {}
+            _ = self.term.recv() => {}
+        }
+    }
+}
+
+/// Runs the runner until it is told to stop. Builds its own multi-thread runtime.
+pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>) -> Result<(), RunError> {
+    // Secrets first, then the store they are registered with, then nothing else is touched.
+    let secrets = Secrets::read()?;
+    let root = match runs_dir {
+        Some(dir) => dir,
+        None => RunStore::default_root().map_err(ctx("run store"))?,
+    };
+    let store = RunStore::open(root);
+    secrets.register(&store)?;
+
+    let path = match config {
+        Some(path) => path,
+        None => default_path_from_env().map_err(|e| RunError(e.to_string()))?,
+    };
+    let config = HostConfig::load(&path).map_err(|e| RunError(e.to_string()))?;
+
+    let layout = Layout::from_env()?;
+    let state = StateDir::open(layout.state()).map_err(ctx("state directory"))?;
+    let repos = build_repos(&config, &layout, &secrets.github, &store)?;
+    let key = ApiKey::new(secrets.anthropic.expose()).map_err(ctx("Anthropic API key"))?;
+    let ids = SubordinateIds::for_current_user().map_err(ctx("subordinate ids"))?;
+    let slots = (1..=config.slots)
+        .map(|n| build_slot(&config, &layout, &ids, n, &key))
+        .collect::<Result<Vec<_>, _>>()?;
+    let identity =
+        CommitIdentity::new(&config.commit_name, &config.commit_email).map_err(ctx("[commit]"))?;
+    let transport: Arc<dyn Transport> = Arc::new(
+        HttpTransport::new(&config.endpoint, secrets.savvagent.clone()).map_err(ctx("endpoint"))?,
+    );
+    let api = Arc::new(TowerApi::new(McpClient::new(transport)));
+    let dispatch = DispatchConfig {
+        repos: config.repos.iter().map(|r| r.slug.clone()).collect(),
+        slots: config.slots,
+        host: config.host.clone(),
+        name_prefix: "runner".to_owned(),
+    };
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(ctx("async runtime"))?;
+    runtime.block_on(async move {
+        let mut signals = Signals::new()?;
+        let started = tokio::select! {
+            started = Dispatcher::start(api, dispatch, state, store) => started,
+            () = signals.wait() => return Ok(()),
+        };
+        let dispatcher = Arc::new(started.map_err(ctx("cannot start"))?);
+        eprintln!(
+            "savvagent-runner: running {} slot(s) for {} repository(ies)",
+            config.slots,
+            config.repos.len()
+        );
+        Runner {
+            dispatcher,
+            repos,
+            slots,
+            identity,
+            settings: RunnerSettings::default(),
+        }
+        .run(signals.wait())
+        .await
+        .map_err(ctx("runner"))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout(root: &Path) -> Layout {
+        Layout::new(
+            root.join("state/savvagent-runner"),
+            root.join("run/savvagent-runner"),
+        )
+    }
+
+    /// `text` as a run of `store` would record it.
+    fn redacted(store: &RunStore, text: &str) -> String {
+        store
+            .create_run("job-1", "RUN-1", time::OffsetDateTime::UNIX_EPOCH)
+            .or_else(|_| store.run("job-1"))
+            .expect("run")
+            .redact_text(text)
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).expect("stat").permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn a_slot_gets_a_home_and_a_private_runtime_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let layout = layout(tmp.path());
+        let (home, runtime) = layout.prepare_slot(2).expect("prepare");
+        assert_eq!(home, tmp.path().join("state/savvagent-runner/slots/2"));
+        assert_eq!(runtime, tmp.path().join("run/savvagent-runner/2"));
+        assert_eq!(mode(&home), 0o711);
+        assert_eq!(mode(&runtime), 0o700);
+        assert_eq!(mode(home.parent().expect("slots")), 0o700);
+        assert_eq!(mode(runtime.parent().expect("root")), 0o700);
+        // Preparing again is fine, and tightens a directory someone loosened.
+        std::fs::set_permissions(&runtime, Permissions::from_mode(0o755)).expect("chmod");
+        layout.prepare_slot(2).expect("again");
+        assert_eq!(mode(&runtime), 0o700);
+    }
+
+    #[test]
+    fn gh_dirs_are_private_and_per_repository() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let layout = layout(tmp.path());
+        let a = layout.prepare_gh("runner").expect("a");
+        let b = layout.prepare_gh("other").expect("b");
+        assert_ne!(a, b);
+        assert_eq!(mode(&a), 0o700);
+        assert_eq!(mode(a.parent().expect("gh")), 0o700);
+    }
+
+    #[test]
+    fn a_symlinked_directory_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let layout = layout(tmp.path());
+        let slots = layout.state().join("slots");
+        std::fs::create_dir_all(&slots).expect("slots");
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).expect("elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, slots.join("1")).expect("symlink");
+        let err = layout.prepare_slot(1).expect_err("symlink");
+        assert!(err.to_string().contains("not a directory"), "{err}");
+    }
+
+    #[test]
+    fn a_long_runtime_path_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let long = tmp.path().join("r".repeat(80));
+        let layout = Layout::new(tmp.path().join("state"), long);
+        let err = layout.prepare_slot(1).expect_err("too long");
+        assert!(err.to_string().contains("shorter XDG_RUNTIME_DIR"), "{err}");
+        assert!(!tmp.path().join("state/slots").exists(), "nothing was made");
+    }
+
+    #[test]
+    fn secrets_register_and_a_short_one_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = RunStore::open(tmp.path().join("runs"));
+        let secrets = Secrets {
+            savvagent: Secret::new("fake-savvagent-token-0001"),
+            anthropic: Secret::new("fake-anthropic-key-0002"),
+            github: Secret::new("fake-github-token-0003"),
+        };
+        secrets.register(&store).expect("registers");
+        for s in [
+            "fake-savvagent-token-0001",
+            "fake-anthropic-key-0002",
+            "fake-github-token-0003",
+        ] {
+            assert!(!redacted(&store, s).contains(s), "{s} not redacted");
+        }
+        let short = Secrets {
+            github: Secret::new("short"),
+            ..secrets
+        };
+        let err = short.register(&store).expect_err("short");
+        assert!(
+            err.to_string().contains("GitHub token is too short"),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("short\""), "{err}");
+    }
+
+    fn host_config(root: &Path) -> HostConfig {
+        let clone = root.join("clone");
+        HostConfig::from_toml_str(
+            &format!(
+                "slots = 1\nhost = \"h\"\nclaude = \"/bin/true\"\ngh = \"/usr/bin/gh\"\n\
+                 helper = \"/bin/true\"\n[commit]\nname = \"n\"\nemail = \"e@example.com\"\n\
+                 [[repos]]\nslug = \"runner\"\ngithub = \"savvagent/runner\"\nclone = {:?}\n",
+                clone.display().to_string()
+            ),
+            || "h".into(),
+        )
+        .expect("config")
+    }
+
+    #[test]
+    fn repositories_get_tools_and_a_private_gh_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = RunStore::open(tmp.path().join("runs"));
+        let layout = layout(tmp.path());
+        let config = host_config(tmp.path());
+        let repos = build_repos(
+            &config,
+            &layout,
+            &Secret::new("fake-github-token-0003"),
+            &store,
+        )
+        .expect("repos");
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].slug, "runner");
+        assert_eq!(repos[0].remote, "origin");
+        assert_eq!(repos[0].default_branch, "main");
+        assert_eq!(mode(&layout.gh_dir("runner")), 0o700);
+        // The token was registered by the forge too.
+        assert!(!redacted(&store, "fake-github-token-0003").contains("fake-github"));
+    }
+
+    #[test]
+    fn a_too_short_github_token_is_refused_when_building_a_repo() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = RunStore::open(tmp.path().join("runs"));
+        let config = host_config(tmp.path());
+        let err = build_repos(&config, &layout(tmp.path()), &Secret::new("tiny"), &store)
+            .expect_err("short");
+        assert!(err.to_string().contains("repository runner"), "{err}");
+    }
+}
