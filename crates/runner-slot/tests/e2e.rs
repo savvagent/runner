@@ -81,6 +81,7 @@ async fn delivered_and_handed_off() {
     );
     assert_eq!(calls_for(&host, "await_deploy", "RUN-42"), 1);
     assert!(host.fake.calls_named("fail_job").is_empty());
+    host.assert_resolved_once("job-1", "RUN-42");
     host.assert_notes("job-1", "RUN-42");
     let timeline: Vec<String> = host
         .run("job-1")
@@ -124,7 +125,18 @@ async fn gate_failed() {
     assert!(host.renewals("job-1") >= 1);
     assert!(host.fake.calls_named("escalate_issue").is_empty());
     assert!(host.fake.calls_named("await_deploy").is_empty());
-    host.assert_notes("job-1", "RUN-43");
+    host.assert_resolved_once("job-1", "RUN-43");
+    host.assert_notes_are(
+        "RUN-43",
+        &[
+            "runner: claimed",
+            "runner: preparing",
+            "runner: working",
+            "runner: verifying",
+            "runner: delivering",
+            "runner: failed: delivery failed",
+        ],
+    );
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -156,7 +168,16 @@ async fn budget_exceeded_escalates() {
             .remote_head("feat/RUN-44-run-n-slots-end-to-end")
             .is_none()
     );
-    host.assert_notes("job-1", "RUN-44");
+    host.assert_resolved_once("job-1", "RUN-44");
+    host.assert_notes_are(
+        "RUN-44",
+        &[
+            "runner: claimed",
+            "runner: preparing",
+            "runner: working",
+            "runner: escalated: budget exceeded: spent $5.00 of $1.00",
+        ],
+    );
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -196,7 +217,17 @@ async fn escalated_by_the_agent() {
             .remote_head("feat/RUN-45-run-n-slots-end-to-end")
             .is_none()
     );
-    host.assert_notes("job-1", "RUN-45");
+    host.assert_resolved_once("job-1", "RUN-45");
+    host.assert_notes_are(
+        "RUN-45",
+        &[
+            "runner: claimed",
+            "runner: preparing",
+            "runner: working",
+            "runner: verifying",
+            "runner: escalated: the agent asked a person for a reason this repository allows",
+        ],
+    );
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -230,6 +261,7 @@ async fn claim_lost_stops_the_slot_without_resolving() {
     assert!(host.fake.calls_named("fail_job").is_empty());
     assert!(host.fake.calls_named("escalate_issue").is_empty());
     assert_eq!(host.fake.job_status("job-1"), Some("in-progress"));
+    host.assert_not_resolved("job-1", "RUN-46");
     host.assert_notes("job-1", "RUN-46");
 }
 
@@ -251,7 +283,7 @@ async fn restart_fails_a_job_mid_run_and_resumes_one_in_review() {
                 .iter()
                 .any(|n| n.starts_with("runner: delivered"))
     });
-    first.stop().await;
+    first.stop_keeping_claims().await;
     // The aborted job stops its agent; nothing is written for it.
     pump!(
         host,
@@ -289,6 +321,8 @@ async fn restart_fails_a_job_mid_run_and_resumes_one_in_review() {
         "one proof and one merge SHA, each sent once: {evidence:?}"
     );
     assert_eq!(calls_for(&host, "await_deploy", "RUN-48"), 1);
+    host.assert_resolved_once("job-1", "RUN-47");
+    host.assert_resolved_once("job-2", "RUN-48");
     host.assert_notes("job-2", "RUN-48");
 }
 
@@ -346,6 +380,8 @@ async fn slots_run_concurrently_and_a_lost_claim_stops_only_its_own() {
     assert!(host.fake.calls_named("fail_job").is_empty());
     assert_eq!(host.phase("job-2"), Phase::Done);
     assert!(host.renewals("job-2") >= 1);
+    host.assert_not_resolved("job-1", "RUN-49");
+    host.assert_resolved_once("job-2", "RUN-50");
     host.assert_notes("job-1", "RUN-49");
     host.assert_notes("job-2", "RUN-50");
 }
@@ -375,6 +411,7 @@ async fn a_bundle_without_checks_fails_context_missing() {
     assert_eq!(error, "the context bundle has no acceptance checks");
     assert_eq!(host.phase("job-1"), Phase::Failed);
     assert!(host.adapter.starts.lock().unwrap().is_empty());
+    host.assert_resolved_once("job-1", "RUN-51");
     assert_eq!(
         host.notes("RUN-51"),
         [
@@ -426,6 +463,7 @@ async fn a_red_full_gate_sends_the_job_back_once_and_the_fix_is_delivered() {
     // One branch, one PR: the fix went to the same PR.
     assert_eq!(host.forge.opened.lock().unwrap().len(), 1);
     assert!(host.renewals("job-1") >= 1);
+    host.assert_resolved_once("job-1", "RUN-52");
     host.assert_notes("job-1", "RUN-52");
 }
 
@@ -450,5 +488,206 @@ async fn a_runner_failure_is_tool_error_with_a_fixed_text() {
     );
     assert_eq!(host.phase("job-1"), Phase::Failed);
     assert!(host.workshop.homes_released.lock().unwrap().len() == 1);
+    host.assert_resolved_once("job-1", "RUN-53");
     host.assert_notes("job-1", "RUN-53");
+}
+
+/// A runner that must fail a delivered job it cannot watch any more: the delivery record of the
+/// job (left in review by a first runner) is changed by `edit` before a second runner starts.
+async fn restart_with_a_broken_record(
+    host: &Host,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> Running {
+    host.forge.set_mode(PrMode::OpenForever);
+    let first = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.phase_of("job-1") == Some(Phase::InReview)
+            && host
+                .notes("RUN-60")
+                .iter()
+                .any(|n| n.starts_with("runner: delivered"))
+    });
+    first.stop_keeping_claims().await;
+    let path = host.run("job-1").dir().join("delivery.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    edit(&mut record);
+    std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    host.start(1, DRAIN).await
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_review_that_cannot_continue_fails_the_job_and_removes_its_worktree() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-60");
+    host.adapter.script("job-1", [Script::delivers()]);
+    // The record no longer names the gated commit: no retry can fix that.
+    let second = restart_with_a_broken_record(&host, |record| {
+        record["gated"] = serde_json::Value::Null;
+    })
+    .await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("failed")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    second.stop().await;
+
+    assert_eq!(
+        host.fake.failure_of("job-1"),
+        Some(("TOOL_ERROR".to_owned(), "runner error: review".to_owned()))
+    );
+    assert_eq!(host.phase("job-1"), Phase::Failed);
+    assert_eq!(
+        host.workshop.discarded.lock().unwrap().as_slice(),
+        ["feat/RUN-60-run-n-slots-end-to-end"]
+    );
+    host.assert_resolved_once("job-1", "RUN-60");
+    assert_eq!(
+        host.notes("RUN-60").last().unwrap(),
+        "runner: failed: runner error: review stopped after errors it could not recover from"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_review_that_cannot_be_resumed_is_failed_and_its_worktree_removed() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-60");
+    host.adapter.script("job-1", [Script::delivers()]);
+    // A base that is not a commit id: the config cannot be read at it.
+    let second = restart_with_a_broken_record(&host, |record| {
+        record["base"] = serde_json::Value::String("not-a-commit".to_owned());
+    })
+    .await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("failed")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    second.stop().await;
+
+    assert_eq!(
+        host.fake.failure_of("job-1"),
+        Some((
+            "TOOL_ERROR".to_owned(),
+            "runner error: delivery hand-off".to_owned()
+        ))
+    );
+    assert_eq!(host.phase("job-1"), Phase::Failed);
+    assert_eq!(
+        host.workshop.discarded.lock().unwrap().as_slice(),
+        ["feat/RUN-60-run-n-slots-end-to-end"]
+    );
+    host.assert_resolved_once("job-1", "RUN-60");
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_escalation_tower_never_took_fails_the_job_instead_of_blocking_it_on_a_person() {
+    let host = Host::new("[budget]\nper_job_usd = 1.0\n");
+    host.add_job("job-1", "RUN-61");
+    host.adapter
+        .script("job-1", [Script::delivers().costing(5.0)]);
+    host.fake.refuse_tool("escalate_issue", "invalid_argument");
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("failed")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+
+    // Tried, tried once more, and then not BLOCKED_ON_HUMAN: nobody is waiting on a decision.
+    assert_eq!(host.fake.calls_named("escalate_issue").len(), 2);
+    assert_eq!(
+        host.fake.failure_of("job-1"),
+        Some((
+            "TOOL_ERROR".to_owned(),
+            "runner error: escalation not delivered".to_owned()
+        ))
+    );
+    assert_eq!(host.phase("job-1"), Phase::Escalated);
+    host.assert_resolved_once("job-1", "RUN-61");
+    host.assert_notes("job-1", "RUN-61");
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_panic_in_the_job_thread_fails_the_job_and_still_cleans_up() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-62");
+    host.adapter.script("job-1", [Script::panics_on_start()]);
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("failed")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+
+    assert_eq!(
+        host.fake.failure_of("job-1"),
+        Some(("TOOL_ERROR".to_owned(), "runner error: internal".to_owned()))
+    );
+    assert_eq!(host.phase("job-1"), Phase::Failed);
+    // The drop guard ran during the unwind: the agent's home and the worktree are gone.
+    assert_eq!(host.workshop.homes_released.lock().unwrap().len(), 1);
+    assert!(!host.workshop.home_root().join("job-1").exists());
+    assert_eq!(
+        host.workshop.discarded.lock().unwrap().as_slice(),
+        ["feat/RUN-62-run-n-slots-end-to-end"]
+    );
+    host.assert_resolved_once("job-1", "RUN-62");
+    host.assert_notes("job-1", "RUN-62");
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn every_slot_home_is_swept_once_before_any_job_starts() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-63");
+    host.adapter.script("job-1", [Script::delivers()]);
+    // What a crashed runner left behind.
+    let stale = host.workshop.home_root().join("stale-job");
+    std::fs::create_dir_all(stale.join("nested")).unwrap();
+    std::fs::write(stale.join("nested/credentials"), "left over").unwrap();
+    std::fs::write(host.workshop.home_root().join("stray-file"), "x").unwrap();
+    let running = host.start(2, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("awaiting-deploy")
+    });
+    running.stop().await;
+
+    assert_eq!(host.workshop.sweeps(), 2, "once per slot");
+    assert!(!stale.exists());
+    assert!(!host.workshop.home_root().join("stray-file").exists());
+    let events = host.workshop.events.lock().unwrap().clone();
+    assert_eq!(events, ["sweep", "sweep", "agent_home:job-1"]);
+    host.assert_resolved_once("job-1", "RUN-63");
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn the_home_of_an_agent_that_could_not_be_stopped_is_left_for_the_next_sweep() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-64");
+    host.adapter
+        .script("job-1", [Script::hangs().ignoring_sigterm().stop_failing()]);
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, host.renewals("job-1") >= 1);
+    host.fake.refuse_renewals("job-1", "not_claim_holder");
+    let seen = host.renewals("job-1");
+    pump!(host, ["job-1"], MINUTE, host.renewals("job-1") > seen);
+    pump!(host, ["job-1"], SECOND, {
+        host.notes("RUN-64")
+            .contains(&"runner: failed: claim lost; slot stopped".to_owned())
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+
+    // SIGKILL failed, so the process may be running: its home is not removed under it.
+    assert_eq!(host.adapter.log("job-1").names(), ["terminate", "stop"]);
+    assert!(host.workshop.homes_released.lock().unwrap().is_empty());
+    let home = host.workshop.home_root().join("job-1");
+    assert!(home.is_dir(), "the home was left");
+    host.assert_not_resolved("job-1", "RUN-64");
+
+    // The next start empties it before it claims anything.
+    host.fake.refuse_claims("job-1", "already_claimed");
+    let second = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], SECOND, host.workshop.sweeps() >= 2);
+    assert!(!home.exists(), "the sweep removed it");
+    second.stop().await;
 }

@@ -5,28 +5,33 @@
 //! [`Dispatcher::hand_off`] (inside `watch_pr`, once a merged PR is handed on), or a lost claim,
 //! which is not the slot's to resolve. See the crate docs for the rule.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use savvagent_run_store::{Phase, Run, RunStore, StoreError};
 use savvagent_runner_mcp::tower::Escalation;
 use savvagent_runner_mcp::{
-    ClaimHandle, DispatchError, Dispatcher, FailureKind, LostReason, Resolution, TowerApi,
+    ClaimHandle, DispatchError, Dispatcher, FailureKind, LostReason, LostSignal, Resolution,
+    TowerApi,
 };
 use savvagent_runner_supervisor::{CommitIdentity, DEFAULT_DRAIN, StopFlag};
 use time::OffsetDateTime;
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::issue::{IssueInfo, parse_issue};
+use crate::kinds::{dispatch_kind, join_kind, lost_kind, mcp_kind};
 use crate::notes::PhaseNotes;
 use crate::pipeline::{Ended, Pipeline, Progress};
 use crate::review::ReviewTask;
-use crate::seams::{RepoTools, SlotTools};
+use crate::seams::{RepoTools, SlotTools, Workshop, find_repo};
 
 /// The longest `fail_job` error the runner sends, in characters.
 const MAX_ERROR_CHARS: usize = 1000;
 /// The reason on the note of a run whose claim was lost.
 const LOST_REASON: &str = "claim lost; slot stopped";
+/// The `fail_job` error of a job whose escalation Tower never took.
+pub(crate) const ESCALATION_NOT_DELIVERED: &str = "runner error: escalation not delivered";
 
 /// Timing a runner can change (the e2e tests do).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,11 +63,7 @@ impl JobEnv {
     /// The repository `repo` names: the one with that slug, else the only one configured (a
     /// claim recovered from an older state file has no repo).
     pub(crate) fn repo(&self, repo: Option<&str>) -> Option<&RepoTools> {
-        match repo {
-            Some(slug) => self.repos.iter().find(|r| r.slug == slug),
-            None if self.repos.len() == 1 => self.repos.first(),
-            None => None,
-        }
+        find_repo(&self.repos, repo)
     }
 }
 
@@ -104,9 +105,60 @@ struct Notifier {
 }
 
 impl Notifier {
-    async fn sync(&mut self, api: &TowerApi, run: &Run, reason: Option<&str>) {
+    /// Posts the notes up to the first `at_len` entries of the timeline (one progress message).
+    async fn sync_to(&mut self, api: &TowerApi, run: &Run, at_len: usize, reason: Option<&str>) {
         if let Some(key) = &self.key {
-            self.notes.sync(api, key, run, reason).await;
+            self.notes.sync_to(api, key, run, at_len, reason).await;
+        }
+    }
+
+    /// Posts every note not posted yet, with `reason` on the last. For when the pipeline has
+    /// ended, so no phase is being written.
+    async fn sync(&mut self, api: &TowerApi, run: &Run, reason: Option<&str>) {
+        self.sync_to(api, run, usize::MAX, reason).await;
+    }
+}
+
+/// Watches the claim: the first time it is lost the stop flag trips (the agent gets SIGTERM) and
+/// the reason is kept. Cancel safe, so it can sit in any `select!` next to slow work.
+struct ClaimWatch {
+    job: String,
+    signal: LostSignal,
+    flag: StopFlag,
+    reason: Option<LostReason>,
+}
+
+impl ClaimWatch {
+    /// Completes when the claim is lost for the first time, after tripping the flag; never
+    /// completes again.
+    async fn lost(&mut self) {
+        if self.reason.is_some() {
+            return std::future::pending().await;
+        }
+        let reason = self.signal.lost().await;
+        // Only logged, and only its kind (the message is Tower's): a reason never reaches a
+        // contract, a resume message or a note.
+        tracing::warn!(job = %self.job, kind = lost_kind(&reason), "the claim was lost; stopping the slot");
+        self.flag.trip();
+        self.reason = Some(reason);
+    }
+}
+
+/// Posts the notes one progress message asks for. The post is a call to Tower and can be slow;
+/// a claim lost meanwhile still trips the stop flag at once, not once the post is over.
+async fn post_progress(
+    notifier: &mut Notifier,
+    api: &TowerApi,
+    run: &Run,
+    watch: &mut ClaimWatch,
+    progress: Progress,
+) {
+    let post = notifier.sync_to(api, run, progress.at_len, progress.reason.as_deref());
+    tokio::pin!(post);
+    loop {
+        tokio::select! {
+            () = &mut post => return,
+            () = watch.lost() => {}
         }
     }
 }
@@ -120,7 +172,7 @@ pub async fn run_job(env: &JobEnv, handle: ClaimHandle) -> JobEnd {
     let Some(repo) = env.repo(handle.repo.as_deref()).cloned() else {
         tracing::error!(job, "the claim's repository is not configured");
         resolve_failed(
-            env,
+            &env.dispatcher,
             &job,
             None,
             FailureKind::ToolError,
@@ -140,12 +192,30 @@ pub async fn run_job(env: &JobEnv, handle: ClaimHandle) -> JobEnd {
         Ok(info) => info.key.clone(),
         Err(_) => handle.ticket_ref.clone().unwrap_or_else(|| job.clone()),
     };
-    let run = match create_run(&store, &job, &key) {
-        Ok(run) => run,
-        Err(err) => {
-            tracing::error!(job, error = %err, "cannot create the run record");
+    let created = {
+        let (store, job, key) = (store.clone(), job.clone(), key.clone());
+        let (workshop, repo) = (Arc::clone(&env.tools.workshop), repo.clone());
+        tokio::task::spawn_blocking(move || {
+            create_run(&store, &job, &key, |worktree| {
+                discard_leftover(&*workshop, &repo, worktree, &job);
+            })
+        })
+        .await
+    };
+    let run = match created {
+        Ok(Ok(run)) => run,
+        failed => {
+            match failed {
+                Ok(Err(err)) => tracing::error!(job, error = %err, "cannot create the run record"),
+                Err(err) => tracing::error!(
+                    job,
+                    kind = join_kind(&err),
+                    "creating the run record failed"
+                ),
+                Ok(Ok(_)) => {}
+            }
             resolve_failed(
-                env,
+                &env.dispatcher,
                 &job,
                 None,
                 FailureKind::ToolError,
@@ -168,7 +238,14 @@ pub async fn run_job(env: &JobEnv, handle: ClaimHandle) -> JobEnd {
             tracing::warn!(job, error = %text, "the claim's context is unusable");
             fail_run(&run);
             notifier.sync(&api, &run, Some(&text)).await;
-            resolve_failed(env, &job, Some(&run), FailureKind::ContextMissing, &text).await;
+            resolve_failed(
+                &env.dispatcher,
+                &job,
+                Some(&run),
+                FailureKind::ContextMissing,
+                &text,
+            )
+            .await;
             return JobEnd::Resolved;
         }
     };
@@ -190,30 +267,32 @@ pub async fn run_job(env: &JobEnv, handle: ClaimHandle) -> JobEnd {
         progress: tx,
     };
     let mut work = tokio::task::spawn_blocking(move || pipeline.execute());
-    let mut lost = handle.lost.clone();
-    let mut lost_reason: Option<LostReason> = None;
+    let mut watch = ClaimWatch {
+        job: job.clone(),
+        signal: handle.lost.clone(),
+        flag: flag.clone(),
+        reason: None,
+    };
     let joined = loop {
         tokio::select! {
             joined = &mut work => break joined,
-            Some(reason) = progress.recv() => {
-                notifier.sync(&api, &run, reason.as_deref()).await;
+            Some(message) = progress.recv() => {
+                post_progress(&mut notifier, &api, &run, &mut watch, message).await;
             }
-            reason = lost.lost(), if lost_reason.is_none() => {
-                // Only logged: a reason never reaches a contract, a resume message or a note.
-                tracing::warn!(job, ?reason, "the claim was lost; stopping the slot");
-                flag.trip();
-                lost_reason = Some(reason);
-            }
+            () = watch.lost() => {}
         }
     };
-    while let Ok(reason) = progress.try_recv() {
-        notifier.sync(&api, &run, reason.as_deref()).await;
+    while let Ok(message) = progress.try_recv() {
+        notifier
+            .sync_to(&api, &run, message.at_len, message.reason.as_deref())
+            .await;
     }
 
     let ended = match joined {
         Ok(ended) => ended,
         Err(err) => {
-            tracing::error!(job, error = %err, "the job's thread failed");
+            // A panic's message is the code's own words, perhaps a path or a value: kind only.
+            tracing::error!(job, kind = join_kind(&err), "the job's thread failed");
             fail_run(&run);
             Ended::Failed {
                 kind: FailureKind::ToolError,
@@ -221,20 +300,33 @@ pub async fn run_job(env: &JobEnv, handle: ClaimHandle) -> JobEnd {
             }
         }
     };
-    finish(env, notifier, &run, &info, &handle, lost_reason, ended).await
+    finish(
+        env,
+        notifier,
+        &run,
+        &info,
+        &handle,
+        &repo,
+        watch.reason,
+        ended,
+    )
+    .await
 }
 
 /// What the slot does once the blocking half is over.
+#[allow(clippy::too_many_arguments)]
 async fn finish(
     env: &JobEnv,
     mut notifier: Notifier,
     run: &Run,
     info: &IssueInfo,
     handle: &ClaimHandle,
+    repo: &RepoTools,
     lost_reason: Option<LostReason>,
     ended: Ended,
 ) -> JobEnd {
     let api = Arc::clone(env.dispatcher.api());
+    let dispatcher = &*env.dispatcher;
     let job = handle.job.as_str();
     match ended {
         Ended::InReview {
@@ -243,24 +335,20 @@ async fn finish(
             branch,
         } => {
             notifier.sync(&api, run, None).await;
-            let repo = env.repo(handle.repo.as_deref()).cloned();
-            match repo {
-                Some(repo) => JobEnd::InReview(Box::new(ReviewTask::new(
-                    job,
-                    &info.key,
-                    run.clone(),
-                    config,
-                    repo,
-                    handle.lost.clone(),
-                    notifier.notes,
-                    Some((Arc::clone(&env.tools.workshop), worktree, branch)),
-                ))),
-                None => JobEnd::Resolved,
-            }
+            JobEnd::InReview(Box::new(ReviewTask::new(
+                job,
+                &info.key,
+                run.clone(),
+                config,
+                repo.clone(),
+                handle.lost.clone(),
+                notifier.notes,
+                Some((Arc::clone(&env.tools.workshop), worktree, branch)),
+            )))
         }
         Ended::Failed { kind, error } => {
             notifier.sync(&api, run, None).await;
-            resolve_failed(env, job, Some(run), kind, &error).await;
+            resolve_failed(dispatcher, job, Some(run), kind, &error).await;
             JobEnd::Resolved
         }
         Ended::Escalated {
@@ -269,10 +357,24 @@ async fn finish(
             error,
         } => {
             notifier.sync(&api, run, None).await;
-            if let Some(escalation) = escalation {
-                escalate(&api, job, &escalation).await;
+            let delivered = match escalation {
+                Some(escalation) => escalate(&api, job, &escalation).await,
+                None => true,
+            };
+            if delivered {
+                resolve_failed(dispatcher, job, Some(run), kind, &error).await;
+            } else {
+                // `BLOCKED_ON_HUMAN` promises a person that a request to decide is waiting. It
+                // is not, so the job fails as the runner's own error instead.
+                resolve_failed(
+                    dispatcher,
+                    job,
+                    Some(run),
+                    FailureKind::ToolError,
+                    ESCALATION_NOT_DELIVERED,
+                )
+                .await;
             }
-            resolve_failed(env, job, Some(run), kind, &error).await;
             JobEnd::Resolved
         }
         Ended::Lost => {
@@ -290,8 +392,15 @@ async fn finish(
 }
 
 /// Creates the job's run. A run directory left by an earlier claim of the same job (a person
-/// re-pended it) is moved aside to `<job>-prev<N>`, so nothing of it is overwritten.
-fn create_run(store: &RunStore, job: &str, key: &str) -> Result<Run, StoreError> {
+/// re-pended it) is moved aside to `<job>-prev<N>`, so nothing of it is overwritten; first
+/// `leftover` is called with the worktree it holds, when it holds one, so the clone's record of
+/// that worktree and its branch do not outlive the directory.
+fn create_run(
+    store: &RunStore,
+    job: &str,
+    key: &str,
+    leftover: impl FnOnce(&Path),
+) -> Result<Run, StoreError> {
     let now = OffsetDateTime::now_utc();
     match store.create_run(job, key, now) {
         Err(StoreError::AlreadyExists(_)) => {
@@ -302,10 +411,35 @@ fn create_run(store: &RunStore, job: &str, key: &str) -> Result<Run, StoreError>
                 .ok_or_else(|| {
                     StoreError::InvalidValue("too many earlier runs of this job".to_owned())
                 })?;
+            let worktree = from.join("wt");
+            if std::fs::symlink_metadata(&worktree).is_ok() {
+                leftover(&worktree);
+            }
             std::fs::rename(&from, &to).map_err(|source| StoreError::Io { path: from, source })?;
             store.create_run(job, key, OffsetDateTime::now_utc())
         }
         other => other,
+    }
+}
+
+/// Best effort: takes back and removes the worktree (and its branch) an earlier claim of `job`
+/// left, found through the clone's own record of it. Logged, never fatal: the new run does not
+/// depend on it.
+fn discard_leftover(workshop: &dyn Workshop, repo: &RepoTools, worktree: &Path, job: &str) {
+    let Some(branch) = crate::gitq::worktree_branch(&repo.clone, worktree) else {
+        tracing::warn!(
+            job,
+            "an earlier run's worktree is not registered with the clone; left as it is"
+        );
+        return;
+    };
+    match workshop.discard(&repo.clone, worktree, &branch) {
+        Ok(()) => tracing::info!(job, "removed the worktree an earlier run left"),
+        Err(err) => tracing::warn!(
+            job,
+            error = %err,
+            "could not remove the worktree an earlier run left"
+        ),
     }
 }
 
@@ -334,15 +468,22 @@ fn bounded(run: Option<&Run>, text: &str) -> String {
     text.chars().take(MAX_ERROR_CHARS).collect()
 }
 
-/// Sends `escalation`; once more if it fails. A failure after that is logged: the job is failed
-/// anyway, and its note says why.
-async fn escalate(api: &TowerApi, job: &str, escalation: &Escalation) {
+/// Sends `escalation`; once more if it fails. True when Tower took it. A failure after that is
+/// logged and reported to the caller, which must not tell Tower a person is waiting.
+///
+/// A response lost after Tower took the call makes the retry a second escalation: the call
+/// cannot be told apart from a refusal and is not idempotent. A duplicate request to decide is
+/// accepted as the lesser harm; a missed one would leave the job blocked on nobody.
+async fn escalate(api: &TowerApi, job: &str, escalation: &Escalation) -> bool {
     for attempt in 1..=2 {
         match api.escalate_issue(escalation).await {
-            Ok(_) => return,
-            Err(err) => tracing::warn!(job, attempt, error = %err, "escalate_issue failed"),
+            Ok(_) => return true,
+            Err(err) => {
+                tracing::warn!(job, attempt, kind = mcp_kind(&err), "escalate_issue failed");
+            }
         }
     }
+    false
 }
 
 /// Fails `job` with Tower. A refusal that is not a claim refusal is tried once more; after that
@@ -350,7 +491,7 @@ async fn escalate(api: &TowerApi, job: &str, escalation: &Escalation) {
 /// whether an earlier attempt of this call got through. A job is never re-pended or retried
 /// here.
 pub(crate) async fn resolve_failed(
-    env: &JobEnv,
+    dispatcher: &Dispatcher,
     job: &str,
     run: Option<&Run>,
     kind: FailureKind,
@@ -362,20 +503,25 @@ pub(crate) async fn resolve_failed(
             kind,
             error: error.clone(),
         };
-        match env.dispatcher.resolve(job, resolution).await {
+        match dispatcher.resolve(job, resolution).await {
             Ok(()) => return,
             Err(DispatchError::Mcp(err)) if err.is_claim_refusal() => {
-                check_resolved(&env.dispatcher, job).await;
+                check_resolved(dispatcher, job).await;
                 return;
             }
             Err(DispatchError::NotHeld(_)) => {
                 tracing::warn!(job, "no claim is held for the job any more");
                 return;
             }
-            Err(err) => tracing::warn!(job, attempt, error = %err, "could not fail the job"),
+            Err(err) => tracing::warn!(
+                job,
+                attempt,
+                kind = dispatch_kind(&err),
+                "could not fail the job"
+            ),
         }
     }
-    env.dispatcher.keeper().release(job);
+    dispatcher.keeper().release(job);
     tracing::error!(job, "the job could not be failed; its claim was let go");
 }
 
@@ -393,7 +539,11 @@ async fn check_resolved(dispatcher: &Dispatcher, job: &str) {
         Ok(found) => {
             tracing::warn!(job, status = ?found.status, "the claim is lost and the job is not resolved");
         }
-        Err(err) => tracing::warn!(job, error = %err, "cannot read the job after a refusal"),
+        Err(err) => tracing::warn!(
+            job,
+            kind = mcp_kind(&err),
+            "cannot read the job after a refusal"
+        ),
     }
 }
 
@@ -408,12 +558,12 @@ mod tests {
     fn a_leftover_run_is_moved_aside() {
         let tmp = tempfile::tempdir().unwrap();
         let store = RunStore::open(tmp.path());
-        let first = create_run(&store, "job-1", "RUN-1").unwrap();
+        let first = create_run(&store, "job-1", "RUN-1", |_| panic!("no worktree")).unwrap();
         std::fs::write(first.dir().join("marker"), "old").unwrap();
-        let second = create_run(&store, "job-1", "RUN-1").unwrap();
+        let second = create_run(&store, "job-1", "RUN-1", |_| panic!("no worktree")).unwrap();
         assert!(!second.dir().join("marker").exists());
         assert!(tmp.path().join("job-1-prev1/marker").exists());
-        let third = create_run(&store, "job-1", "RUN-1").unwrap();
+        let third = create_run(&store, "job-1", "RUN-1", |_| panic!("no worktree")).unwrap();
         assert!(tmp.path().join("job-1-prev2").is_dir());
         assert_eq!(third.summary().unwrap().current, Phase::Claimed);
     }
@@ -431,5 +581,122 @@ mod tests {
             bounded(None, &"x".repeat(5000)).chars().count(),
             MAX_ERROR_CHARS
         );
+    }
+
+    #[test]
+    fn a_leftover_worktree_is_handed_over_before_the_run_is_moved_aside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RunStore::open(tmp.path());
+        let first = create_run(&store, "job-1", "RUN-1", |_| {}).unwrap();
+        std::fs::create_dir(first.dir().join("wt")).unwrap();
+        let mut seen = None;
+        create_run(&store, "job-1", "RUN-1", |wt| {
+            // Still in place when it is called.
+            assert!(wt.is_dir());
+            seen = Some(wt.to_path_buf());
+        })
+        .unwrap();
+        assert_eq!(seen, Some(tmp.path().join("job-1/wt")));
+        assert!(tmp.path().join("job-1-prev1/wt").is_dir());
+    }
+
+    /// A transport that holds every `add_issue_note` until the test lets it through.
+    struct SlowNotes {
+        inner: Arc<dyn savvagent_runner_mcp::Transport>,
+        gate: Arc<tokio::sync::Notify>,
+    }
+
+    impl savvagent_runner_mcp::Transport for SlowNotes {
+        fn send(
+            &self,
+            message: serde_json::Value,
+        ) -> savvagent_runner_mcp::transport::BoxFuture<
+            '_,
+            Result<Option<serde_json::Value>, savvagent_runner_mcp::TransportError>,
+        > {
+            let slow =
+                message["method"] == "tools/call" && message["params"]["name"] == "add_issue_note";
+            Box::pin(async move {
+                if slow {
+                    self.gate.notified().await;
+                }
+                self.inner.send(message).await
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_claim_trips_the_stop_flag_while_a_note_is_still_being_sent() {
+        use savvagent_runner_mcp::McpClient;
+        use savvagent_runner_mcp::state::StateDir;
+        use savvagent_runner_mcp::testkit::FakeTower;
+
+        let fake = FakeTower::new();
+        fake.add_job("job-1", "RUN-1", "runner");
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let transport = Arc::new(SlowNotes {
+            inner: fake.transport(),
+            gate: Arc::clone(&gate),
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RunStore::open(tmp.path().join("runs"));
+        let dispatcher = Dispatcher::start(
+            Arc::new(TowerApi::new(McpClient::new(transport))),
+            savvagent_runner_mcp::DispatchConfig {
+                repos: vec!["runner".to_owned()],
+                slots: 1,
+                host: "h".to_owned(),
+                name_prefix: "runner".to_owned(),
+            },
+            StateDir::open(tmp.path().join("state")).unwrap(),
+            store.clone(),
+        )
+        .await
+        .unwrap();
+        let handle = dispatcher.next_claim(1).await.unwrap();
+        let run = store
+            .create_run("job-1", "RUN-1", datetime!(2026-12-10 12:00 UTC))
+            .unwrap();
+        let mut notifier = Notifier {
+            notes: PhaseNotes::open(&run),
+            key: Some("RUN-1".to_owned()),
+        };
+        let flag = StopFlag::new();
+        let mut watch = ClaimWatch {
+            job: "job-1".to_owned(),
+            signal: handle.lost.clone(),
+            flag: flag.clone(),
+            reason: None,
+        };
+        let api = Arc::clone(dispatcher.api());
+
+        // The note is stuck in flight; the keeper's next renewal (10 minutes) is refused.
+        fake.refuse_renewals("job-1", "not_claim_holder");
+        {
+            let post = post_progress(
+                &mut notifier,
+                &api,
+                &run,
+                &mut watch,
+                Progress {
+                    at_len: 1,
+                    reason: None,
+                },
+            );
+            tokio::pin!(post);
+            let waited = tokio::time::timeout(Duration::from_secs(11 * 60), &mut post).await;
+            assert!(waited.is_err(), "the post is still in flight");
+            assert!(
+                flag.is_tripped(),
+                "the stop flag must not wait for the note to be sent"
+            );
+
+            // Once the note goes through, the post ends and keeps the reason.
+            gate.notify_one();
+            post.as_mut().await;
+        }
+        assert!(watch.reason.is_some());
+        assert_eq!(fake.calls_named("add_issue_note").len(), 1);
+        dispatcher.shutdown().await;
     }
 }

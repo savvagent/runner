@@ -190,6 +190,8 @@ pub struct FakeWorkshop {
     pub full_exits: Arc<Mutex<VecDeque<i32>>>,
     pub discarded: Mutex<Vec<String>>,
     pub homes_released: Mutex<Vec<PathBuf>>,
+    /// `sweep` and `agent_home:<job>`, in the order they happened.
+    pub events: Mutex<Vec<String>>,
 }
 
 impl FakeWorkshop {
@@ -203,7 +205,23 @@ impl FakeWorkshop {
             full_exits: Arc::new(Mutex::new(VecDeque::new())),
             discarded: Mutex::new(Vec::new()),
             homes_released: Mutex::new(Vec::new()),
+            events: Mutex::new(Vec::new()),
         })
+    }
+
+    /// The directory the fake keeps every agent home in (the slot's home, to the sweep).
+    pub fn home_root(&self) -> &Path {
+        &self.home_root
+    }
+
+    /// How many times the startup sweep ran.
+    pub fn sweeps(&self) -> usize {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| *e == "sweep")
+            .count()
     }
 }
 
@@ -296,9 +314,26 @@ impl Workshop for FakeWorkshop {
     }
 
     fn agent_home(&self, run: &Run) -> Result<PathBuf, HomeError> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("agent_home:{}", run.job()));
         let home = self.home_root.join(run.job());
         fs::create_dir_all(&home)?;
         Ok(home)
+    }
+
+    fn sweep_homes(&self) -> Result<(), HomeError> {
+        self.events.lock().unwrap().push("sweep".to_owned());
+        for entry in fs::read_dir(&self.home_root)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                fs::remove_dir_all(path)?;
+            } else {
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(())
     }
 
     fn release_agent_home(&self, home: &Path) -> Result<(), HomeError> {
@@ -389,6 +424,10 @@ pub struct Script {
     pub hang: bool,
     /// A hanging agent that survives SIGTERM (only SIGKILL ends it).
     pub ignore_sigterm: bool,
+    /// `start` panics (the job's thread dies).
+    pub panic_on_start: bool,
+    /// `stop` (SIGKILL) fails: the process may still be running.
+    pub stop_fails: bool,
 }
 
 impl Script {
@@ -400,6 +439,8 @@ impl Script {
             cost_usd: None,
             hang: false,
             ignore_sigterm: false,
+            panic_on_start: false,
+            stop_fails: false,
         }
     }
 
@@ -410,7 +451,21 @@ impl Script {
             cost_usd: None,
             hang: true,
             ignore_sigterm: false,
+            panic_on_start: false,
+            stop_fails: false,
         }
+    }
+
+    pub fn panics_on_start() -> Self {
+        Self {
+            panic_on_start: true,
+            ..Self::hangs()
+        }
+    }
+
+    pub fn stop_failing(mut self) -> Self {
+        self.stop_fails = true;
+        self
     }
 
     pub fn ignoring_sigterm(mut self) -> Self {
@@ -520,12 +575,14 @@ impl AgentAdapter for FakeAdapter {
             .get_mut(&job)
             .and_then(VecDeque::pop_front)
             .ok_or_else(|| AgentError::Invalid(format!("no script for {job}")))?;
+        assert!(!script.panic_on_start, "the fake agent panics on start");
         let (tx, rx) = channel();
         let agent = FakeAgent {
             tx,
             rx,
             log: self.log(&job),
             ignore_sigterm: script.ignore_sigterm,
+            stop_fails: script.stop_fails,
             exited: Arc::new(AtomicBool::new(false)),
         };
         run.append_transcript(format!("the agent wrote: {MARKER}").as_bytes())
@@ -579,6 +636,7 @@ struct FakeAgent {
     rx: Receiver<AgentEvent>,
     log: Arc<AgentLog>,
     ignore_sigterm: bool,
+    stop_fails: bool,
     exited: Arc<AtomicBool>,
 }
 
@@ -619,6 +677,11 @@ impl AgentRun for FakeAgent {
 
     fn stop(&mut self) -> Result<ExecStatus, AgentError> {
         self.note("stop");
+        if self.stop_fails {
+            return Err(AgentError::Invalid(
+                "the fake agent cannot be stopped".to_owned(),
+            ));
+        }
         self.die();
         Ok(ExecStatus::Signaled(9))
     }
@@ -791,6 +854,22 @@ impl Host {
             .map(|summary| summary.current)
     }
 
+    /// Opens the state directory. A previous runner's lock is released when its `StateDir` is
+    /// dropped, but a child process forked at that moment (another test's `git`, in this same
+    /// process) holds a copy of the lock's descriptor until it execs: a `Locked` answer is
+    /// retried for a moment.
+    fn open_state(&self) -> StateDir {
+        for _ in 0..200 {
+            match StateDir::open(self.state_dir()) {
+                Err(savvagent_runner_mcp::state::StateError::Locked(_)) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                other => return other.unwrap(),
+            }
+        }
+        StateDir::open(self.state_dir()).unwrap()
+    }
+
     /// Starts a runner with `slots` slots on this host's state and store.
     pub async fn start(&self, slots: u32, drain: Duration) -> Running {
         let api = Arc::new(TowerApi::new(McpClient::new(self.fake.transport())));
@@ -802,7 +881,7 @@ impl Host {
                 host: "host-a".to_owned(),
                 name_prefix: "runner".to_owned(),
             },
-            StateDir::open(self.state_dir()).unwrap(),
+            self.open_state(),
             RunStore::open(self.store_root()),
         )
         .await
@@ -833,7 +912,11 @@ impl Host {
                 })
                 .await
         });
-        Running { stop, task }
+        Running {
+            stop,
+            task,
+            fake: Arc::clone(&self.fake),
+        }
     }
 
     /// Every `add_issue_note` text sent for issue `key`, in order.
@@ -844,6 +927,45 @@ impl Host {
             .filter(|c| c.args["key"] == key)
             .map(|c| c.args["text"].as_str().unwrap().to_owned())
             .collect()
+    }
+
+    /// How many calls that resolve a job reached the fake for `job` (issue `key`): `fail_job`
+    /// and `complete_job` name the job, `await_deploy` and `close_issue` the issue.
+    pub fn resolutions(&self, job: &str, key: &str) -> usize {
+        let by_job = ["fail_job", "complete_job"]
+            .iter()
+            .flat_map(|tool| self.fake.calls_named(tool))
+            .filter(|c| c.args["job"] == job)
+            .count();
+        let by_key = ["await_deploy", "close_issue"]
+            .iter()
+            .flat_map(|tool| self.fake.calls_named(tool))
+            .filter(|c| c.args["key"] == key)
+            .count();
+        by_job + by_key
+    }
+
+    /// The job was resolved with Tower exactly once, by one of the four calls.
+    pub fn assert_resolved_once(&self, job: &str, key: &str) {
+        assert_eq!(
+            self.resolutions(job, key),
+            1,
+            "{job} ({key}) must be resolved exactly once: {:?}",
+            self.fake
+                .calls()
+                .iter()
+                .map(|c| c.tool.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The claim was lost: Tower was told nothing resolving.
+    pub fn assert_not_resolved(&self, job: &str, key: &str) {
+        assert_eq!(
+            self.resolutions(job, key),
+            0,
+            "{job} ({key}) must not be resolved by a runner that lost its claim"
+        );
     }
 
     /// Whether `renew_claim` was called for `job`.
@@ -872,6 +994,12 @@ impl Host {
             })
             .collect::<Vec<_>>()
             .join("; ")
+    }
+
+    /// Asserts the notes sent for issue `key` are exactly `expected`, in order: every phase
+    /// note with the reason it carries.
+    pub fn assert_notes_are(&self, key: &str, expected: &[&str]) {
+        assert_eq!(self.notes(key), expected, "the notes of {key}");
     }
 
     /// Asserts the phase notes of `job` (issue `key`): one per timeline entry, in order, in the
@@ -910,11 +1038,33 @@ impl Host {
 pub struct Running {
     stop: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<Result<(), RunnerError>>,
+    fake: Arc<FakeTower>,
 }
 
 impl Running {
-    /// Asks the runner to stop and waits for it.
+    /// Asks the runner to stop and waits for it, then checks that it really shut down: `run`
+    /// returned `Ok` (it reports a dispatcher still in use, which would leave the claim keeper
+    /// running, as an error), and no claim is renewed any more however long the clock runs on.
+    ///
+    /// The clock runs past a claim's renewal period, so a claim still held lapses: a test that
+    /// starts another runner on the same claims uses [`Running::stop_keeping_claims`] for the
+    /// first one.
     pub async fn stop(self) {
+        let fake = Arc::clone(&self.fake);
+        self.stop_keeping_claims().await;
+        let renewals = || fake.calls_named("renew_claim").len();
+        let before = renewals();
+        // The keeper renews every 10 minutes: one that was still running would have by now.
+        tokio::time::sleep(Duration::from_secs(11 * 60)).await;
+        assert_eq!(
+            renewals(),
+            before,
+            "a claim was renewed after the runner stopped"
+        );
+    }
+
+    /// Asks the runner to stop and waits for it; it must have shut its dispatcher down.
+    pub async fn stop_keeping_claims(self) {
         let _ = self.stop.send(());
         self.task.await.unwrap().unwrap();
     }

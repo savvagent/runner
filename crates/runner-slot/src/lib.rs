@@ -6,6 +6,10 @@
 //! run it ([`run_job`]), repeat. A slot is busy only while the job needs it: once the PR is open
 //! the slot is free and a [`ReviewTask`] watches the PR.
 //!
+//! Before it claims anything the runner empties every slot's home (`Workshop::sweep_homes`), so no
+//! job sees what an earlier one left. An agent that could not be stopped keeps its home until
+//! the next start's sweep.
+//!
 //! # A job's life
 //!
 //! 1. The run record is created (a leftover run of the same job id is moved aside to
@@ -32,7 +36,10 @@
 //! | A budget, scope or retry limit escalated the run | `escalate_issue`, then `fail_job` `BLOCKED_ON_HUMAN` |
 //! | The agent escalated for a reason the repository allows | `escalate_issue`, then `fail_job` `BLOCKED_ON_HUMAN` |
 //! | The gate failed, the baseline is red, delivery failed | `fail_job` with the kind and a runner-built note |
-//! | The runner itself failed (prepare, agent start, verify, deliver) | `fail_job` `TOOL_ERROR`, a fixed text |
+//! | The runner itself failed (prepare, agent start, verify, deliver, a panic) | `fail_job` `TOOL_ERROR`, a fixed text |
+//! | An escalation was due but Tower never took `escalate_issue` | `fail_job` `TOOL_ERROR` `runner error: escalation not delivered` (no person is waiting, so not `BLOCKED_ON_HUMAN`) |
+//! | The review cannot continue (an unusable delivery record, or an hour of errors) | `fail_job` `TOOL_ERROR` `runner error: review`, the worktree removed |
+//! | A review cannot be resumed after a restart | `fail_job` `TOOL_ERROR` `runner error: delivery hand-off`, the worktree removed |
 //! | The claim was lost | nothing: the claim is not this slot's, the run is marked `failed` |
 //! | The runner is shutting down | nothing: the next start's recovery fails the job |
 //!
@@ -45,8 +52,10 @@
 //! Repository code runs through a [`Workshop`] (the sandbox side) and the agent through an
 //! `AgentAdapter`, so the end-to-end tests need no sandbox host, network or model.
 
+mod gitq;
 pub mod issue;
 mod job;
+mod kinds;
 pub mod notes;
 mod pipeline;
 mod review;
@@ -54,6 +63,6 @@ mod runner;
 pub mod seams;
 
 pub use job::{JobEnd, JobEnv, RunnerSettings, run_job};
-pub use review::{RETRY_WAIT, ReviewTask};
+pub use review::{MAX_REVIEW_FAILURES, RETRY_WAIT, ReviewTask};
 pub use runner::{CLAIM_RETRY_WAIT, Runner, RunnerError};
 pub use seams::{ExecutorWorkshop, HomeError, PrepareInputs, RepoTools, SlotTools, Workshop};

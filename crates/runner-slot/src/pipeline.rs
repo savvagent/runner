@@ -9,6 +9,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use savvagent_run_store::{Phase, Run, StoreError};
@@ -52,8 +53,14 @@ pub(crate) enum Ended {
     Lost,
 }
 
-/// Sent to the async half: post the phase notes now, with this reason on the last one.
-pub(crate) type Progress = Option<String>;
+/// Sent to the async half: post the phase notes up to the first `at_len` timeline entries, with
+/// `reason` on the last of them. `at_len` is the timeline's length when this was sent, so a
+/// reason belongs to the phase that was current then, not to one written since (see `notes`).
+#[derive(Debug)]
+pub(crate) struct Progress {
+    pub at_len: usize,
+    pub reason: Option<String>,
+}
 
 /// Everything the blocking half works with.
 pub(crate) struct Pipeline {
@@ -71,11 +78,76 @@ pub(crate) struct Pipeline {
     pub progress: UnboundedSender<Progress>,
 }
 
-/// What a job leaves to clean up.
-#[derive(Default)]
-struct Cleanup {
+/// What a job leaves to clean up, removed when this is dropped: the agent's home always (unless
+/// its agent could not be stopped), the worktree unless the job went to review. A drop also
+/// happens when the job's thread panics, so a panic in `drive` still cleans up.
+struct Cleanup<'a> {
+    pipeline: &'a Pipeline,
     worktree: Option<(PathBuf, String)>,
     home: Option<PathBuf>,
+    /// Set when an agent could not be stopped (its process may be running): its home is left
+    /// where it is, for the next start's sweep, because removing it under a live process would
+    /// let it keep (or recreate) what it can reach.
+    stop_failed: Arc<AtomicBool>,
+    /// The PR is open: the worktree stays for the review.
+    keep_worktree: bool,
+}
+
+impl<'a> Cleanup<'a> {
+    fn new(pipeline: &'a Pipeline) -> Self {
+        Self {
+            pipeline,
+            worktree: None,
+            home: None,
+            stop_failed: Arc::new(AtomicBool::new(false)),
+            keep_worktree: false,
+        }
+    }
+}
+
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        let pipeline = self.pipeline;
+        let workshop = &pipeline.tools.workshop;
+        if let Some(home) = self.home.take() {
+            if self.stop_failed.load(Ordering::SeqCst) {
+                tracing::warn!(
+                    job = %pipeline.job,
+                    "an agent could not be stopped; its home is left for the next start's sweep"
+                );
+            } else if let Err(err) = workshop.release_agent_home(&home) {
+                tracing::warn!(job = %pipeline.job, error = %err, "could not remove the agent's home");
+            }
+        }
+        if !self.keep_worktree
+            && let Some((worktree, branch)) = self.worktree.take()
+            && let Err(err) = workshop.discard(&pipeline.repo.clone, &worktree, &branch)
+        {
+            let err = pipeline.run.redact_text(&err.to_string());
+            tracing::warn!(job = %pipeline.job, error = %err, "could not remove the worktree");
+        }
+    }
+}
+
+/// The longest decision prefix (from `runner.toml`) put in an escalation's reason.
+const MAX_PREFIX_CHARS: usize = 40;
+
+/// `prefix` as it may appear in an escalation: printable characters only, no line breaks, at
+/// most [`MAX_PREFIX_CHARS`]. The repository's own file chose it, so it is not trusted to be
+/// short or plain.
+fn capped_prefix(prefix: &str) -> String {
+    let plain: String = prefix.chars().filter(|c| !c.is_control()).collect();
+    let plain = plain.trim();
+    if plain.is_empty() {
+        return "DECISION:".to_owned();
+    }
+    if plain.chars().count() <= MAX_PREFIX_CHARS {
+        return plain.to_owned();
+    }
+    // Still ends like a prefix.
+    let mut cut: String = plain.chars().take(MAX_PREFIX_CHARS - 1).collect();
+    cut.push(':');
+    cut
 }
 
 /// The fixed texts `fail_job` gets for a runner failure, by source: the detail goes only to the
@@ -86,23 +158,12 @@ fn runner_error(source: &str) -> String {
 
 impl Pipeline {
     /// Runs the job and cleans up after it: the agent's home always, the worktree unless the job
-    /// went to review.
+    /// went to review. The cleanup is a drop guard, so it also runs when `drive` panics.
     pub fn execute(self) -> Ended {
-        let mut cleanup = Cleanup::default();
+        let mut cleanup = Cleanup::new(&self);
         let ended = self.drive(&mut cleanup);
-        let workshop = &self.tools.workshop;
-        if let Some(home) = &cleanup.home
-            && let Err(err) = workshop.release_agent_home(home)
-        {
-            tracing::warn!(job = %self.job, error = %err, "could not remove the agent's home");
-        }
-        if !matches!(ended, Ended::InReview { .. })
-            && let Some((worktree, branch)) = &cleanup.worktree
-            && let Err(err) = workshop.discard(&self.repo.clone, worktree, branch)
-        {
-            let err = self.run.redact_text(&err.to_string());
-            tracing::warn!(job = %self.job, error = %err, "could not remove the worktree");
-        }
+        cleanup.keep_worktree = matches!(ended, Ended::InReview { .. });
+        drop(cleanup);
         ended
     }
 
@@ -111,8 +172,16 @@ impl Pipeline {
     }
 
     fn progress(&self, reason: Option<&str>) {
+        // When the timeline cannot be read, "everything so far" is the safe answer.
+        let at_len = self
+            .run
+            .summary()
+            .map_or(usize::MAX, |summary| summary.timeline.len());
         // The receiver is gone only when the job future was dropped: nobody wants the note.
-        let _ = self.progress.send(reason.map(str::to_owned));
+        let _ = self.progress.send(Progress {
+            at_len,
+            reason: reason.map(str::to_owned),
+        });
     }
 
     /// Moves the run to `phase` unless it is there already or over.
@@ -176,7 +245,10 @@ impl Pipeline {
         let why = note.strip_prefix("runner: ").unwrap_or(note);
         let escalation = Escalation {
             key: self.info.key.clone(),
-            reason: format!("{} {why}", Prefixes::from_config(config).decision),
+            reason: format!(
+                "{} {why}",
+                capped_prefix(&Prefixes::from_config(config).decision)
+            ),
             kind: EscalationKind::Decision,
             options: vec![
                 "Raise the limit in runner.toml and re-pend the job".to_owned(),
@@ -195,7 +267,7 @@ impl Pipeline {
         )
     }
 
-    fn prepare_failed(&self, err: PrepareError, cleanup: &mut Cleanup) -> Ended {
+    fn prepare_failed(&self, err: PrepareError, cleanup: &mut Cleanup<'_>) -> Ended {
         if let PrepareError::CleanupFailed {
             worktree, branch, ..
         } = &err
@@ -218,7 +290,7 @@ impl Pipeline {
         self.tool_error("prepare", &err)
     }
 
-    fn drive(&self, cleanup: &mut Cleanup) -> Ended {
+    fn drive(&self, cleanup: &mut Cleanup<'_>) -> Ended {
         let info = &self.info;
         let run = &self.run;
         let workshop = &self.tools.workshop;
@@ -270,6 +342,7 @@ impl Pipeline {
             Err(err) => return self.tool_error("prepare", &err),
         };
         supervisor.stop_on(self.flag.clone());
+        cleanup.stop_failed = supervisor.stop_failed();
         let mut tree = match GitWorktree::new(&root, &base) {
             Ok(tree) => tree,
             Err(err) => return self.tool_error("prepare", &err),
@@ -333,8 +406,11 @@ impl Pipeline {
                 let outcome = match supervisor.run_attempt(&mut *agent, &mut ChannelSource) {
                     Ok(outcome) => outcome,
                     Err(err) => {
-                        // Best effort: the run is over either way.
-                        let _ = agent.stop();
+                        // Best effort: the run is over either way. A stop that fails leaves
+                        // the agent's home alone (see `Cleanup`).
+                        if agent.stop().is_err() {
+                            cleanup.stop_failed.store(true, Ordering::SeqCst);
+                        }
                         return self.tool_error("supervise", &err);
                     }
                 };
@@ -479,5 +555,24 @@ impl Pipeline {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_decision_prefix_is_printable_short_and_still_a_prefix() {
+        assert_eq!(capped_prefix("DECISION:"), "DECISION:");
+        assert_eq!(capped_prefix("DECISION FOR alice:"), "DECISION FOR alice:");
+        assert_eq!(
+            capped_prefix("DECISION FOR a\nb\r\x1b[31m:"),
+            "DECISION FOR ab[31m:"
+        );
+        assert_eq!(capped_prefix(" \n "), "DECISION:");
+        let long = capped_prefix(&format!("DECISION FOR {}:", "x".repeat(500)));
+        assert_eq!(long.chars().count(), MAX_PREFIX_CHARS);
+        assert!(long.ends_with(':'), "{long}");
     }
 }

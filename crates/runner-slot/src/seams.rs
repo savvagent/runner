@@ -61,6 +61,10 @@ pub trait Workshop: Send + Sync {
     fn agent_home(&self, run: &Run) -> Result<PathBuf, HomeError>;
     /// Removes `home` (made by [`Workshop::agent_home`]) at the end of the job.
     fn release_agent_home(&self, home: &Path) -> Result<(), HomeError>;
+    /// Takes back and removes everything under the slot's home: what an earlier runner (or a
+    /// job whose agent could not be stopped) left. Called once per slot when the runner starts,
+    /// before any claim, so no job ever sees another job's leftovers.
+    fn sweep_homes(&self) -> Result<(), HomeError>;
 }
 
 /// The real [`Workshop`]: the slot's sandbox [`Executor`].
@@ -136,6 +140,42 @@ impl Workshop for ExecutorWorkshop {
         self.exec.reclaim_home(home)?;
         std::fs::remove_dir_all(home)?;
         Ok(())
+    }
+
+    /// Every entry of the slot's home goes: a directory is reclaimed from the slot's uid first,
+    /// anything else (a stray file or symlink, never followed) is unlinked. Every entry is
+    /// tried; the first failure is returned after the rest.
+    fn sweep_homes(&self) -> Result<(), HomeError> {
+        let entries = match std::fs::read_dir(&self.exec.config().slot_home) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        let mut first: Option<HomeError> = None;
+        for entry in entries {
+            let swept = entry.map_err(HomeError::from).and_then(|entry| {
+                let path = entry.path();
+                if entry.file_type()?.is_dir() {
+                    self.release_agent_home(&path)
+                } else {
+                    std::fs::remove_file(&path).map_err(HomeError::from)
+                }
+            });
+            if let Err(err) = swept {
+                first.get_or_insert(err);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+
+/// The repository `slug` names among `repos`: the one with that slug, else the only one
+/// configured (a claim recovered from an older state file has no slug).
+pub(crate) fn find_repo<'a>(repos: &'a [RepoTools], slug: Option<&str>) -> Option<&'a RepoTools> {
+    match slug {
+        Some(slug) => repos.iter().find(|r| r.slug == slug),
+        None if repos.len() == 1 => repos.first(),
+        None => None,
     }
 }
 

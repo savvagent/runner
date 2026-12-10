@@ -1,8 +1,7 @@
 //! The runner: recovery, N slot loops and the review tasks, until told to stop.
 
+use std::collections::HashMap;
 use std::future::Future;
-use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,23 +10,35 @@ use savvagent_runner_config::{MAX_CONFIG_BYTES, RunnerConfig};
 use savvagent_runner_deliver::DeliveryRecord;
 use savvagent_runner_mcp::{ClaimHandle, Dispatcher, FailureKind, recover};
 use savvagent_runner_supervisor::CommitIdentity;
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{Sender, UnboundedSender, channel, unbounded_channel};
 use tokio::task::JoinSet;
 
-use crate::job::{JobEnd, JobEnv, RunnerSettings, resolve_failed, run_job};
+use crate::gitq::{BlobError, blob_at};
+use crate::job::{JobEnd, JobEnv, RunnerSettings, fail_run, resolve_failed, run_job};
+use crate::kinds::{dispatch_kind, join_kind};
 use crate::notes::PhaseNotes;
 use crate::review::ReviewTask;
-use crate::seams::{RepoTools, SlotTools};
+use crate::seams::{RepoTools, SlotTools, Workshop, find_repo};
 
 /// How long a slot waits after a claim call fails for a reason other than the endpoint being
 /// unreachable (which the dispatcher already waits out).
 pub const CLAIM_RETRY_WAIT: Duration = Duration::from_secs(60);
+/// How long a slot task that ended on its own (it panicked) waits before it is started again.
+pub const SLOT_RESPAWN_WAIT: Duration = Duration::from_secs(5);
 
-/// Why the runner could not start.
+/// Why the runner could not start or stop cleanly.
 #[derive(Debug, thiserror::Error)]
 pub enum RunnerError {
     #[error("{slots} slot(s) registered with Tower but {tools} set(s) of slot tools given")]
     SlotMismatch { slots: usize, tools: usize },
+    /// A slot's home could not be emptied: something an earlier job left may still be there, and
+    /// the next job must not see it. Fix it by hand, then start again.
+    #[error("cannot empty slot {slot}'s home: {detail}")]
+    Sweep { slot: usize, detail: String },
+    /// A job or watch task still held the dispatcher at shutdown, so the claim keeper could not
+    /// be stopped.
+    #[error("the dispatcher was still in use at shutdown; its claim keeper was left running")]
+    DispatcherInUse,
 }
 
 /// The runner: what to claim work with and what to run it through.
@@ -70,46 +81,59 @@ impl Runner {
         let repos = Arc::new(repos);
         tokio::pin!(shutdown);
 
+        // Before any claim, so no job sees what an earlier one left in its slot's home.
+        for (index, tools) in slots.iter().enumerate() {
+            let workshop = Arc::clone(&tools.workshop);
+            let swept = tokio::task::spawn_blocking(move || workshop.sweep_homes()).await;
+            let detail = match swept {
+                Ok(Ok(())) => continue,
+                Ok(Err(err)) => err.to_string(),
+                Err(err) => format!("the sweep {}", join_kind(&err)),
+            };
+            let _ = finish(dispatcher, JoinSet::new(), JoinSet::new(), None).await;
+            return Err(RunnerError::Sweep {
+                slot: index + 1,
+                detail,
+            });
+        }
+
         let mut reviews: JoinSet<()> = JoinSet::new();
         let report = tokio::select! {
             report = recover(&dispatcher) => report,
             () = &mut shutdown => {
-                finish(dispatcher, JoinSet::new(), reviews).await;
-                return Ok(());
+                return finish_result(finish(dispatcher, JoinSet::new(), reviews, None).await);
             }
         };
         for (job, why) in &report.dropped {
+            let why = one_line(&dispatcher.store().redact_text(why));
             tracing::warn!(job, why, "a claim was not recovered");
         }
         for (handle, phase) in report.resumed {
-            let env = JobEnv {
-                dispatcher: Arc::clone(&dispatcher),
-                repos: Arc::clone(&repos),
-                tools: slots[tools_index(&handle, slots.len())].clone(),
-                identity: identity.clone(),
-                settings,
-            };
-            match resume_review(&env, &handle, phase).await {
+            let workshop = tools_for(&handle, &slots).map(|tools| Arc::clone(&tools.workshop));
+            match resume_review(&dispatcher, &repos, workshop.clone(), &handle, phase).await {
                 Ok(task) => {
                     let dispatcher = Arc::clone(&dispatcher);
                     reviews.spawn(async move { task.run(&dispatcher).await });
                 }
                 Err(why) => {
                     tracing::error!(job = %handle.job, why, "cannot resume a job in review");
-                    resolve_failed(
-                        &env,
-                        &handle.job,
-                        None,
-                        FailureKind::ToolError,
-                        "runner error: delivery hand-off",
-                    )
-                    .await;
+                    abandon_review(&dispatcher, &repos, workshop, &handle).await;
                 }
             }
         }
 
+        // Every job task holds a sender: once they are all gone (aborted tasks included) the
+        // receiver sees the channel close, which is how shutdown knows nothing still holds the
+        // dispatcher.
+        let (jobs_held, jobs_gone) = channel::<()>(1);
         let (to_review, mut from_slots) = unbounded_channel::<ReviewTask>();
         let mut slot_tasks: JoinSet<()> = JoinSet::new();
+        let mut spawner = SlotSpawner {
+            envs: HashMap::new(),
+            slots_by_task: HashMap::new(),
+            to_review,
+            jobs_held,
+        };
         for (index, tools) in slots.into_iter().enumerate() {
             let slot = u32::try_from(index + 1).unwrap_or(u32::MAX);
             let env = JobEnv {
@@ -119,9 +143,9 @@ impl Runner {
                 identity: identity.clone(),
                 settings,
             };
-            slot_tasks.spawn(slot_loop(env, slot, to_review.clone()));
+            spawner.envs.insert(slot, env);
+            spawner.spawn(&mut slot_tasks, slot, Duration::ZERO);
         }
-        drop(to_review);
 
         loop {
             tokio::select! {
@@ -130,52 +154,132 @@ impl Runner {
                     let dispatcher = Arc::clone(&dispatcher);
                     reviews.spawn(async move { task.run(&dispatcher).await });
                 }
-                Some(done) = slot_tasks.join_next() => {
-                    if let Err(err) = done {
-                        tracing::error!(error = %err, "a slot task ended");
+                Some(done) = slot_tasks.join_next_with_id() => {
+                    // A slot loop never ends by itself: this is a panic. Start it again, after
+                    // a pause so a loop that panics at once does not spin.
+                    let (id, err) = match done {
+                        Ok((id, ())) => (id, None),
+                        Err(err) => (err.id(), Some(join_kind(&err))),
+                    };
+                    match spawner.slots_by_task.remove(&id) {
+                        Some(slot) => {
+                            tracing::error!(slot, kind = err, "a slot task ended; starting it again");
+                            spawner.spawn(&mut slot_tasks, slot, SLOT_RESPAWN_WAIT);
+                        }
+                        None => tracing::error!(kind = err, "an unknown slot task ended"),
                     }
                 }
                 Some(done) = reviews.join_next() => {
                     if let Err(err) = done {
-                        tracing::error!(error = %err, "a review task ended abnormally");
+                        tracing::error!(kind = join_kind(&err), "a review task ended abnormally");
                     }
                 }
             }
         }
-        finish(dispatcher, slot_tasks, reviews).await;
+        // The spawner holds a sender and every slot's env (and so the dispatcher).
+        let jobs_gone = Some((spawner, jobs_gone));
+        finish_result(finish(dispatcher, slot_tasks, reviews, jobs_gone).await)
+    }
+}
+
+/// `Ok` when the keeper was stopped.
+fn finish_result(stopped: bool) -> Result<(), RunnerError> {
+    if stopped {
         Ok(())
+    } else {
+        Err(RunnerError::DispatcherInUse)
+    }
+}
+
+/// What starts (and restarts) the slot loops.
+struct SlotSpawner {
+    envs: HashMap<u32, JobEnv>,
+    slots_by_task: HashMap<tokio::task::Id, u32>,
+    to_review: UnboundedSender<ReviewTask>,
+    jobs_held: Sender<()>,
+}
+
+impl SlotSpawner {
+    /// Starts slot `slot`'s loop after `wait`.
+    fn spawn(&mut self, tasks: &mut JoinSet<()>, slot: u32, wait: Duration) {
+        let Some(env) = self.envs.get(&slot).cloned() else {
+            return;
+        };
+        let (reviews, jobs_held) = (self.to_review.clone(), self.jobs_held.clone());
+        let handle = tasks.spawn(async move {
+            tokio::time::sleep(wait).await;
+            slot_loop(env, slot, reviews, jobs_held).await;
+        });
+        self.slots_by_task.insert(handle.id(), slot);
     }
 }
 
 /// Stops everything: slots and watches first, so a claim the keeper then reports lost is seen
-/// by nobody, then the keeper.
-async fn finish(dispatcher: Arc<Dispatcher>, mut slots: JoinSet<()>, mut reviews: JoinSet<()>) {
+/// by nobody, then the keeper. True when the keeper was stopped.
+///
+/// An aborted task is only dropped once the runtime has run its cancellation, so the dispatcher
+/// can still have holders after `abort_all`. Every slot and review task is joined, and every job
+/// task (spawned by a slot, so not in either set) is waited for through `jobs_gone`, which
+/// closes when the last sender is dropped.
+async fn finish(
+    dispatcher: Arc<Dispatcher>,
+    mut slots: JoinSet<()>,
+    mut reviews: JoinSet<()>,
+    jobs: Option<(SlotSpawner, tokio::sync::mpsc::Receiver<()>)>,
+) -> bool {
     slots.abort_all();
     reviews.abort_all();
     while slots.join_next().await.is_some() {}
     while reviews.join_next().await.is_some() {}
+    if let Some((spawner, mut gone)) = jobs {
+        drop(spawner);
+        while gone.recv().await.is_some() {}
+    }
     match Arc::try_unwrap(dispatcher) {
-        Ok(dispatcher) => dispatcher.shutdown().await,
-        Err(_) => tracing::warn!("the dispatcher is still in use; leaving it running"),
+        Ok(dispatcher) => {
+            dispatcher.shutdown().await;
+            true
+        }
+        Err(_) => {
+            tracing::error!("the dispatcher is still in use; leaving the keeper running");
+            false
+        }
     }
 }
 
-/// Index into the slot tools for the slot that took `handle`'s claim (the first when the
-/// restarted runner has fewer slots).
-fn tools_index(handle: &ClaimHandle, len: usize) -> usize {
-    let index = usize::try_from(handle.slot).unwrap_or(0).saturating_sub(1);
-    if index < len { index } else { 0 }
+/// The slot tools of the slot that took `handle`'s claim: none when the claim names a slot this
+/// runner does not have (it was restarted with fewer slots).
+fn tools_for<'a>(handle: &ClaimHandle, slots: &'a [SlotTools]) -> Option<&'a SlotTools> {
+    let index = usize::try_from(handle.slot).ok()?.checked_sub(1)?;
+    slots.get(index)
+}
+
+/// `text` as one short line, for a log field.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(200)
+        .collect()
 }
 
 /// One slot: claim a job, run it, repeat.
-async fn slot_loop(env: JobEnv, slot: u32, reviews: UnboundedSender<ReviewTask>) {
+async fn slot_loop(
+    env: JobEnv,
+    slot: u32,
+    reviews: UnboundedSender<ReviewTask>,
+    jobs_held: Sender<()>,
+) {
     loop {
         match env.dispatcher.next_claim(slot).await {
             Ok(handle) => {
                 let job = handle.job.clone();
                 let task = AbortOnDrop(tokio::spawn({
                     let env = env.clone();
-                    async move { run_job(&env, handle).await }
+                    let held = jobs_held.clone();
+                    async move {
+                        let _held = held;
+                        run_job(&env, handle).await
+                    }
                 }));
                 match task.join().await {
                     Ok(JobEnd::InReview(task)) => {
@@ -184,18 +288,40 @@ async fn slot_loop(env: JobEnv, slot: u32, reviews: UnboundedSender<ReviewTask>)
                     }
                     Ok(JobEnd::Resolved | JobEnd::Lost) => {}
                     Err(err) => {
-                        // A claim nobody works on must not be renewed for ever.
-                        tracing::error!(job, error = %err, "a job panicked; letting its claim go");
-                        env.dispatcher.keeper().release(&job);
+                        // A panic's message is not logged (see `kinds`).
+                        tracing::error!(job, kind = join_kind(&err), "a job panicked; failing it");
+                        fail_after_panic(&env.dispatcher, &job).await;
                     }
                 }
             }
             Err(err) => {
-                tracing::warn!(slot, error = %err, "cannot claim work; waiting");
+                tracing::warn!(
+                    slot,
+                    kind = dispatch_kind(&err),
+                    "cannot claim work; waiting"
+                );
                 tokio::time::sleep(CLAIM_RETRY_WAIT).await;
             }
         }
     }
+}
+
+/// A job whose task panicked is failed like any other runner failure: its run if it has one,
+/// then `fail_job` while the claim is still held. A claim nobody works on must neither be
+/// renewed for ever nor let go silently.
+async fn fail_after_panic(dispatcher: &Dispatcher, job: &str) {
+    let run = dispatcher.store().run(job).ok();
+    if let Some(run) = &run {
+        fail_run(run);
+    }
+    resolve_failed(
+        dispatcher,
+        job,
+        run.as_ref(),
+        FailureKind::ToolError,
+        "runner error: internal",
+    )
+    .await;
 }
 
 /// A spawned task that is aborted when its owner is dropped (a slot aborted at shutdown takes
@@ -215,18 +341,20 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 /// The watch of a claim recovered in review (or merged and waiting to be handed on): the
-/// delivery record names the base commit, whose `runner.toml` the job ran under.
+/// delivery record names the base commit, whose `runner.toml` the job ran under. `workshop` is
+/// the claim's slot's, for removing the worktree at the end; without one (the slot is gone) the
+/// worktree is left and that is logged.
 async fn resume_review(
-    env: &JobEnv,
+    dispatcher: &Dispatcher,
+    repos: &[RepoTools],
+    workshop: Option<Arc<dyn Workshop>>,
     handle: &ClaimHandle,
     phase: Phase,
 ) -> Result<ReviewTask, String> {
-    let repo = env
-        .repo(handle.repo.as_deref())
+    let repo = find_repo(repos, handle.repo.as_deref())
         .cloned()
         .ok_or("the claim's repository is not configured")?;
-    let run = env
-        .dispatcher
+    let run = dispatcher
         .store()
         .run(&handle.job)
         .map_err(|err| err.to_string())?;
@@ -238,10 +366,13 @@ async fn resume_review(
         let base = record.base.clone();
         tokio::task::spawn_blocking(move || config_at(&clone, &base))
             .await
-            .map_err(|err| err.to_string())??
+            .map_err(|err| format!("reading runner.toml {}", join_kind(&err)))??
     };
     tracing::info!(job = %handle.job, %phase, "resuming a job in review");
     let worktree = run.dir().join("wt");
+    if workshop.is_none() {
+        tracing::warn!(job = %handle.job, slot = handle.slot, "the claim's slot is not configured; its worktree will be left");
+    }
     Ok(ReviewTask::new(
         &handle.job,
         &record.key,
@@ -250,13 +381,59 @@ async fn resume_review(
         repo,
         handle.lost.clone(),
         PhaseNotes::open(&run),
-        Some((Arc::clone(&env.tools.workshop), worktree, record.branch)),
+        workshop.map(|workshop| (workshop, worktree, record.branch)),
     ))
 }
 
+/// A review that cannot be resumed ends: its run (when it can be opened) is failed, its
+/// worktree removed (when the record names the branch and the slot is known), and the job
+/// failed with Tower while the claim is still held.
+async fn abandon_review(
+    dispatcher: &Dispatcher,
+    repos: &[RepoTools],
+    workshop: Option<Arc<dyn Workshop>>,
+    handle: &ClaimHandle,
+) {
+    let job = handle.job.as_str();
+    let run = dispatcher.store().run(job).ok();
+    if let Some(run) = &run {
+        fail_run(run);
+        let repo = find_repo(repos, handle.repo.as_deref()).cloned();
+        let branch = DeliveryRecord::load(run).ok().flatten().map(|r| r.branch);
+        match (workshop, repo, branch) {
+            (Some(workshop), Some(repo), Some(branch)) => {
+                let worktree = run.dir().join("wt");
+                let removed = tokio::task::spawn_blocking(move || {
+                    workshop.discard(&repo.clone, &worktree, &branch)
+                })
+                .await;
+                match removed {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        let err = run.redact_text(&err.to_string());
+                        tracing::warn!(job, error = %err, "could not remove the worktree");
+                    }
+                    Err(err) => {
+                        tracing::warn!(job, kind = join_kind(&err), "removing the worktree failed");
+                    }
+                }
+            }
+            _ => tracing::warn!(job, "its worktree cannot be found; left as it is"),
+        }
+    }
+    resolve_failed(
+        dispatcher,
+        job,
+        run.as_ref(),
+        FailureKind::ToolError,
+        "runner error: delivery hand-off",
+    )
+    .await;
+}
+
 /// `.savvagent/runner.toml` as it is at commit `base` of the clone, read by git as the runner
-/// (no hooks, no system or user configuration), never from a worktree the slot could change.
-fn config_at(clone: &Path, base: &str) -> Result<RunnerConfig, String> {
+/// (see [`crate::gitq`]), never from a worktree the slot could change.
+fn config_at(clone: &std::path::Path, base: &str) -> Result<RunnerConfig, String> {
     let full = matches!(base.len(), 40 | 64)
         && base
             .bytes()
@@ -264,26 +441,73 @@ fn config_at(clone: &Path, base: &str) -> Result<RunnerConfig, String> {
     if !full {
         return Err("the delivery record's base is not a full commit id".to_owned());
     }
-    let output = Command::new("git")
-        .env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["-c", "core.hooksPath=/dev/null", "-C"])
-        .arg(clone)
-        .arg("show")
-        .arg(format!("{base}:.savvagent/runner.toml"))
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| format!("cannot run git: {err}"))?;
-    if !output.status.success() {
-        return Err("git cannot read runner.toml at the base commit".to_owned());
-    }
-    if u64::try_from(output.stdout.len()).map_or(true, |len| len > MAX_CONFIG_BYTES) {
-        return Err("runner.toml is too large".to_owned());
-    }
-    let text = String::from_utf8(output.stdout)
-        .map_err(|_| "runner.toml is not valid UTF-8".to_owned())?;
+    let blob =
+        blob_at(clone, base, ".savvagent/runner.toml", MAX_CONFIG_BYTES).map_err(
+            |err| match err {
+                BlobError::TooLarge => "runner.toml is too large".to_owned(),
+                BlobError::Unreadable(why) => {
+                    format!("cannot read runner.toml at the base commit: {why}")
+                }
+            },
+        )?;
+    let text = String::from_utf8(blob).map_err(|_| "runner.toml is not valid UTF-8".to_owned())?;
     RunnerConfig::from_toml_str(&text).map_err(|err| format!("runner.toml: {err}"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use savvagent_run_store::{Phase, RunStore};
+    use savvagent_runner_mcp::state::StateDir;
+    use savvagent_runner_mcp::testkit::FakeTower;
+    use savvagent_runner_mcp::{McpClient, TowerApi};
+    use time::macros::datetime;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panicked_job_is_failed_while_its_claim_is_still_held() {
+        let fake = FakeTower::new();
+        fake.add_job("job-1", "RUN-1", "runner");
+        fake.add_job("job-2", "RUN-2", "runner");
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RunStore::open(tmp.path().join("runs"));
+        let dispatcher = Dispatcher::start(
+            Arc::new(TowerApi::new(McpClient::new(fake.transport()))),
+            savvagent_runner_mcp::DispatchConfig {
+                repos: vec!["runner".to_owned()],
+                slots: 1,
+                host: "h".to_owned(),
+                name_prefix: "runner".to_owned(),
+            },
+            StateDir::open(tmp.path().join("state")).unwrap(),
+            store.clone(),
+        )
+        .await
+        .unwrap();
+        let first = dispatcher.next_claim(1).await.unwrap();
+        let second = dispatcher.next_claim(1).await.unwrap();
+        // The first job got as far as its run record; the second panicked before one existed.
+        store
+            .create_run(&first.job, "RUN-1", datetime!(2026-12-10 12:00 UTC))
+            .unwrap();
+
+        fail_after_panic(&dispatcher, &first.job).await;
+        fail_after_panic(&dispatcher, &second.job).await;
+
+        for job in [&first.job, &second.job] {
+            assert_eq!(
+                fake.failure_of(job),
+                Some(("TOOL_ERROR".to_owned(), "runner error: internal".to_owned())),
+                "{job}"
+            );
+        }
+        let run = store.run(&first.job).unwrap();
+        assert_eq!(run.summary().unwrap().current, Phase::Failed);
+        assert!(
+            dispatcher.keeper().held().is_empty(),
+            "no claim is renewed any more"
+        );
+        dispatcher.shutdown().await;
+    }
 }

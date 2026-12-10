@@ -1,10 +1,16 @@
 //! Phase notes (design §6.1, AC-2): one `add_issue_note` per phase change of a run.
 //!
-//! The run's `summary.json` timeline is the source: [`PhaseNotes::sync`] posts a note for each
-//! entry it has not posted yet, `runner: <phase>`, and for the last of them the runner-built
-//! reason when there is one. The text can only come from the runner: the phase's own name, and a
-//! reason the caller built from a `TrackerNote`, a `VerifyNote` or a fixed string of this crate.
-//! Never the agent's report, its transcript, or an error from a tool.
+//! The run's `summary.json` timeline is the source: [`PhaseNotes::sync_to`] posts a note for each
+//! entry it has not posted yet, `runner: <phase>`, and the runner-built reason when there is one
+//! on the entry the reason belongs to. The text can only come from the runner: the phase's own
+//! name, and a reason the caller built from a `TrackerNote`, a `VerifyNote` or a fixed string of
+//! this crate. Never the agent's report, its transcript, or an error from a tool. The text is
+//! redacted of every registered secret, then cut to [`MAX_NOTE_CHARS`].
+//!
+//! The pipeline thread writes phases while the async half posts notes, so a note must not guess
+//! which entry a reason is for from the timeline's length at posting time: each progress message
+//! carries the length of the timeline when it was sent, and `sync_to` posts only up to it. A
+//! phase written after that waits for its own message.
 //!
 //! How many entries were posted is kept in the run directory (`notes.json`, mode 0600), so a
 //! restarted runner neither posts an entry twice nor skips one. A note that cannot be sent is
@@ -53,9 +59,25 @@ impl PhaseNotes {
         self.posted
     }
 
-    /// Posts a note for every timeline entry of `run` not posted yet, to issue `key`. `reason`
-    /// goes on the last of them. It must be a string the runner built (see the module docs).
+    /// Posts a note for every timeline entry of `run` not posted yet, to issue `key`: all of
+    /// them, with `reason` on the last. It must be a string the runner built (see the module
+    /// docs). For when no phase is being written concurrently.
     pub async fn sync(&mut self, api: &TowerApi, key: &str, run: &Run, reason: Option<&str>) {
+        self.sync_to(api, key, run, usize::MAX, reason).await;
+    }
+
+    /// Posts a note for every timeline entry of `run` not posted yet, but only the first
+    /// `at_len` of them (the timeline's length when the progress message was sent), to issue
+    /// `key`. `reason` is for entry `at_len - 1`, the phase that message announces; it is
+    /// dropped when that entry was posted already. It must be a string the runner built.
+    pub async fn sync_to(
+        &mut self,
+        api: &TowerApi,
+        key: &str,
+        run: &Run,
+        at_len: usize,
+        reason: Option<&str>,
+    ) {
         let timeline = match run.summary() {
             Ok(summary) => summary.timeline,
             Err(err) => {
@@ -63,12 +85,13 @@ impl PhaseNotes {
                 return;
             }
         };
-        let total = timeline.len();
-        for (index, entry) in timeline.iter().enumerate().skip(self.posted) {
-            let reason = reason.filter(|_| index + 1 == total);
-            let note = note_text(&entry.phase.to_string(), reason);
+        let upto = at_len.min(timeline.len());
+        for (index, entry) in timeline.iter().enumerate().take(upto).skip(self.posted) {
+            let reason = reason.filter(|_| index + 1 == upto);
+            let note = redacted_note(run, &entry.phase.to_string(), reason);
             if let Err(err) = api.add_issue_note(key, &note).await {
-                tracing::warn!(job = run.job(), error = %err, "a phase note was not sent");
+                let kind = crate::kinds::mcp_kind(&err);
+                tracing::warn!(job = run.job(), kind, "a phase note was not sent");
             }
             self.posted = index + 1;
             self.save(run);
@@ -101,19 +124,41 @@ impl PhaseNotes {
     }
 }
 
-/// `runner: <phase>` or `runner: <phase>: <reason>`: one line, at most [`MAX_NOTE_CHARS`].
-pub fn note_text(phase: &str, reason: Option<&str>) -> String {
+/// `runner: <phase>` or `runner: <phase>: <reason>`, not yet cut.
+fn compose(phase: &str, reason: Option<&str>) -> String {
     let mut text = format!("{PREFIX}{phase}");
     if let Some(reason) = reason {
         let reason = reason.strip_prefix(PREFIX).unwrap_or(reason);
+        // A reason that opens with the phase's own name (a supervisor note reads `runner:
+        // escalated: budget exceeded`) would say it twice.
+        let reason = reason
+            .strip_prefix(phase)
+            .and_then(|rest| rest.strip_prefix(": "))
+            .unwrap_or(reason);
         text.push_str(": ");
         text.push_str(reason);
     }
+    text
+}
+
+/// `text` as one line of at most [`MAX_NOTE_CHARS`] characters.
+fn one_short_line(text: &str) -> String {
     let one_line: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     one_line.chars().take(MAX_NOTE_CHARS).collect()
+}
+
+/// `runner: <phase>` or `runner: <phase>: <reason>`: one line, at most [`MAX_NOTE_CHARS`].
+pub fn note_text(phase: &str, reason: Option<&str>) -> String {
+    one_short_line(&compose(phase, reason))
+}
+
+/// [`note_text`] with every secret `run` knows removed first (redact, then cut: a secret that
+/// straddles the limit must not survive as a prefix of itself).
+fn redacted_note(run: &Run, phase: &str, reason: Option<&str>) -> String {
+    one_short_line(&run.redact_text(&compose(phase, reason)))
 }
 
 #[cfg(test)]
@@ -147,6 +192,15 @@ mod tests {
         assert_eq!(
             note_text("failed", Some("runner: gate red")),
             "runner: failed: gate red"
+        );
+        // The phase is not said twice.
+        assert_eq!(
+            note_text("escalated", Some("runner: escalated: budget exceeded")),
+            "runner: escalated: budget exceeded"
+        );
+        assert_eq!(
+            note_text("failed", Some("failed over")),
+            "runner: failed: failed over"
         );
         assert_eq!(
             note_text("failed", Some("a\nb\r\tc")),
@@ -220,5 +274,83 @@ mod tests {
         fake.set_reachable(true);
         notes.sync(&api, "RUN-1", &run, None).await;
         assert!(texts(&fake).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reason_stays_on_the_entry_its_message_announced() {
+        let fake = FakeTower::new();
+        let api = api(&fake);
+        let tmp = tempfile::tempdir().unwrap();
+        let run = RunStore::open(tmp.path())
+            .create_run("job-1", "RUN-1", T0)
+            .unwrap();
+        let mut notes = PhaseNotes::open(&run);
+        // The pipeline is ahead of the async half: three entries exist (claimed, preparing,
+        // failed) while the message for `preparing` is handled.
+        run.set_phase(Phase::Preparing, T0).unwrap();
+        run.set_phase(Phase::Failed, T0).unwrap();
+        notes
+            .sync_to(&api, "RUN-1", &run, 2, Some("runner: preparing reason"))
+            .await;
+        assert_eq!(
+            texts(&fake),
+            ["runner: claimed", "runner: preparing: preparing reason"]
+        );
+        assert_eq!(notes.posted(), 2);
+        // The failure's own message carries its reason, and it lands on the failure.
+        notes
+            .sync_to(&api, "RUN-1", &run, 3, Some("the gate is red"))
+            .await;
+        assert_eq!(
+            texts(&fake),
+            [
+                "runner: claimed",
+                "runner: preparing: preparing reason",
+                "runner: failed: the gate is red"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reason_for_an_entry_already_posted_is_dropped_not_moved() {
+        let fake = FakeTower::new();
+        let api = api(&fake);
+        let tmp = tempfile::tempdir().unwrap();
+        let run = RunStore::open(tmp.path())
+            .create_run("job-1", "RUN-1", T0)
+            .unwrap();
+        let mut notes = PhaseNotes::open(&run);
+        run.set_phase(Phase::Preparing, T0).unwrap();
+        notes.sync(&api, "RUN-1", &run, None).await;
+        run.set_phase(Phase::Working, T0).unwrap();
+        // A late message for entry 2 (`preparing`): nothing more to post, and the reason does
+        // not jump to `working`.
+        notes.sync_to(&api, "RUN-1", &run, 2, Some("late")).await;
+        assert_eq!(texts(&fake), ["runner: claimed", "runner: preparing"]);
+        notes.sync(&api, "RUN-1", &run, None).await;
+        assert_eq!(texts(&fake).last().unwrap(), "runner: working");
+    }
+
+    #[tokio::test]
+    async fn notes_are_redacted_before_they_are_cut() {
+        let fake = FakeTower::new();
+        let api = api(&fake);
+        let tmp = tempfile::tempdir().unwrap();
+        let run = RunStore::open(tmp.path())
+            .create_run("job-1", "RUN-1", T0)
+            .unwrap();
+        let secret = "sk-ant-api03-supersecretvalue";
+        assert!(run.register_secret(secret));
+        // The secret starts just inside the limit: cut first, a prefix of it would survive.
+        let pad = "x".repeat(MAX_NOTE_CHARS - "runner: claimed: ".len() - 10);
+        let reason = format!("{pad}{secret} tail");
+        PhaseNotes::open(&run)
+            .sync(&api, "RUN-1", &run, Some(&reason))
+            .await;
+        let sent = texts(&fake);
+        assert_eq!(sent.len(), 1);
+        assert!(!sent[0].contains("sk-ant"), "{}", sent[0]);
+        assert!(!sent[0].contains("supersecret"), "{}", sent[0]);
+        assert!(sent[0].chars().count() <= MAX_NOTE_CHARS);
     }
 }
