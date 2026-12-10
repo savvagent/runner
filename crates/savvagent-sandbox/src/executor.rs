@@ -249,23 +249,45 @@ fn passwd_home(uid: u32) -> Option<PathBuf> {
     let from_file = std::fs::read_to_string("/etc/passwd")
         .ok()
         .and_then(|passwd| passwd.lines().find_map(|l| home_from_passwd_line(l, uid)));
-    from_file.or_else(|| {
-        let out = Command::new("/usr/bin/getent")
-            .args(["passwd", &uid.to_string()])
-            .env_clear()
-            .env("PATH", TRUSTED_PATH)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .find_map(|l| home_from_passwd_line(l, uid))
-    })
+    from_file.or_else(|| getent_home(uid))
 }
+
+/// `getent passwd <uid>`, given at most [`GETENT_TIMEOUT`]: a stalled NSS backend must not hang
+/// the runner. `None` on any failure; the caller then fails closed if no home is known.
+fn getent_home(uid: u32) -> Option<PathBuf> {
+    let mut child = Command::new("/usr/bin/getent")
+        .args(["passwd", &uid.to_string()])
+        .env_clear()
+        .env("PATH", TRUSTED_PATH)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < GETENT_TIMEOUT => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    // One passwd line: it fits in the pipe, so reading after the exit can't block.
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    out.lines().find_map(|l| home_from_passwd_line(l, uid))
+}
+
+const GETENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The home field of a passwd-format line, if the line is `uid`'s.
 fn home_from_passwd_line(line: &str, uid: u32) -> Option<PathBuf> {

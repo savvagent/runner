@@ -601,7 +601,11 @@ fn ac1_memory_past_the_limit_is_refused() {
     let out = run(&f, &sh(&f, "dd if=/dev/zero of=/dev/null bs=512M count=1"));
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("memory exhausted"), "{err}");
+    // coreutils words it "memory exhausted" or "IO error: out of memory" depending on version.
+    assert!(
+        err.contains("memory exhausted") || err.contains("out of memory"),
+        "{err}"
+    );
     let out = run(&f, &sh(&f, "dd if=/dev/zero of=/dev/null bs=16M count=1"));
     assert!(out.status.success());
 }
@@ -669,7 +673,9 @@ fn cpu_time_past_the_limit_kills_the_process() {
     assert!(started.elapsed() < Duration::from_secs(20));
 }
 
-// RUN-14: with no explicit configuration, memory and tasks are bounded and core dumps are off.
+// RUN-14: with no explicit configuration, memory and tasks are bounded, core dumps are off and the
+// command is the OOM killer's first choice. (Defaults above the host's hard limits are clamped, and
+// this test then fails: the host's limits are below what the defaults assume.)
 #[test]
 fn default_limits_apply() {
     let f = fixture(32);
@@ -689,6 +695,8 @@ fn default_limits_apply() {
     let tasks = DEFAULT_TASKS.to_string();
     assert_eq!(limit("Max processes"), (tasks.clone(), tasks));
     assert_eq!(limit("Max core file size"), ("0".into(), "0".into()));
+    let out = run(&f, &sh(&f, "cat /proc/self/oom_score_adj"));
+    assert_eq!(stdout(&out).trim(), "1000");
 }
 
 /// Pids of the processes whose parent is `parent`, from `/proc`.

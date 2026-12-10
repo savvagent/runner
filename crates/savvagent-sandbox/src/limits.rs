@@ -10,12 +10,18 @@
 //!   Node program), Go and the JVM reserve far more than they use, so `RLIMIT_AS` would break
 //!   them. It is per process: a sandbox as a whole can use up to `tasks x memory_bytes`, plus its
 //!   private tmpfs mounts.
-//! - **Tasks** is `RLIMIT_NPROC`: processes and threads of the slot's uid. The kernel counts it
-//!   per user namespace, so it bounds this sandbox alone; the sandbox's own PID 1 and its bridge
-//!   threads run as namespace root and don't count.
+//! - **Tasks** is `RLIMIT_NPROC`: processes and threads of the slot's uid. The limit is checked
+//!   against the slot's count in this sandbox's own user namespace, so other sandboxes don't use it
+//!   up; the sandbox's own PID 1 and its bridge threads run as namespace root and don't count.
+//!   The slot's tasks still count towards the runner user's own `RLIMIT_NPROC` and the runner's
+//!   cgroup `pids.max` (systemd's `TasksMax`), so size those for every slot's limit plus the
+//!   runner's own threads.
 //! - **CPU** is `RLIMIT_CPU`: seconds of CPU time per process, after which the kernel kills it.
 //!   Off by default: the request's timeout already bounds wall time, and a per-process CPU cap
 //!   would kill a long, legitimate compile.
+//!
+//! The command is also made the OOM killer's first choice (`oom_score_adj` 1000): with memory
+//! bounded per process only, a sandbox under memory pressure must not get the runner killed.
 //!
 //! Core dumps are always off (`RLIMIT_CORE` 0): a crashing process may hold the model API key, and
 //! a core file would land in the slot's tree.
@@ -24,8 +30,10 @@ use crate::error::{Error, Result};
 
 /// Default [`ResourceLimits::memory_bytes`]: 8 GiB per process.
 pub const DEFAULT_MEMORY_BYTES: u64 = 8 << 30;
-/// Default [`ResourceLimits::tasks`]: processes and threads in one sandbox.
-pub const DEFAULT_TASKS: u64 = 4096;
+/// Default [`ResourceLimits::tasks`]: processes and threads in one sandbox. Enough for a parallel
+/// cargo build on a large machine, and small enough that a few slots fit under systemd's default
+/// `TasksMax` alongside the runner.
+pub const DEFAULT_TASKS: u64 = 1024;
 
 /// Limits applied to every command a sandbox runs. `None` leaves that resource unlimited (as far
 /// as the runner's own limits allow).
@@ -92,7 +100,7 @@ mod tests {
     fn defaults_bound_memory_and_tasks_but_not_cpu() {
         let l = ResourceLimits::default();
         assert_eq!(l.memory_bytes, Some(8 * 1024 * 1024 * 1024));
-        assert_eq!(l.tasks, Some(4096));
+        assert_eq!(l.tasks, Some(1024));
         assert_eq!(l.cpu_seconds, None);
     }
 
@@ -111,6 +119,6 @@ mod tests {
             memory_bytes: None,
             ..ResourceLimits::default()
         };
-        assert_eq!(l.helper_args(), ["--tasks", "4096", "--cpu", "5"]);
+        assert_eq!(l.helper_args(), ["--tasks", "1024", "--cpu", "5"]);
     }
 }

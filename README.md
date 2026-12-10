@@ -111,10 +111,13 @@ gets fresh Linux user, network, mount, PID, IPC and UTS namespaces:
 - **Resource limits.** Every command runs under rlimits set after the switch to the slot's uid and
   before `exec`, soft and hard alike (`SandboxConfig::limits`, `ResourceLimits`): private
   writable memory per process (`RLIMIT_DATA`, default 8 GiB; address-space reservations such as
-  V8's don't count), processes and threads in the sandbox (`RLIMIT_NPROC`, default 4096, counted
-  per user namespace so it binds this sandbox alone), optional CPU seconds per process
+  V8's don't count), processes and threads in the sandbox (`RLIMIT_NPROC`, default 1024, checked
+  per user namespace so sandboxes don't share it), optional CPU seconds per process
   (`RLIMIT_CPU`, off by default: the timeout bounds wall time), and no core dumps. A limit above
-  the runner's own hard limit is clamped to it.
+  the runner's own hard limit is clamped to it. Sandboxed processes have `oom_score_adj` 1000, so
+  under memory pressure the kernel kills them before the runner. Their tasks also count towards
+  the runner user's `RLIMIT_NPROC` and the runner's cgroup `pids.max` (systemd `TasksMax`): size
+  those for every slot's task limit plus the runner's own threads.
 - **Dies with the runner.** The sandbox's PID 1 holds a connection to a socket the runner binds
   in the command's private directory and never accepts. If the runner process dies, even by
   SIGKILL, the connection is reset, PID 1 exits and the kernel kills everything in the sandbox.

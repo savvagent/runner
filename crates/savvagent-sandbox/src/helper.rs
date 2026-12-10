@@ -14,7 +14,8 @@
 //!   kernel kills everything left in the PID namespace.
 //! - `drop` is single-threaded, so the per-thread id syscalls apply to the whole process. It reads
 //!   the environment block from the head of stdin byte by byte through the raw fd (no buffering,
-//!   so the command's stdin starts exactly after the block), drops every group, sets the gid and
+//!   so the command's stdin starts exactly after the block), raises its OOM score to the maximum,
+//!   drops every group, sets the gid and
 //!   uid to the slot's, sets `no_new_privs` and a `022` umask, checks the drop took, sets the
 //!   resource limits, and only then execs the command with that environment.
 //! - `chown` runs [`crate::workspace::chown_tree`] for `prepare_workspace` and friends.
@@ -155,10 +156,16 @@ fn close_inherited_fds() -> Result<(), String> {
     Ok(())
 }
 
+/// Print a failure on stderr. Not `eprintln!`, which panics (exit 101 instead of 125) when the
+/// runner that held the other end of the pipe is gone.
+fn report(msg: &str) {
+    let _ = writeln!(io::stderr(), "savvagent-sandbox-helper: {msg}");
+}
+
 /// Entry point of the helper binary; returns the process exit code.
 pub fn main() -> i32 {
     if let Err(msg) = close_inherited_fds() {
-        eprintln!("savvagent-sandbox-helper: {msg}");
+        report(&msg);
         return HELPER_FAILED;
     }
     let mut args = std::env::args_os().skip(1);
@@ -172,7 +179,7 @@ pub fn main() -> i32 {
     match result {
         Ok(code) => code,
         Err(msg) => {
-            eprintln!("savvagent-sandbox-helper: {msg}");
+            report(&msg);
             HELPER_FAILED
         }
     }
@@ -481,6 +488,11 @@ fn drop_and_exec(a: Args) -> Result<i32, String> {
     let (program, args) = a.rest.split_first().ok_or("no command")?;
     let env = decode_block(&mut RawStdin).map_err(|e| format!("read the environment: {e}"))?;
 
+    // Under memory pressure the kernel must kill sandboxed code before the runner: memory is
+    // bounded per process only. Raising one's own score needs no privilege and is inherited, but
+    // it has to happen before the uid switch, which makes `/proc/self` unwritable to the process.
+    std::fs::write("/proc/self/oom_score_adj", "1000")
+        .map_err(|e| format!("make the command the OOM killer's first choice: {e}"))?;
     rustix::thread::set_thread_groups(&[]).map_err(os_err("drop groups"))?;
     let g = rustix::fs::Gid::from_raw(gid);
     rustix::thread::set_thread_res_gid(g, g, g).map_err(os_err("set gid"))?;
