@@ -1104,6 +1104,7 @@ dependencies = [
 name = "savvagent-runner-agent"
 version = "0.1.0"
 dependencies = [
+ "rustls",
  "savvagent-run-store",
  "savvagent-runner-config",
  "savvagent-sandbox",
@@ -1113,6 +1114,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "time",
+ "webpki-roots",
 ]
 
 [[package]]
