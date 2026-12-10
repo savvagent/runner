@@ -34,13 +34,38 @@ pub enum AuthError {
          `secret-tool store --label=savvagent-runner service savvagent-runner kind api-token`"
     )]
     Missing,
+    #[error(
+        "no {what}: set {env}, or store one in the keyring with \
+         `secret-tool store --label=savvagent-runner service savvagent-runner kind {kind}`"
+    )]
+    MissingSecret {
+        what: &'static str,
+        env: &'static str,
+        kind: &'static str,
+    },
     #[error("the keyring lookup failed: {0}")]
     Keyring(String),
 }
 
 /// The API token: `SAVVAGENT_TOKEN`, else the keyring entry. Blank values count as unset.
 pub fn api_token() -> Result<Secret, AuthError> {
-    token_from(std::env::var(TOKEN_ENV).ok(), keyring_lookup)
+    token_from(std::env::var(TOKEN_ENV).ok(), || {
+        keyring_lookup("api-token")
+    })
+}
+
+/// Another of the runner's secrets (the model API key, the GitHub token): the environment
+/// variable `env`, else the keyring entry `service savvagent-runner kind <kind>`. `what` names it
+/// in the error. Blank values count as unset.
+pub fn secret(
+    what: &'static str,
+    env: &'static str,
+    kind: &'static str,
+) -> Result<Secret, AuthError> {
+    token_from(std::env::var(env).ok(), || keyring_lookup(kind)).map_err(|err| match err {
+        AuthError::Missing => AuthError::MissingSecret { what, env, kind },
+        other => other,
+    })
 }
 
 /// The rule behind [`api_token`], with its two sources passed in.
@@ -64,15 +89,20 @@ pub fn token_from(
     }
 }
 
-/// `secret-tool lookup service savvagent-runner kind api-token`, killed after
-/// [`KEYRING_TIMEOUT`]. No `secret-tool` installed, or no entry (a non-zero exit), is `Ok(None)`.
-fn keyring_lookup() -> Result<Option<String>, AuthError> {
+/// `secret-tool lookup service savvagent-runner kind <kind>`, killed after [`KEYRING_TIMEOUT`].
+/// No `secret-tool` installed, or no entry (a non-zero exit), is `Ok(None)`.
+fn keyring_lookup(kind: &str) -> Result<Option<String>, AuthError> {
     let Some(program) = SECRET_TOOL_PATHS.iter().find(|p| Path::new(p).is_file()) else {
         return Ok(None);
     };
     let mut child = Command::new(program)
         .arg("lookup")
-        .args(KEYRING_ATTRIBUTES)
+        .args([
+            KEYRING_ATTRIBUTES[0],
+            KEYRING_ATTRIBUTES[1],
+            KEYRING_ATTRIBUTES[2],
+            kind,
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
