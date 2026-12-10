@@ -1,0 +1,19 @@
+[package]
+name = "savvagent-runner"
+description = "Takes Savvagent Tracker jobs and runs a headless coding agent on each in a sandbox."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "savvagent-runner"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+
+[lints]
+workspace = true

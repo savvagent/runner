@@ -1,0 +1,103 @@
+# savvagent-runner
+
+`savvagent-runner` takes Savvagent Tracker jobs and runs a headless coding agent on each one in a
+sandbox. The protocol, verification, the done decision and PR delivery are owned by code, not by
+the model. It is a standalone, open-source (Apache-2.0) Rust binary, Linux-only in v1, and talks to
+Savvagent only over the public MCP endpoint.
+
+## Layout
+
+- `crates/savvagent-runner/`: the `savvagent-runner` binary crate.
+- `rust-toolchain.toml`: the pinned toolchain (stable). The workspace uses edition 2024.
+- `.github/workflows/ci.yml`: the CI gates (fmt, clippy, test) on pull requests and pushes to
+  `main`.
+- `justfile`: `just ci` runs the same gates locally.
+
+## Development Workflow
+
+### Repo
+- slug: runner
+- trunk: main
+- tracker: savvagent
+- savvagent: prefix=RUN
+- ticketless work: open-issue
+
+### Branch, commit, PR
+- branch: `<type>/<issue>-<slug>`, type `feat` (feature), `fix` (defect) or `chore` (task),
+  for example `chore/RUN-2-bootstrap`
+- commit: Conventional Commits, `<type>(<scope>): <summary> (<issue>)`, for example
+  `chore(workspace): bootstrap the cargo workspace (RUN-2)`
+- PR body must contain: `Refs <issue>` as its first line. Never a closing keyword: Tracker closes
+  the issue through `close_issue`.
+- merge: `gh pr merge <pr> --repo savvagent/runner --squash --delete-branch`. Agents may merge
+  their own PR once CI is green on the head and the review loop is done.
+- after merge: `git branch -D <branch>`
+
+### Worktree
+- path: `/home/robhicks/dev/runner.worktrees/<branch>`
+- create: `git -C /home/robhicks/dev/runner worktree add <worktree> -b <branch> origin/main`
+- bootstrap: none
+- teardown: none
+
+### Gates
+Run from the worktree root, before opening the PR and after every review fix.
+- format: `cargo fmt --all --check`
+- lint: `cargo clippy --workspace --all-targets -- -D warnings`
+- test: `cargo test --workspace`
+- all: `just ci` (runs format, lint and test in that order, stopping at the first failure)
+- evidence: report the test counts from `cargo test`; an ignored or skipped test is not a pass.
+- known red: none
+- toolchain: stable via `rust-toolchain.toml` (with rustfmt and clippy); CI installs the same
+  toolchain from that file with `rustup toolchain install` on ubuntu-latest and caches with
+  `Swatinem/rust-cache` (saved from `main` only). CI adds `--locked`, so a stale `Cargo.lock`
+  fails there. Third-party actions are pinned to commit SHAs.
+
+### Design docs
+- mode: tracker (the spec and plan go in the PR body)
+- shipped: same-pr (nothing to record: tracker mode has no committed docs)
+
+### Reviews
+- language reviewers: `crates/** -> rust-pro`, `**/*.rs -> rust-pro`
+- extra reviewers: none
+- security focus: secrets and tokens (never in argv, logs, or files the slot user can read);
+  sandbox and process isolation; untrusted ticket and job text reaching a shell, a path or the
+  agent's prompt unmarked; network egress.
+- automated reviewer: none
+
+### Parallelism
+- max agents: 4
+- worktree command: plain git (see `Worktree > create`)
+- integration: per-story
+
+### Ship
+- deploy: none (no service: a merge to `main` is the finish line)
+- merge gate: the `CI` workflow's check runs `fmt`, `clippy` and `test` (shown in the UI as
+  `CI / fmt` and so on) all green on the PR's head SHA
+- merge gate ignore: none
+- pre-merge checks: none
+- verify: the merge gate on the merge commit (`CI` on the push to `main`)
+- release: none in v1. Publishing releases or crates is human-only.
+- version files: `crates/savvagent-runner/Cargo.toml` (inherits `workspace.package.version` from
+  the root `Cargo.toml`)
+
+After merge: record evidence on each acceptance check (at least one `merge_sha`), then
+`close_issue`. The repo's GitHub binding is live, so the merge SHA is verified against `main`.
+
+### Out-of-band
+- none for code changes. Repo settings, secrets and branch protection are human-only (below).
+
+### Human-only
+Hand these to Rob Hicks with the exact command or statement; never perform them:
+- creating secrets, API keys or tokens
+- changing GitHub repo settings or branch protection
+- publishing releases or crates
+- anything that adds recurring cost
+
+### Invariants
+- Tokens (claim, lease, agent, API keys) never appear in argv, logs, or files the slot user can
+  read.
+- No dependency on any savvagent-services crate: the runner talks to Savvagent only over the
+  public MCP endpoint.
+- The agent never sees Tower or Tracker tools; the runner owns the protocol.
+- Attribution: none. No `Co-Authored-By` trailers, no "Generated with" footers, no robot emoji, no
+  credit lines in commits, PRs, code or docs.
