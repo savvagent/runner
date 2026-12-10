@@ -3,7 +3,7 @@
 //! [`Runner`](savvagent_runner_slot::Runner) until SIGINT or SIGTERM.
 //!
 //! The order matters. The secrets are read first and registered with the run store's redactor
-//! before any run exists; everything that can be checked on this machine (directories, sandbox
+//! before any run exists, and the log (see [`crate::log`]) is installed only then; everything that can be checked on this machine (directories, sandbox
 //! host setup, the `claude` version) is built before the first call to Savvagent, so a bad host
 //! fails without registering agent identities.
 
@@ -56,6 +56,12 @@ impl Display for RunError {
 }
 
 impl std::error::Error for RunError {}
+
+impl RunError {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self(reason.into())
+    }
+}
 
 /// An error mapper that says what was being done.
 fn ctx<E: Display>(what: impl Display) -> impl FnOnce(E) -> RunError {
@@ -320,6 +326,9 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>) -> Result<(), Run
     };
     let store = RunStore::open(root);
     secrets.register(&store)?;
+    // The log only once every secret is registered: no event before this point is written
+    // anywhere, and every one after it is redacted of them (RUN-27).
+    crate::log::install(&store)?;
 
     let path = match config {
         Some(path) => path,
