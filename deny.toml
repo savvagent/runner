@@ -1,0 +1,49 @@
+# cargo-deny policy (RUN-13). CI runs `cargo deny --locked check` against it on every pull
+# request and push to main (the `CI / deny` check); `just deny` runs the same check locally.
+# Schema: https://embarkstudios.github.io/cargo-deny/checks/cfg.html
+
+[graph]
+# Feature-gated dependencies are checked too.
+all-features = true
+
+[advisories]
+# Vulnerability and unsound advisories always fail. Yanked crates fail too.
+yanked = "deny"
+# Unmaintained advisories fail only for the workspace's direct dependencies: a transitive crate
+# going unmaintained is tracked, not a reason to block every PR.
+unmaintained = "workspace"
+# Each entry needs a reason: { id = "RUSTSEC-YYYY-NNNN", reason = "..." }.
+ignore = []
+
+[licenses]
+# Permissive licenses compatible with shipping an Apache-2.0 binary. Add a license here only in
+# the PR that introduces the crate needing it, naming that crate in the PR.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.93
+# The list covers licenses common in the Rust ecosystem, not only those in use today.
+unused-allowed-license = "allow"
+
+[licenses.private]
+# Workspace crates are publish = false and licensed by the workspace (Apache-2.0).
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+
+[sources]
+# crates.io only: no other registry, no git dependencies.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
