@@ -290,19 +290,19 @@ impl AgentAdapter for ClaudeCodeAdapter {
 
     fn start(&self, req: RunRequest) -> Result<Box<dyn AgentRun>, AgentError> {
         refuse_managed_config()?;
-        if let Some(usd) = req.max_budget_usd {
-            if !usd.is_finite() || usd <= 0.0 {
-                return Err(AgentError::Invalid(
-                    "max_budget_usd must be positive".into(),
-                ));
-            }
+        if let Some(usd) = req.max_budget_usd
+            && (!usd.is_finite() || usd <= 0.0)
+        {
+            return Err(AgentError::Invalid(
+                "max_budget_usd must be positive".into(),
+            ));
         }
-        if let Some(run) = &req.transcript {
-            if !run.register_secret(self.config.api_key.expose()) {
-                return Err(AgentError::Invalid(
-                    "the API key is too short to be redacted from the transcript".into(),
-                ));
-            }
+        if let Some(run) = &req.transcript
+            && !run.register_secret(self.config.api_key.expose())
+        {
+            return Err(AgentError::Invalid(
+                "the API key is too short to be redacted from the transcript".into(),
+            ));
         }
         let transcript = req.transcript.map(|run| Arc::new(Transcript::new(run)));
         let session = new_session_id()?;
@@ -538,14 +538,14 @@ impl ClaudeRun {
             for t in [writer, reader].into_iter().flatten() {
                 let _ = t.join();
             }
-            if let Some((bytes, _)) = errors.and_then(|t| t.join().ok()) {
-                if let (false, Some(t)) = (bytes.is_empty(), transcript.as_ref()) {
-                    let line = serde_json::json!({
-                        "type": "runner_stderr",
-                        "text": String::from_utf8_lossy(&bytes),
-                    });
-                    t.append(line.to_string().as_bytes());
-                }
+            if let Some((bytes, _)) = errors.and_then(|t| t.join().ok())
+                && let (false, Some(t)) = (bytes.is_empty(), transcript.as_ref())
+            {
+                let line = serde_json::json!({
+                    "type": "runner_stderr",
+                    "text": String::from_utf8_lossy(&bytes),
+                });
+                t.append(line.to_string().as_bytes());
             }
             let code = match result {
                 Ok(ExecStatus::Exited(code)) => Some(code),
