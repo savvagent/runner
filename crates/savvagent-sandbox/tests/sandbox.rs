@@ -479,25 +479,55 @@ fn ac4_a_planted_symlink_does_not_steer_the_ownership_walk() {
 #[test]
 fn ac4_timeout_kills_the_command_and_everything_it_started() {
     let f = fixture(20);
-    let script = "setsid sh -c 'while :; do date +%s%N > tick; sleep 0.1; done' & \
-                  sh -c 'trap \"\" TERM HUP; sleep 300' & sleep 300";
-    let req = ExecRequest::new("sh", &f.workspace, Duration::from_secs(3)).args(["-c", script]);
+    let slot_uid = f.exec.config().slot.uid;
+    // Each background process announces itself with a file. The writer appends rather than
+    // truncating: `> tick` empties the file before writing it, so a kill between the two left it
+    // looking as though the writer never ran (RUN-17).
+    let script = "setsid sh -c 'while :; do echo >> tick; sleep 0.1; done' & \
+                  sh -c 'trap \"\" TERM HUP; : > stubborn; sleep 300' & sleep 300";
+    // The timeout runs from spawn, sandbox setup included; leave a slow runner room to start both.
+    let timeout = Duration::from_secs(10);
+    let req = ExecRequest::new("sh", &f.workspace, timeout).args(["-c", script]);
     let started = Instant::now();
-    let out = run(&f, &req);
-    assert_eq!(out.status, ExecStatus::TimedOut);
+    let mut child = f.exec.spawn(&req).expect("spawn");
+
+    let tick = f.workspace.join("tick");
+    let stubborn = f.workspace.join("stubborn");
+    let tick_len = || fs::metadata(&tick).map_or(0, |m| m.len());
+    while tick_len() == 0 || !stubborn.exists() {
+        assert_eq!(
+            child.try_wait().expect("poll"),
+            None,
+            "the command ended early"
+        );
+        assert!(
+            Instant::now() < child.deadline(),
+            "the background processes had not started when the timeout passed"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    assert_eq!(child.wait().expect("wait"), ExecStatus::TimedOut);
     assert!(
-        started.elapsed() < Duration::from_secs(15),
+        started.elapsed() < timeout + Duration::from_secs(10),
         "{:?}",
         started.elapsed()
     );
-
-    let tick = f.workspace.join("tick");
-    thread::sleep(Duration::from_millis(500));
-    let first = fs::read_to_string(&tick).unwrap_or_default();
+    let killed = Instant::now();
+    loop {
+        let left = live_processes_of(slot_uid);
+        if left.is_empty() {
+            break;
+        }
+        assert!(
+            killed.elapsed() < Duration::from_secs(5),
+            "still running 5 s after the timeout: slot processes {left:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let first = tick_len();
     thread::sleep(Duration::from_millis(800));
-    let second = fs::read_to_string(&tick).unwrap_or_default();
-    assert!(!first.is_empty(), "the background writer never ran");
-    assert_eq!(first, second, "a process outlived the timeout");
+    assert_eq!(first, tick_len(), "a process outlived the timeout");
 }
 
 #[test]
