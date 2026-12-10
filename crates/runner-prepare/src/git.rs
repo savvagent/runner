@@ -120,21 +120,8 @@ impl Git {
         self.run_input(action, args, timeout, None)
     }
 
-    /// Runs git with `args` and [`GIT_TIMEOUT`], writing `input` to its stdin.
-    pub(crate) fn run_with_input<I, S>(
-        &self,
-        action: &'static str,
-        args: I,
-        input: Vec<u8>,
-    ) -> Result<Vec<u8>, PrepareError>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        self.run_input(action, args, GIT_TIMEOUT, Some(input))
-    }
-
-    fn run_input<I, S>(
+    /// Runs git with `args` within `timeout`, writing `input` (if any) to its stdin.
+    pub(crate) fn run_input<I, S>(
         &self,
         action: &'static str,
         args: I,

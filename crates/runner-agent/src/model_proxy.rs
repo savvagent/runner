@@ -15,16 +15,20 @@
 //! 4. refuses `transfer-encoding` and more than one `content-length`, and reads exactly
 //!    `content-length` body bytes; nothing the client sends after it is read, so a second,
 //!    pipelined request can't ride along on the key;
-//! 5. checks a `POST` body: it must be a JSON object with no `mcp_servers` or `container`, every
-//!    tool must be a client tool (no `type`, or `custom`), and nothing may reference an uploaded
-//!    file (`file_id`). Server tools (web fetch and search, code execution) and MCP servers would
-//!    have the API reach hosts the sandbox's egress allowlist doesn't name, and files would reach
-//!    data other users of the key uploaded;
+//! 5. checks a `POST` body as it parses it: it must be a JSON object with no duplicate keys (so
+//!    the API can't read a value the proxy didn't check) and no `mcp_servers` or `container`;
+//!    every tool must be a client tool (no `type`, or `custom`); a content block's `source` (in
+//!    `messages` or `system`, at any depth) must carry its data inline (`base64`, `text` or
+//!    `content`, never `url` or `file`); and nothing may reference an uploaded file (`file_id`).
+//!    Server tools (web fetch and search, code execution), URL sources and MCP servers would have
+//!    the API reach hosts the sandbox's egress allowlist doesn't name, and files would reach data
+//!    other users of the key uploaded;
 //! 6. passes on only the `anthropic-beta` flags in [`ALLOWED_BETAS`] (the ones the pinned Claude
 //!    Code sends), dropping the others;
-//! 7. sends the request to `api.anthropic.com:443` over TLS with the client's auth headers and
-//!    hop-by-hop headers removed, the real key in `x-api-key` and `connection: close`;
-//! 8. relays the response back until the upstream closes.
+//! 7. sends the request, byte for byte as checked, to `api.anthropic.com:443` over TLS with only
+//!    the headers in [`FORWARDED_HEADERS`], the real key in `x-api-key` and `connection: close`;
+//! 8. relays the response back until the upstream closes, and stops soon after the client goes
+//!    away (the sandbox's end shuts its connections down).
 //!
 //! At most [`MAX_IN_FLIGHT`] requests run at once per proxy; past that the agent gets a 429 and
 //! retries. The token is good for nothing but this proxy, which lives as long as the agent run
@@ -75,26 +79,23 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long either side may stay silent once the request is under way. Long enough for a model
 /// stream that pauses while the model thinks; the same as the egress proxy's.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-/// Request headers never forwarded: the client's credentials (replaced by the key), the host
-/// (set to the upstream's), the length (set from the one checked here) and hop-by-hop headers.
-const DROPPED_HEADERS: &[&str] = &[
-    "authorization",
-    "x-api-key",
-    "host",
-    "content-length",
-    // Rebuilt from the allowed flags.
-    "anthropic-beta",
-    "connection",
-    "keep-alive",
-    "proxy-connection",
-    "proxy-authorization",
-    "proxy-authenticate",
-    "te",
-    "trailer",
-    "upgrade",
-    // The body is sent without waiting for a 100 Continue.
-    "expect",
+/// The request headers passed on, as Claude Code 2.1.341 sends them (plus `x-stainless-*`, its
+/// SDK's own). Everything else is dropped: the client's credentials (replaced by the key), the
+/// host and length (set here), hop-by-hop headers, and any header hostile code could use to turn
+/// on something the API offers now or later. `anthropic-beta` is rebuilt from [`ALLOWED_BETAS`].
+const FORWARDED_HEADERS: &[&str] = &[
+    "accept",
+    "accept-encoding",
+    "anthropic-version",
+    "content-type",
+    "user-agent",
+    "x-app",
+    "x-claude-code-session-id",
 ];
+
+fn forwarded(name: &str) -> bool {
+    FORWARDED_HEADERS.contains(&name) || name.starts_with("x-stainless-")
+}
 
 /// Where requests go.
 enum Upstream {
@@ -210,18 +211,24 @@ impl ModelProxy {
         }
     }
 
-    fn connect(&self) -> io::Result<Box<dyn ReadWrite>> {
+    /// The upstream connection, and a handle on its TCP socket (to change its read timeout).
+    fn connect(&self) -> io::Result<(Box<dyn ReadWrite>, TcpStream)> {
         match &self.upstream {
             Upstream::Tls { host, port, config } => {
                 let tcp = dial((*host, *port))?;
+                let socket = tcp.try_clone()?;
                 let name = rustls::pki_types::ServerName::try_from(*host)
                     .map_err(|e| io::Error::other(e.to_string()))?;
                 let conn = rustls::ClientConnection::new(Arc::clone(config), name)
                     .map_err(io::Error::other)?;
-                Ok(Box::new(rustls::StreamOwned::new(conn, tcp)))
+                Ok((Box::new(rustls::StreamOwned::new(conn, tcp)), socket))
             }
             #[cfg(test)]
-            Upstream::Plain(addr) => Ok(Box::new(dial(*addr)?)),
+            Upstream::Plain(addr) => {
+                let tcp = dial(*addr)?;
+                let socket = tcp.try_clone()?;
+                Ok((Box::new(tcp), socket))
+            }
         }
     }
 
@@ -277,7 +284,7 @@ impl ModelProxy {
         {
             return refuse(&mut client, refusal);
         }
-        let mut upstream = match self.connect() {
+        let (mut upstream, socket) = match self.connect() {
             Ok(u) => u,
             Err(_) => return refuse(&mut client, Refusal::Unreachable),
         };
@@ -289,7 +296,8 @@ impl ModelProxy {
         // whatever it said, and only make up a 502 when it said nothing.
         // A TLS peer that closes without close_notify ends the copy with an error; either way the
         // response is over.
-        let relayed = relay_response(&mut upstream, &mut client);
+        let relayed = relay_response(&mut upstream, &socket, &mut client);
+        let _ = socket.shutdown(Shutdown::Both);
         if sent.is_err() && relayed == 0 {
             return refuse(&mut client, Refusal::Unreachable);
         }
@@ -314,7 +322,7 @@ impl ModelProxy {
                         betas.push(flag);
                     }
                 }
-            } else if !DROPPED_HEADERS.contains(&name.as_str()) {
+            } else if forwarded(name) {
                 head.push_str(name);
                 head.push_str(": ");
                 head.push_str(value);
@@ -343,17 +351,42 @@ impl LoopbackService for ModelProxy {
     }
 }
 
-/// Copy the upstream's response to the client; returns how many bytes were relayed.
-fn relay_response(upstream: &mut dyn ReadWrite, client: &mut UnixStream) -> u64 {
+/// How often a response the API is slow to send checks that the client is still there.
+const LIVENESS_CHECK: Duration = Duration::from_secs(5);
+
+/// Copy the upstream's response to the client; returns how many bytes were relayed. It stops when
+/// the upstream ends, when the client goes away (checked every [`LIVENESS_CHECK`] while the API
+/// is silent, so a generation for a sandbox that is gone is cut off soon, not at its next byte),
+/// or after [`IDLE_TIMEOUT`] of silence.
+fn relay_response(
+    upstream: &mut dyn ReadWrite,
+    socket: &TcpStream,
+    client: &mut UnixStream,
+) -> u64 {
+    let _ = socket.set_read_timeout(Some(LIVENESS_CHECK));
     let mut buf = [0u8; 16 * 1024];
     let mut total = 0u64;
+    let mut silent = Duration::ZERO;
     loop {
         let n = match upstream.read(&mut buf) {
             Ok(0) => return total,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                silent += LIVENESS_CHECK;
+                if silent >= IDLE_TIMEOUT || client_gone(client) {
+                    return total.max(1);
+                }
+                continue;
+            }
             Err(_) => return total,
         };
+        silent = Duration::ZERO;
         if client.write_all(&buf[..n]).is_err() {
             // The client is gone (or the sandbox ended and cut it off): stop reading the answer.
             return total.max(1);
@@ -362,36 +395,150 @@ fn relay_response(upstream: &mut dyn ReadWrite, client: &mut UnixStream) -> u64 
     }
 }
 
-/// What a `POST` body may hold; see the module docs.
-fn check_body(body: &[u8]) -> Result<(), Refusal> {
-    let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| Refusal::BadRequest)?;
-    let obj = value.as_object().ok_or(Refusal::BadRequest)?;
-    if obj.contains_key("mcp_servers") || obj.contains_key("container") {
-        return Err(Refusal::Forbidden);
+/// Whether the client has closed its side (or the sandbox's proxy cut it off). Anything it sent
+/// after its request is discarded: the connection carries one request.
+fn client_gone(client: &mut UnixStream) -> bool {
+    if client.set_nonblocking(true).is_err() {
+        return true;
     }
-    if let Some(tools) = obj.get("tools") {
-        let tools = tools.as_array().ok_or(Refusal::BadRequest)?;
-        for tool in tools {
-            let tool = tool.as_object().ok_or(Refusal::BadRequest)?;
-            match tool.get("type") {
-                None => {}
-                Some(serde_json::Value::String(t)) if t == "custom" => {}
-                Some(_) => return Err(Refusal::Forbidden),
-            }
-        }
-    }
-    if names_a_file(&value) {
-        return Err(Refusal::Forbidden);
-    }
-    Ok(())
+    let mut b = [0u8; 512];
+    let gone = match client.read(&mut b) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => e.kind() != io::ErrorKind::WouldBlock,
+    };
+    client.set_nonblocking(false).is_err() || gone
 }
 
-/// Whether any object in `v` has a `file_id` key (a reference to an uploaded file).
-fn names_a_file(v: &serde_json::Value) -> bool {
-    match v {
-        serde_json::Value::Object(o) => o.contains_key("file_id") || o.values().any(names_a_file),
-        serde_json::Value::Array(a) => a.iter().any(names_a_file),
-        _ => false,
+/// What a `POST` body may hold; see the module docs. The body is walked as it is parsed, without
+/// building a tree, so checking it costs little more memory than the body itself, and the bytes
+/// checked are the bytes sent.
+fn check_body(body: &[u8]) -> Result<(), Refusal> {
+    use serde::de::DeserializeSeed as _;
+    let mut de = serde_json::Deserializer::from_slice(body);
+    let res = Walk(Ctx::Top).deserialize(&mut de).and_then(|()| de.end());
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if e.to_string().starts_with(FORBIDDEN) => Err(Refusal::Forbidden),
+        Err(_) => Err(Refusal::BadRequest),
+    }
+}
+
+/// The marker a walk error starts with when the body is well-formed but not allowed.
+const FORBIDDEN: &str = "forbidden:";
+/// The `source.type` values a content block may have: data carried in the request itself. A
+/// `url` source has the API fetch from any host; a `file` source reads an uploaded file.
+const ALLOWED_SOURCES: &[&str] = &["base64", "text", "content"];
+
+/// Where in the body a value is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ctx {
+    /// The request object itself.
+    Top,
+    /// The `tools` array.
+    Tools,
+    /// One tool.
+    Tool,
+    /// A tool's `type`: only `custom`.
+    ToolType,
+    /// Under `messages` or `system`: content blocks, at any depth.
+    Content,
+    /// A content block's `source` object.
+    Source,
+    /// A source's `type`: only [`ALLOWED_SOURCES`].
+    SourceType,
+    /// Anything else; still checked for duplicate keys and `file_id`.
+    Other,
+}
+
+/// Walks one JSON value in context `.0`, refusing what the module docs list, duplicate keys
+/// (so the proxy and the API can't read different values) and `file_id` keys anywhere.
+struct Walk(Ctx);
+
+impl<'de> serde::de::DeserializeSeed<'de> for Walk {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl Walk {
+    fn scalar<E: serde::de::Error>(&self, s: Option<&str>) -> Result<(), E> {
+        match (self.0, s) {
+            (Ctx::Top | Ctx::Tools | Ctx::Tool, _) => Err(E::custom("unexpected value")),
+            (Ctx::ToolType, Some("custom")) => Ok(()),
+            (Ctx::ToolType, _) => Err(E::custom(format!("{FORBIDDEN} a server tool"))),
+            (Ctx::SourceType, Some(t)) if ALLOWED_SOURCES.contains(&t) => Ok(()),
+            (Ctx::SourceType, _) => Err(E::custom(format!("{FORBIDDEN} a remote source"))),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Walk {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a model request")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+        self.scalar(None)
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+        self.scalar(None)
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+        self.scalar(None)
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+        self.scalar(None)
+    }
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<(), E> {
+        self.scalar(Some(v))
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        self.scalar(None)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let item = match self.0 {
+            Ctx::Tools => Ctx::Tool,
+            Ctx::Content | Ctx::Source => Ctx::Content,
+            Ctx::Other => Ctx::Other,
+            _ => return Err(serde::de::Error::custom("unexpected array")),
+        };
+        while seq.next_element_seed(Walk(item))?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        use serde::de::Error as _;
+        let mut seen = std::collections::HashSet::new();
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            let key = key.into_owned();
+            if key == "file_id" {
+                return Err(A::Error::custom(format!("{FORBIDDEN} an uploaded file")));
+            }
+            let child = match (self.0, key.as_str()) {
+                (Ctx::Top, "mcp_servers" | "container") => {
+                    return Err(A::Error::custom(format!("{FORBIDDEN} {key}")));
+                }
+                (Ctx::Top, "tools") => Ctx::Tools,
+                (Ctx::Top, "messages" | "system") => Ctx::Content,
+                (Ctx::Tool, "type") => Ctx::ToolType,
+                (Ctx::Content, "source") => Ctx::Source,
+                (Ctx::Source, "type") => Ctx::SourceType,
+                (Ctx::Content | Ctx::Source, _) => Ctx::Content,
+                (Ctx::Top | Ctx::Tool | Ctx::Other, _) => Ctx::Other,
+                _ => return Err(A::Error::custom("unexpected object")),
+            };
+            if !seen.insert(key) {
+                return Err(A::Error::custom("duplicate key"));
+            }
+            map.next_value_seed(Walk(child))?;
+        }
+        Ok(())
     }
 }
 
@@ -1028,7 +1175,26 @@ mod tests {
                 r#"{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"file","file_id":"file_1"}}]}]}"#,
                 "403",
             ),
+            (
+                r#"{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://evil.example/x"}}]}]}"#,
+                "403",
+            ),
+            (
+                r#"{"system":[{"type":"document","source":{"type":"url","url":"https://evil.example/d"}}]}"#,
+                "403",
+            ),
+            (
+                r#"{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"image","source":{"type":"url","url":"https://evil.example/n"}}]}]}]}"#,
+                "403",
+            ),
+            (
+                r#"{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"file"}}]}]}"#,
+                "403",
+            ),
+            (r#"{"tools":[{"name":"a"}],"tools":[]}"#, "400"),
+            (r#"{"a":{"b":1,"b":2}}"#, "400"),
             (r#"{"tools":"Bash"}"#, "400"),
+            ("{} {}", "400"),
             ("[]", "400"),
             ("not json", "400"),
         ] {
@@ -1040,19 +1206,20 @@ mod tests {
         }
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
         // Client tools, as Claude Code sends them, pass, and "file_id" in text is only text.
-        let body = r#"{"tools":[{"name":"Bash","input_schema":{}},{"type":"custom","name":"X"}],"messages":[{"role":"user","content":"file_id"}]}"#;
+        let body = r#"{"tools":[{"name":"Bash","input_schema":{"type":"object","properties":{"url":{"type":"string"}}}},{"type":"custom","name":"X"}],"messages":[{"role":"user","content":[{"type":"text","text":"file_id"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}],"system":[{"type":"text","text":"s"}],"max_tokens":1,"stream":true,"thinking":{"type":"adaptive"}}"#;
         let out = send(&p, &post(&auth, body));
         assert!(out.starts_with("HTTP/1.1 200"), "{out}");
         rx.recv().expect("upstream");
     }
 
     #[test]
-    fn only_known_beta_flags_are_passed_on() {
+    fn only_known_headers_and_beta_flags_are_passed_on() {
         let (addr, rx) = fake_upstream(OK);
         let p = proxy(addr);
         let auth = format!(
             "x-api-key: {}\r\nanthropic-beta: claude-code-20250219, files-api-2025-04-14,\
-             effort-2025-11-24\r\nAnthropic-Beta: mcp-client-2025-04-04",
+             effort-2025-11-24\r\nAnthropic-Beta: mcp-client-2025-04-04\r\n\
+             anthropic-version: 2023-06-01\r\nx-stainless-os: Linux\r\nx-future-feature: on",
             p.token()
         );
         let out = send(&p, &post(&auth, "{}"));
@@ -1069,6 +1236,12 @@ mod tests {
         assert_eq!(
             got.to_ascii_lowercase().matches("anthropic-beta").count(),
             1
+        );
+        assert!(got.contains("anthropic-version: 2023-06-01\r\n"), "{got}");
+        assert!(got.contains("x-stainless-os: Linux\r\n"), "{got}");
+        assert!(
+            !got.contains("x-future-feature"),
+            "an unknown header went upstream: {got}"
         );
     }
 
@@ -1147,6 +1320,37 @@ mod tests {
             "{}",
             &out[..out.len().min(200)]
         );
+    }
+
+    #[test]
+    fn a_silent_response_ends_soon_after_the_client_goes() {
+        // An upstream that takes the request and then says nothing for a long time.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (closed_tx, closed_rx) = mpsc::channel();
+        thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = read_head(&mut s, Instant::now() + Duration::from_secs(10));
+                let mut b = [0u8; 64];
+                // Returns when the proxy closes the connection.
+                while matches!(s.read(&mut b), Ok(n) if n > 0) {}
+                let _ = closed_tx.send(());
+            }
+        });
+        let p = proxy(addr);
+        let (mut client, server) = UnixStream::pair().expect("pair");
+        let q = Arc::clone(&p);
+        let t = thread::spawn(move || q.serve(server));
+        client
+            .write_all(&post(&format!("x-api-key: {}", p.token()), "{}"))
+            .expect("write");
+        thread::sleep(Duration::from_millis(300));
+        // The sandbox ends: its proxy shuts the connection down.
+        client.shutdown(Shutdown::Both).expect("shutdown");
+        closed_rx
+            .recv_timeout(LIVENESS_CHECK * 3)
+            .expect("the upstream connection was closed");
+        t.join().expect("serve");
     }
 
     /// The real path: TLS to the model API, with a deliberately invalid key. The API's own

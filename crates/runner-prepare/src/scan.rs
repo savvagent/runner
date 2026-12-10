@@ -89,31 +89,22 @@ fn is_full_sha(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Unicode format characters that can reorder or hide text a human reads: bidi controls,
-/// zero-width characters, the soft hyphen and the byte-order mark.
-fn is_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}'
-            | '\u{061C}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206F}'
-            | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
-    )
-}
-
+/// A path as a finding shows it: printable ASCII and non-ASCII letters and digits are kept;
+/// everything else (controls, bidi and zero-width characters, line separators, tag characters,
+/// variation selectors, fillers) becomes `?`, so repo text can't reorder, hide or forge what a
+/// human or an agent reads.
 fn printable(path: &str) -> String {
     path.chars()
         .take(MAX_PATH_CHARS)
         .map(|c| {
-            if c.is_control() || is_format_char(c) {
-                '?'
-            } else {
+            let fillers = matches!(c, '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}');
+            if c.is_ascii_graphic()
+                || c == ' '
+                || (!c.is_ascii() && c.is_alphanumeric() && !fillers)
+            {
                 c
+            } else {
+                '?'
             }
         })
         .collect()
@@ -138,7 +129,24 @@ pub fn scan_push(
     let started = Instant::now();
     let git = Git::new(repo);
     // A shallow repository hides history from rev-list the way grafts would.
-    let shallow = git.run("rev-parse", ["rev-parse", "--is-shallow-repository"])?;
+    // Every git call gets what is left of the scan's deadline, so the deadline holds.
+    let left = || {
+        SCAN_DEADLINE
+            .checked_sub(started.elapsed())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| {
+                scan_error(format!(
+                    "the scan took longer than {} s",
+                    SCAN_DEADLINE.as_secs()
+                ))
+            })
+    };
+    let shallow = git.run_input(
+        "rev-parse",
+        ["rev-parse", "--is-shallow-repository"],
+        left()?,
+        None,
+    )?;
     if String::from_utf8_lossy(&shallow).trim() != "false" {
         return Err(scan_error(
             "the repository is shallow, so its history can't be listed",
@@ -158,7 +166,7 @@ pub fn scan_push(
         args.push("--not");
         args.extend(exclude.iter().copied());
     }
-    let listing = git.run("rev-list", args)?;
+    let listing = git.run_input("rev-list", args, left()?, None)?;
     let listing = String::from_utf8_lossy(&listing);
     // "<sha>" for commits, "<sha> <path>" for trees and blobs. A file name can hold a newline, so
     // a line that doesn't start with a SHA belongs to the previous path; every real object still
@@ -180,10 +188,11 @@ pub fn scan_push(
 
     // Types and sizes first, so nothing too large is ever read.
     let input: String = objects.iter().map(|(sha, _)| format!("{sha}\n")).collect();
-    let check = git.run_with_input(
+    let check = git.run_input(
         "cat-file",
         ["cat-file", "--batch-check"],
-        input.into_bytes(),
+        left()?,
+        Some(input.into_bytes()),
     )?;
     let check = String::from_utf8_lossy(&check);
     // One line per object asked for, no more and no fewer: zip alone would drop the tail.
@@ -229,12 +238,6 @@ pub fn scan_push(
     let mut findings = Vec::new();
     let mut start = 0;
     while start < sized.len() {
-        if started.elapsed() > SCAN_DEADLINE {
-            return Err(scan_error(format!(
-                "the scan took longer than {} s",
-                SCAN_DEADLINE.as_secs()
-            )));
-        }
         let mut end = start;
         let mut bytes = 0;
         while end < sized.len()
@@ -245,7 +248,12 @@ pub fn scan_push(
         }
         let batch = &sized[start..end];
         let input: String = batch.iter().map(|(sha, ..)| format!("{sha}\n")).collect();
-        let out = git.run_with_input("cat-file", ["cat-file", "--batch"], input.into_bytes())?;
+        let out = git.run_input(
+            "cat-file",
+            ["cat-file", "--batch"],
+            left()?,
+            Some(input.into_bytes()),
+        )?;
         // "<sha> <type> <size>\n<content>\n" per object, in order.
         let mut rest = out.as_slice();
         for (sha, path, kind, size) in batch {
@@ -275,12 +283,7 @@ pub fn scan_push(
         }
         start = end;
     }
-    if started.elapsed() > SCAN_DEADLINE {
-        return Err(scan_error(format!(
-            "the scan took longer than {} s",
-            SCAN_DEADLINE.as_secs()
-        )));
-    }
+    left()?;
     Ok(findings)
 }
 
@@ -463,6 +466,8 @@ mod tests {
     #[test]
     fn paths_are_made_printable() {
         assert_eq!(printable("a\u{202E}b\u{200B}c\nd"), "a?b?c?d");
+        assert_eq!(printable("x\u{2028}y\u{E0041}z\u{FE0F}\u{3164}"), "x?y?z??");
+        assert_eq!(printable("src/caf\u{e9}.rs"), "src/caf\u{e9}.rs");
     }
 
     #[test]

@@ -51,16 +51,17 @@ struct Tracked {
 }
 
 impl Tracked {
-    fn new(open: &Open, conn: &UnixStream) -> Self {
+    /// `None` if the connection can't be tracked; it is then refused, since dropping the proxy
+    /// couldn't cut it off.
+    fn new(open: &Open, conn: &UnixStream) -> Option<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        if let (Ok(clone), Ok(mut map)) = (conn.try_clone(), open.lock()) {
-            map.insert(id, clone);
-        }
-        Self {
+        let clone = conn.try_clone().ok()?;
+        open.lock().ok()?.insert(id, clone);
+        Some(Self {
             open: Arc::clone(open),
             id,
-        }
+        })
     }
 }
 
@@ -229,7 +230,9 @@ fn accept_loop(
                     continue;
                 };
                 let handle = Arc::clone(&handle);
-                let tracked = Tracked::new(&open, &conn);
+                let Some(tracked) = Tracked::new(&open, &conn) else {
+                    continue;
+                };
                 // If the thread can't start, the closure (and with it the slot) is dropped.
                 let _ = thread::Builder::new()
                     .name("sandbox-proxy-conn".into())

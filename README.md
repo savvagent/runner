@@ -218,7 +218,8 @@ endpoint checks the token and forwards one request per connection, with strict H
 to `api.anthropic.com` over TLS with the real key in place of the token. It forwards only the
 model calls Claude Code makes (`POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET
 /v1/models`), refuses bodies that ask the API to reach further (MCP servers, server tools such as
-web fetch, uploaded files) and drops unknown `anthropic-beta` flags, so code in the sandbox that
+web fetch, URL or file sources, uploaded files, duplicate keys) and passes on only known headers
+and `anthropic-beta` flags, so code in the sandbox that
 reads the token can't use the key to get past the egress allowlist or read other data under the
 key. The model API is not on the sandbox's egress allowlist. The key and the token are both redacted from
 the transcript. The proxy doesn't meter spend (`--max-budget-usd` binds Claude Code, not other
