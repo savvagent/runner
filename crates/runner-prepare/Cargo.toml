@@ -1,0 +1,26 @@
+[package]
+name = "savvagent-runner-prepare"
+description = "Prepares a job's worktree, runs its baseline gate and attributes failures to the job."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+quick-xml.workspace = true
+rustix.workspace = true
+savvagent-run-store = { path = "../run-store" }
+savvagent-runner-config = { path = "../runner-config" }
+savvagent-sandbox = { path = "../savvagent-sandbox" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+time.workspace = true
+
+[lints]
+workspace = true

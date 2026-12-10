@@ -78,7 +78,7 @@ gets fresh Linux user, network, mount, PID, IPC and UTS namespaces:
   reaches the command on the head of its stdin, never in argv or in the environment of any process
   running as the runner's uid.
 - **`.git` read-only.** `Executor::prepare_workspace` hands everything except `.git` to the slot
-  and leaves the worktree root runner-owned with mode `1777`, so the slot can't write, rename or
+  and leaves the worktree root runner-owned with mode `1770` (the slot's group), so the slot can't write, rename or
   delete `.git`; `reclaim_workspace` takes the tree back before the runner stages and commits.
   Commands run with umask `022` so the runner can read what they wrote. The slot controls every
   file in the worktree, so the runner must run git on it with an explicit `--git-dir`, hooks
@@ -116,6 +116,24 @@ The sandbox needs no root at run time, but the host must provide (one-time, by a
 Slot `n` runs as `start + n` of the user's first range (`SubordinateIds::slot`). The sandbox's
 integration tests (`cargo test -p savvagent-sandbox`) need the same setup and fail, rather than
 skip, without it; CI's test job applies it on the GitHub runner.
+
+## Prepare and blame
+
+Before an agent starts, `crates/runner-prepare` fetches the repository's default branch, reads
+`.savvagent/runner.toml` from that commit's tree in git (never from a file repo code could have
+changed), creates the job's worktree on a branch rendered from `branch_format` and
+`branch_types` (each part and the whole name validated as a git ref), hands it to the slot, runs
+the `bootstrap` commands, and runs `gate.quick` on the base commit. Every repo command runs
+through the sandbox `Executor`; git runs as the runner with hooks and fsmonitor off. Repo
+commands get no access to the runner's clone, so a gate or bootstrap step can't use git on the
+repository itself.
+
+The gate's JUnit (`gate.junit`) is removed before each run and read afterwards without following
+symlinks, capped at 32 MiB; a test with `<skipped>` never counts as passed. The base commit's
+failing tests are the job's `baseline_failures`: later gate runs attribute to the job only
+failures not in that set, plus any red gate that names no failing test (a compile error, a
+timeout). A baseline with more failures than `gate.baseline_red_limit`, or one that is red
+without naming a test, stops the job before the agent starts (`GATE_FAILED`, "main is red").
 
 ## Agents
 

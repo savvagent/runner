@@ -12,6 +12,8 @@ Savvagent only over the public MCP endpoint.
   `.savvagent/runner.toml`.
 - `crates/run-store/`: `savvagent-run-store`, the private per-job run record (0700/0600, phase
   timeline in `summary.json`, every write redacted of tokens).
+- `crates/runner-prepare/`: `savvagent-runner-prepare`, a job's worktree, bootstrap and baseline
+  gate run, JUnit parsing and blame (design §6.3).
 - `crates/savvagent-sandbox/`: the sandbox `Executor` every repo-code command runs through (slot
   uid, namespaces, egress allowlist), and its `savvagent-sandbox-helper` binary. The README's
   "Sandbox" section covers the design and the host setup its tests need.
