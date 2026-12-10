@@ -144,6 +144,7 @@ pub struct Supervisor {
     clock: Arc<dyn Clock>,
     retry_context_bytes: usize,
     stop: Option<StopFlag>,
+    stop_failed: Arc<AtomicBool>,
 }
 
 /// What the supervisor watches and acts through, besides the run and the config.
@@ -228,6 +229,7 @@ impl Supervisor {
             clock,
             retry_context_bytes: config.budget.retry_context_bytes as usize,
             stop: None,
+            stop_failed: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -237,6 +239,13 @@ impl Supervisor {
     /// supervisor waits for events at most [`STOP_POLL`] at a time.
     pub fn stop_on(&mut self, flag: StopFlag) {
         self.stop = Some(flag);
+    }
+
+    /// Set once an [`AgentRun::stop`] this supervisor asked for failed: the agent process may
+    /// still be running, so what it can reach (its home) must not be removed under it. The flag
+    /// is shared, so a caller can keep it past the supervisor.
+    pub fn stop_failed(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop_failed)
     }
 
     /// The job's counters.
@@ -918,6 +927,7 @@ impl Supervisor {
         let stopped = agent.stop();
         self.record_action("stop", None, "")?;
         if let Err(err) = stopped {
+            self.stop_failed.store(true, Ordering::SeqCst);
             return Ok(Drain::StopFailed(err.to_string()));
         }
         let deadline = self.clock.now() + self.settings.drain_timeout;

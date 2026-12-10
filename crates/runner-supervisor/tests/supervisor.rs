@@ -756,6 +756,8 @@ fn an_agent_that_cannot_be_stopped_escalates() {
     let mut h = harness(&config(""));
     let (mut agent, _tx, _log) = FakeAgent::new();
     agent.fail_stop = true;
+    let stop_failed = h.sup.stop_failed();
+    assert!(!stop_failed.load(std::sync::atomic::Ordering::SeqCst));
     let mut source = ScriptedSource::new(h.clock.clone(), [wait(16 * MIN)]);
     let Outcome::Escalated { note } = h.sup.run_attempt(&mut agent, &mut source).unwrap() else {
         panic!("expected escalation");
@@ -763,6 +765,8 @@ fn an_agent_that_cannot_be_stopped_escalates() {
     assert!(note.as_str().starts_with("runner: escalated: "), "{note:?}");
     assert!(actions(&h.run).contains(&"escalate".to_owned()));
     assert_eq!(h.run.summary().unwrap().current, Phase::Escalated);
+    // The caller can tell that a process may still be running.
+    assert!(stop_failed.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 #[test]
