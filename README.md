@@ -108,17 +108,33 @@ gets fresh Linux user, network, mount, PID, IPC and UTS namespaces:
   points at the main repository's gitdir, which is under the hidden home unless exposed.
 - **A timeout.** On timeout the runner kills the sandbox's process group; `unshare --kill-child`
   and the PID namespace take every process inside down too, including ones that called `setsid`.
+- **Resource limits.** Every command runs under rlimits set after the switch to the slot's uid and
+  before `exec`, soft and hard alike (`SandboxConfig::limits`, `ResourceLimits`): private
+  writable memory per process (`RLIMIT_DATA`, default 8 GiB; address-space reservations such as
+  V8's don't count), processes and threads in the sandbox (`RLIMIT_NPROC`, default 1024, checked
+  per user namespace so sandboxes don't share it), optional CPU seconds per process
+  (`RLIMIT_CPU`, off by default: the timeout bounds wall time), and no core dumps. A limit above
+  the runner's own hard limit is clamped to it. Sandboxed processes have `oom_score_adj` 1000, so
+  under memory pressure the kernel kills them before the runner. Their tasks also count towards
+  the runner user's `RLIMIT_NPROC` and the runner's cgroup `pids.max` (systemd `TasksMax`): size
+  those for every slot's task limit plus the runner's own threads.
+- **Dies with the runner.** The sandbox's PID 1 holds a connection to a socket the runner binds
+  in the command's private directory and never accepts. If the runner process dies, even by
+  SIGKILL, the connection is reset, PID 1 exits and the kernel kills everything in the sandbox.
+- **Only the standard streams.** The helper closes every inherited descriptor above stderr before
+  doing anything else, so a descriptor leaked in the runner without close-on-exec never reaches
+  the command.
 - **Hardening.** Nested user namespaces are disabled inside the sandbox; the private tmpfs mounts
   are capped at 1 GiB each; the egress proxy refuses names that resolve to loopback, private,
   link-local or other non-public addresses (a literal address is allowed only when the allowlist
   names it); relays are capped at 256 connections and time out after 15 idle minutes. The
   worktree root is `1770` with the slot's group, and the slot's home is `0700`.
 
-Known limits, tracked in RUN-14: no cgroup memory, CPU or process limits yet; if the runner
-process itself dies abruptly, a running sandbox is not killed with it; file descriptors the runner
-leaked without close-on-exec (only possible from foreign code) would reach the command. Keep
-credentials out of `.git/config` (the slot can read `.git`), and give the runner's subordinate id
-range to the runner alone (not shared with rootless containers).
+Known limits: memory is bounded per process, not per sandbox (a sandbox can use up to tasks x
+memory, plus its private tmpfs mounts); a cgroup v2 subtree would bound the total but needs a
+delegated cgroup the host must set up. There is no seccomp filter. Keep credentials out of
+`.git/config` (the slot can read `.git`), and give the runner's subordinate id range to the runner
+alone (not shared with rootless containers).
 
 ### Sandbox host setup
 
@@ -138,6 +154,16 @@ The sandbox needs no root at run time, but the host must provide (one-time, by a
 Slot `n` runs as `start + n` of the user's first range (`SubordinateIds::slot`). The sandbox's
 integration tests (`cargo test -p savvagent-sandbox`) need the same setup and fail, rather than
 skip, without it; CI's test job applies it on the GitHub runner.
+
+The tests hand temporary directories to slot uids and take them back when they finish. Older
+versions of them left slot-owned `slot-home` directories under `/tmp/.tmp*` that the runner's
+user can't delete. This removes them from a user namespace where the runner's user is root and the
+subordinate range is mapped (util-linux 2.38 or later, no root needed); run it while no sandbox
+test is running:
+
+```sh
+find /tmp -maxdepth 1 -name '.tmp*' -user "$(id -u)" -mmin +60 -exec test -d '{}/slot-home' ';' -print0 | xargs -0r unshare --user --map-root-user --map-auto rm -rf --
+```
 
 ## Prepare and blame
 

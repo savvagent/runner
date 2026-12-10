@@ -14,6 +14,9 @@ axum = { version = "0.8", default-features = false, features = ["tokio", "http1"
 clap = { version = "4", features = ["derive"] }
 globset = { version = "0.4", default-features = false }
 libc = "0.2"
+# `unistd::close` only: the sandbox helper closes descriptors it inherited, which std and rustix
+# offer no safe way to do (RUN-14).
+nix = { version = "0.32", default-features = false }
 # 0.41 or later: earlier releases have RUSTSEC-2026-0194 (quadratic duplicate-attribute check).
 quick-xml = "0.41"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }

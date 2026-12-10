@@ -8,20 +8,32 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use savvagent_sandbox::{
-    EgressAllowlist, EnvPolicy, ExecOutput, ExecRequest, ExecStatus, Executor, SandboxConfig,
-    SubordinateIds,
+    DEFAULT_MEMORY_BYTES, DEFAULT_TASKS, EgressAllowlist, EnvPolicy, ExecOutput, ExecRequest,
+    ExecStatus, Executor, SandboxConfig, SubordinateIds,
 };
 
 const SECRET: &str = "sav_clm_runner_state_secret";
+/// Set when this test binary runs again as a helper process for one of its own tests (inside a
+/// sandbox, or as a stand-in runner); names the role.
+const ROLE_VAR: &str = "SANDBOX_TEST_ROLE";
+
+fn role() -> Option<String> {
+    std::env::var(ROLE_VAR).ok()
+}
+
+/// Arguments that make this test binary run exactly one of its tests, printing as it goes.
+fn self_args(test: &str) -> [&str; 4] {
+    [test, "--exact", "--nocapture", "--test-threads=1"]
+}
 
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -32,6 +44,10 @@ struct Fixture {
 }
 
 fn fixture(slot_index: u32) -> Fixture {
+    fixture_with(slot_index, |_| {})
+}
+
+fn fixture_with(slot_index: u32, configure: impl FnOnce(&mut SandboxConfig)) -> Fixture {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path().to_path_buf();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).expect("chmod root");
@@ -55,23 +71,29 @@ fn fixture(slot_index: u32) -> Fixture {
     let ids =
         SubordinateIds::for_current_user().expect("subordinate ids (README: Sandbox host setup)");
     let slot = ids.slot(slot_index).expect("slot ids");
-    let config = SandboxConfig::new(
+    let mut config = SandboxConfig::new(
         slot,
         home.clone(),
         PathBuf::from(env!("CARGO_BIN_EXE_savvagent-sandbox-helper")),
         runtime,
     );
+    configure(&mut config);
     let exec = Executor::new(config).expect("executor (README: Sandbox host setup)");
-    exec.prepare_home(&home).expect("prepare home");
-    exec.prepare_workspace(&workspace)
-        .expect("prepare workspace");
-    Fixture {
+    // The fixture exists before anything is handed to the slot, so its `Drop` takes the home and
+    // the workspace back even when a later step panics: a slot-owned directory left behind is
+    // one the runner's user can't delete.
+    let f = Fixture {
         _tmp: tmp,
         root,
         workspace,
         state_file,
         exec,
-    }
+    };
+    f.exec.prepare_home(&home).expect("prepare home");
+    f.exec
+        .prepare_workspace(&f.workspace)
+        .expect("prepare workspace");
+    f
 }
 
 impl Drop for Fixture {
@@ -529,4 +551,323 @@ fn reclaim_home_gives_the_home_and_its_contents_back_to_the_runner() {
     assert_eq!(fs::metadata(&home).expect("home").mode() & 0o777, 0o700);
     // The runner can now remove it.
     fs::remove_dir_all(home.join(".cache")).expect("remove");
+}
+
+// AC-3 (RUN-14): a descriptor the runner leaked without O_CLOEXEC doesn't reach the command.
+#[test]
+fn ac3_an_fd_leaked_without_cloexec_is_not_inherited() {
+    let f = fixture(28);
+    // rustix adds no O_CLOEXEC on its own: this is the leak foreign code in the runner could make.
+    let leaked = rustix::fs::open(
+        &f.state_file,
+        rustix::fs::OFlags::RDONLY,
+        rustix::fs::Mode::empty(),
+    )
+    .expect("open without O_CLOEXEC");
+    let flags = rustix::io::fcntl_getfd(&leaked).expect("fd flags");
+    assert!(!flags.contains(rustix::io::FdFlags::CLOEXEC));
+    let n = rustix::fd::AsRawFd::as_raw_fd(&leaked);
+    let out = run(
+        &f,
+        &sh(
+            &f,
+            &format!("[ -e /proc/$$/fd/{n} ] && echo LEAKED; cat <&{n}; ls /proc/$$/fd; true"),
+        ),
+    );
+    let text = stdout(&out);
+    assert!(!text.contains("LEAKED") && !text.contains(SECRET), "{text}");
+    // The shell's descriptor table (`$$`, not `ls`'s own) holds only the standard streams.
+    let fds: Vec<i32> = text.lines().filter_map(|l| l.trim().parse().ok()).collect();
+    assert_eq!(fds, vec![0, 1, 2], "{text}");
+    drop(leaked);
+}
+
+/// A copy of this test binary the slot can execute (the build directory may well be 0700), in a
+/// directory of its own to expose.
+fn slot_readable_self(f: &Fixture) -> (PathBuf, PathBuf) {
+    let dir = f.root.join("bin");
+    fs::create_dir(&dir).expect("bin dir");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("chmod bin dir");
+    let exe = dir.join("sandbox-test");
+    fs::copy(std::env::current_exe().expect("test binary"), &exe).expect("copy test binary");
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("chmod test binary");
+    (exe, dir)
+}
+
+// AC-1 (RUN-14): allocating past the memory limit fails; within it, it works.
+#[test]
+fn ac1_memory_past_the_limit_is_refused() {
+    let f = fixture_with(27, |c| c.limits.memory_bytes = Some(256 << 20));
+    let out = run(&f, &sh(&f, "dd if=/dev/zero of=/dev/null bs=512M count=1"));
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    // coreutils words it "memory exhausted" or "IO error: out of memory" depending on version.
+    assert!(
+        err.contains("memory exhausted") || err.contains("out of memory"),
+        "{err}"
+    );
+    let out = run(&f, &sh(&f, "dd if=/dev/zero of=/dev/null bs=16M count=1"));
+    assert!(out.status.success());
+}
+
+// AC-1 (RUN-14): forking past the task limit fails with EAGAIN. The forking is done by this test
+// binary itself, run again inside the sandbox: a shell would retry a failed fork for seconds.
+#[test]
+fn ac1_forking_past_the_task_limit_is_refused() {
+    const LIMIT: u64 = 16;
+    if role().as_deref() == Some("forker") {
+        let mut children = Vec::new();
+        let mut errno = None;
+        for _ in 0..64 {
+            match Command::new("sleep").arg("30").spawn() {
+                Ok(child) => children.push(child),
+                Err(e) => {
+                    errno = e.raw_os_error();
+                    break;
+                }
+            }
+        }
+        println!("SPAWNED {} ERRNO {errno:?}", children.len());
+        for mut child in children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        return;
+    }
+    let f = fixture_with(30, |c| c.limits.tasks = Some(LIMIT));
+    let (exe, dir) = slot_readable_self(&f);
+    let req = ExecRequest::new(&exe, &f.workspace, Duration::from_secs(60))
+        .args(self_args("ac1_forking_past_the_task_limit_is_refused"))
+        .expose(dir)
+        .env(EnvPolicy::new().set(ROLE_VAR, "forker"));
+    let out = run(&f, &req);
+    assert!(out.status.success());
+    let text = stdout(&out);
+    // libtest prints the test's name on the same line, ahead of the report.
+    let line = text
+        .lines()
+        .find_map(|l| l.find("SPAWNED ").map(|at| &l[at..]))
+        .unwrap_or_else(|| panic!("no report:\n{text}"));
+    let mut words = line.split_whitespace().skip(1);
+    let spawned: u64 = words.next().and_then(|n| n.parse().ok()).expect("count");
+    assert_eq!(line.split_whitespace().last(), Some("Some(11)"), "{line}");
+    // The harness's own threads count too, so fewer than LIMIT children fit, but some do.
+    assert!(spawned > 0 && spawned < LIMIT, "{line}");
+}
+
+// RUN-14: a process that uses up its CPU time is killed.
+#[test]
+fn cpu_time_past_the_limit_kills_the_process() {
+    let f = fixture_with(31, |c| c.limits.cpu_seconds = Some(1));
+    let started = Instant::now();
+    let out = run(&f, &sh(&f, "while :; do :; done"));
+    // SIGKILL (soft and hard limits are equal); SIGXCPU accepted too.
+    assert!(
+        matches!(
+            out.status,
+            ExecStatus::Exited(137) | ExecStatus::Exited(152)
+        ),
+        "{:?}",
+        out.status
+    );
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+// RUN-14: with no explicit configuration, memory and tasks are bounded, core dumps are off and the
+// command is the OOM killer's first choice. (Defaults above the host's hard limits are clamped, and
+// this test then fails: the host's limits are below what the defaults assume.)
+#[test]
+fn default_limits_apply() {
+    let f = fixture(32);
+    let out = run(&f, &sh(&f, "cat /proc/self/limits"));
+    assert!(out.status.success());
+    let text = stdout(&out);
+    let limit = |name: &str| {
+        let line = text
+            .lines()
+            .find(|l| l.starts_with(name))
+            .unwrap_or_else(|| panic!("{name} missing:\n{text}"));
+        let fields: Vec<&str> = line[name.len()..].split_whitespace().collect();
+        (fields[0].to_string(), fields[1].to_string())
+    };
+    let mem = DEFAULT_MEMORY_BYTES.to_string();
+    assert_eq!(limit("Max data size"), (mem.clone(), mem));
+    let tasks = DEFAULT_TASKS.to_string();
+    assert_eq!(limit("Max processes"), (tasks.clone(), tasks));
+    assert_eq!(limit("Max core file size"), ("0".into(), "0".into()));
+    let out = run(&f, &sh(&f, "cat /proc/self/oom_score_adj"));
+    assert_eq!(stdout(&out).trim(), "1000");
+}
+
+/// Pids of the processes whose parent is `parent`, from `/proc`.
+fn children_of(parent: u32) -> Vec<u32> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc").expect("/proc").flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // The command name is in parentheses and may contain spaces; the fields after it don't.
+        let after = &stat[stat.rfind(')').map_or(0, |i| i + 1)..];
+        let ppid = after
+            .split_whitespace()
+            .nth(1)
+            .and_then(|p| p.parse::<u32>().ok());
+        if ppid == Some(parent) {
+            found.push(pid);
+        }
+    }
+    found
+}
+
+/// Pids of live (not zombie) processes whose real uid is `uid`.
+fn live_processes_of(uid: u32) -> Vec<u32> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc").expect("/proc").flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+            continue;
+        };
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(name))
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let real_uid = field("Uid:").split_whitespace().next().map(str::to_string);
+        if real_uid == Some(uid.to_string()) && !field("State:").starts_with('Z') {
+            found.push(pid);
+        }
+    }
+    found
+}
+
+fn is_gone_or_zombie(pid: u32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(stat) => stat[stat.rfind(')').map_or(0, |i| i + 1)..]
+            .split_whitespace()
+            .next()
+            .is_some_and(|state| state == "Z" || state == "X"),
+    }
+}
+
+/// Kills the stand-in runner's sandbox if an assertion fails, so a failing run doesn't leave the
+/// slot's processes behind: their process group is the `unshare` process's, which runs as us.
+struct KillGroups(Vec<u32>);
+
+impl Drop for KillGroups {
+    fn drop(&mut self) {
+        for &pgid in &self.0 {
+            if let Some(pid) = rustix::process::Pid::from_raw(pgid as i32) {
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            }
+        }
+    }
+}
+
+// AC-2 (RUN-14): when the runner is SIGKILLed mid-command, its sandbox dies with it. The runner
+// here is this test binary run again as a separate process, which the test then kills.
+#[test]
+fn ac2_killing_the_runner_kills_the_sandbox() {
+    const TEST: &str = "ac2_killing_the_runner_kills_the_sandbox";
+    if role().as_deref() == Some("runner") {
+        let var = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
+        let ids = SubordinateIds::for_current_user().expect("subordinate ids");
+        let slot_index: u32 = std::env::var("SANDBOX_TEST_SLOT")
+            .expect("slot")
+            .parse()
+            .expect("slot index");
+        let config = SandboxConfig::new(
+            ids.slot(slot_index).expect("slot ids"),
+            var("SANDBOX_TEST_HOME"),
+            PathBuf::from(env!("CARGO_BIN_EXE_savvagent-sandbox-helper")),
+            var("SANDBOX_TEST_RUNTIME"),
+        );
+        let exec = Executor::new(config).expect("executor");
+        let workspace = var("SANDBOX_TEST_WORKSPACE");
+        let script = "setsid sh -c 'while :; do date +%s%N > tick; sleep 0.1; done' & sleep 300";
+        let child = exec
+            .spawn(
+                &ExecRequest::new("sh", &workspace, Duration::from_secs(600)).args(["-c", script]),
+            )
+            .expect("spawn");
+        let tick = workspace.join("tick");
+        let started = Instant::now();
+        while !tick.exists() {
+            assert!(started.elapsed() < Duration::from_secs(30), "no tick");
+            thread::sleep(Duration::from_millis(50));
+        }
+        println!("SANDBOX-RUNNING");
+        // Hold the sandbox until the test kills this process.
+        thread::sleep(Duration::from_secs(600));
+        drop(child);
+        return;
+    }
+
+    let slot_index = 29;
+    let f = fixture(slot_index);
+    let slot_uid = f.exec.config().slot.uid;
+    let mut runner = Command::new(std::env::current_exe().expect("test binary"))
+        .args(self_args(TEST))
+        .env(ROLE_VAR, "runner")
+        .env("SANDBOX_TEST_SLOT", slot_index.to_string())
+        .env("SANDBOX_TEST_HOME", &f.exec.config().slot_home)
+        .env("SANDBOX_TEST_RUNTIME", &f.exec.config().runtime_dir)
+        .env("SANDBOX_TEST_WORKSPACE", &f.workspace)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start the stand-in runner");
+    let runner_pid = runner.id();
+    let mut lines = BufReader::new(runner.stdout.take().expect("stdout")).lines();
+    let ready = lines.any(|l| l.is_ok_and(|l| l.contains("SANDBOX-RUNNING")));
+    // The sandbox's outer process is the runner's child and leads its own process group.
+    let sandbox = children_of(runner_pid);
+    let _guard = KillGroups(sandbox.clone());
+    assert!(ready, "the stand-in runner never started its sandbox");
+    assert!(!sandbox.is_empty(), "no sandbox process under the runner");
+    assert!(
+        !live_processes_of(slot_uid).is_empty(),
+        "nothing runs as the slot"
+    );
+
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&runner),
+        rustix::process::Signal::KILL,
+    )
+    .expect("kill the runner");
+    runner.wait().expect("reap the runner");
+
+    let killed = Instant::now();
+    loop {
+        let left = live_processes_of(slot_uid);
+        let outer_done = sandbox.iter().all(|&pid| is_gone_or_zombie(pid));
+        if left.is_empty() && outer_done {
+            break;
+        }
+        assert!(
+            killed.elapsed() < Duration::from_secs(5),
+            "still running 5 s after the runner died: slot processes {left:?}, sandbox {sandbox:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let tick = f.workspace.join("tick");
+    let first = fs::read_to_string(&tick).unwrap_or_default();
+    thread::sleep(Duration::from_millis(800));
+    assert_eq!(first, fs::read_to_string(&tick).unwrap_or_default());
 }

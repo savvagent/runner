@@ -2,26 +2,29 @@
 //!
 //! The runner starts it through `unshare`, so it begins as namespace root: the runner's own uid on
 //! the host, with capabilities over the new namespaces only. Its environment is fixed and minimal;
-//! nothing the request chose reaches a process that runs with these privileges. It has three
+//! nothing the request chose reaches a process that runs with these privileges. Whatever the
+//! subcommand, it first closes every descriptor above stderr it inherited. It has three
 //! subcommands:
 //!
 //! - `init` is PID 1 of the sandbox. It brings `lo` up, covers the hidden paths with tmpfs,
-//!   mounts the exposed trees back, runs the egress bridge (`127.0.0.1:<port>` to the runner's
+//!   mounts the exposed trees back, holds the runner's lifeline (and exits when the runner dies),
+//!   runs the egress bridge (`127.0.0.1:<port>` to the runner's
 //!   proxy socket), starts `drop` with stdin inherited, reaps every process, and exits with the
 //!   command's status (`128 + signal` when the command was killed by a signal). When it exits the
 //!   kernel kills everything left in the PID namespace.
 //! - `drop` is single-threaded, so the per-thread id syscalls apply to the whole process. It reads
 //!   the environment block from the head of stdin byte by byte through the raw fd (no buffering,
-//!   so the command's stdin starts exactly after the block), drops every group, sets the gid and
-//!   uid to the slot's, sets `no_new_privs` and a `022` umask, checks the drop took, and only then
-//!   execs the command with that environment.
+//!   so the command's stdin starts exactly after the block), raises its OOM score to the maximum,
+//!   drops every group, sets the gid and
+//!   uid to the slot's, sets `no_new_privs` and a `022` umask, checks the drop took, sets the
+//!   resource limits, and only then execs the command with that environment.
 //! - `chown` runs [`crate::workspace::chown_tree`] for `prepare_workspace` and friends.
 //!
 //! Exit code 125 means the helper itself failed (its reason is on stderr); 127 means the command
 //! could not be executed.
 
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -37,7 +40,7 @@ use rustix::fs::{CWD, Mode, OFlags};
 use rustix::mount::{MountFlags, MoveMountFlags, OpenTreeFlags};
 
 use crate::env::decode_block;
-use crate::proxy::SOCKET_NAME;
+use crate::proxy::{LIFELINE_NAME, SOCKET_NAME};
 use crate::relay::{Slot, relay};
 
 pub(crate) const HELPER_FAILED: i32 = 125;
@@ -62,6 +65,9 @@ struct Args {
     include_root: bool,
     refuse_hard_links: bool,
     root_group: Option<u32>,
+    memory: Option<u64>,
+    tasks: Option<u64>,
+    cpu: Option<u64>,
     rest: Vec<OsString>,
 }
 
@@ -95,6 +101,10 @@ fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Args, String> {
             t.parse::<u32>()
                 .map_err(|_| format!("{flag}: not a number"))
         };
+        let limit = |t: &str| {
+            t.parse::<u64>()
+                .map_err(|_| format!("{flag}: not a number"))
+        };
         match flag.as_str() {
             "--uid" => a.uid = Some(num(&text)?),
             "--gid" => a.gid = Some(num(&text)?),
@@ -109,6 +119,9 @@ fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Args, String> {
             "--to" => a.to = Some(parse_pair(&text).ok_or("--to: want uid:gid")?),
             "--skip" => a.skip.push(text),
             "--root-group" => a.root_group = Some(num(&text)?),
+            "--memory" => a.memory = Some(limit(&text)?),
+            "--tasks" => a.tasks = Some(limit(&text)?),
+            "--cpu" => a.cpu = Some(limit(&text)?),
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -119,8 +132,42 @@ fn req<T>(v: Option<T>, name: &str) -> Result<T, String> {
     v.ok_or_else(|| format!("missing {name}"))
 }
 
+/// Close every descriptor above stderr that the helper inherited.
+///
+/// `unshare` passes on whatever the runner left open without `O_CLOEXEC`, and a descriptor that
+/// foreign code in the runner leaked (a state file, a socket) would otherwise reach the sandboxed
+/// command through `init` and `drop`. The runner can't know what leaked, so the helper closes
+/// everything past 0-2 itself, first thing in `main`: the process is still single-threaded and
+/// owns no descriptor of its own, so nothing closed here is in use. Neither std nor rustix can
+/// close a descriptor known only by number without `unsafe`, hence `nix`.
+fn close_inherited_fds() -> Result<(), String> {
+    let fds: Vec<i32> = std::fs::read_dir("/proc/self/fd")
+        .map_err(|e| format!("list inherited descriptors: {e}"))?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|&fd: &i32| fd > 2)
+        .collect();
+    for fd in fds {
+        match nix::unistd::close(fd) {
+            // The listing's own descriptor, already closed when the iterator was dropped.
+            Ok(()) | Err(nix::errno::Errno::EBADF) => {}
+            Err(e) => return Err(format!("close inherited descriptor {fd}: {e}")),
+        }
+    }
+    Ok(())
+}
+
+/// Print a failure on stderr. Not `eprintln!`, which panics (exit 101 instead of 125) when the
+/// runner that held the other end of the pipe is gone.
+fn report(msg: &str) {
+    let _ = writeln!(io::stderr(), "savvagent-sandbox-helper: {msg}");
+}
+
 /// Entry point of the helper binary; returns the process exit code.
 pub fn main() -> i32 {
+    if let Err(msg) = close_inherited_fds() {
+        report(&msg);
+        return HELPER_FAILED;
+    }
     let mut args = std::env::args_os().skip(1);
     let sub = args.next().map(|s| s.to_string_lossy().into_owned());
     let result = parse(args).and_then(|a| match sub.as_deref() {
@@ -132,13 +179,26 @@ pub fn main() -> i32 {
     match result {
         Ok(code) => code,
         Err(msg) => {
-            eprintln!("savvagent-sandbox-helper: {msg}");
+            report(&msg);
             HELPER_FAILED
         }
     }
 }
 
 fn chown(a: Args) -> Result<i32, String> {
+    // The walk holds one descriptor per directory level of the pending work, and a slot can make
+    // its tree as deep as it likes. Lift the soft descriptor limit to the hard one so a deep tree
+    // doesn't hit EMFILE at the usual 1024. Best effort: if it fails, the walk still reports
+    // EMFILE as an error rather than skipping anything.
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let nofile = getrlimit(Resource::Nofile);
+    let _ = setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: nofile.maximum,
+            maximum: nofile.maximum,
+        },
+    );
     let root = a
         .rest
         .first()
@@ -205,6 +265,7 @@ fn init(a: Args) -> Result<i32, String> {
         Mode::empty(),
     )
     .map_err(os_err(format_args!("open {}", socket_dir.display())))?;
+    hold_lifeline(&socket_dir_fd)?;
     let mut exposes: Vec<(PathBuf, OwnedFd)> = Vec::new();
     for path in &a.expose {
         // Every component must be a real directory: a symlinked parent (which a slot could plant
@@ -291,7 +352,17 @@ fn init(a: Args) -> Result<i32, String> {
 
     let mut cmd = Command::new("/proc/self/exe");
     cmd.arg("drop")
-        .args(["--uid", &uid.to_string(), "--gid", &gid.to_string(), "--"])
+        .args(["--uid", &uid.to_string(), "--gid", &gid.to_string()]);
+    for (flag, value) in [
+        ("--memory", a.memory),
+        ("--tasks", a.tasks),
+        ("--cpu", a.cpu),
+    ] {
+        if let Some(n) = value {
+            cmd.args([flag, &n.to_string()]);
+        }
+    }
+    cmd.arg("--")
         .args(&a.rest)
         .current_dir(&cwd)
         .env_clear()
@@ -316,6 +387,37 @@ fn init(a: Args) -> Result<i32, String> {
             Err(e) => return Err(format!("wait: {e}")),
         }
     }
+}
+
+/// Exit, and so take the whole PID namespace down, as soon as the runner process is gone (see
+/// `EgressProxy::start`): the runner's end of the lifeline only ever closes, it never sends.
+fn hold_lifeline(socket_dir: &OwnedFd) -> Result<(), String> {
+    let path = PathBuf::from(format!(
+        "/proc/self/fd/{}/{LIFELINE_NAME}",
+        rustix::fd::AsRawFd::as_raw_fd(socket_dir)
+    ));
+    let mut lifeline =
+        UnixStream::connect(&path).map_err(|e| format!("connect to the runner's lifeline: {e}"))?;
+    thread::Builder::new()
+        .name("lifeline".into())
+        .spawn(move || {
+            let mut byte = [0u8; 1];
+            loop {
+                match lifeline.read(&mut byte) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    _ => break,
+                }
+            }
+            // Not `eprintln!`: stderr is a pipe to the runner, most likely dead by now, and
+            // `eprintln!` panics on EPIPE, which would end this thread instead of the sandbox.
+            let _ = writeln!(
+                io::stderr(),
+                "savvagent-sandbox-helper: the runner went away; stopping the sandbox"
+            );
+            std::process::exit(HELPER_FAILED);
+        })
+        .map_err(|e| format!("start the lifeline watch: {e}"))?;
+    Ok(())
 }
 
 fn bridge(listener: TcpListener, upstream: PathBuf) {
@@ -352,12 +454,45 @@ impl Read for RawStdin {
     }
 }
 
+/// Set the command's rlimits (see `crate::limits`), soft and hard alike, so neither the command
+/// nor anything it starts can raise them. Runs after the switch to the slot's uid, with no
+/// capabilities left, so a limit can only be lowered: one above the hard limit the runner itself
+/// runs under is clamped to that hard limit rather than failing every command.
+fn apply_limits(a: &Args) -> Result<(), String> {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let limits = [
+        (Resource::Data, a.memory, "memory"),
+        (Resource::Nproc, a.tasks, "tasks"),
+        (Resource::Cpu, a.cpu, "cpu time"),
+        // Always: a core file of a process holding the model API key would land in the slot's tree.
+        (Resource::Core, Some(0), "core dumps"),
+    ];
+    for (resource, value, what) in limits {
+        let Some(n) = value else { continue };
+        let n = getrlimit(resource).maximum.map_or(n, |hard| n.min(hard));
+        setrlimit(
+            resource,
+            Rlimit {
+                current: Some(n),
+                maximum: Some(n),
+            },
+        )
+        .map_err(os_err(format_args!("limit {what}")))?;
+    }
+    Ok(())
+}
+
 fn drop_and_exec(a: Args) -> Result<i32, String> {
     let uid = req(a.uid, "--uid")?;
     let gid = req(a.gid, "--gid")?;
     let (program, args) = a.rest.split_first().ok_or("no command")?;
     let env = decode_block(&mut RawStdin).map_err(|e| format!("read the environment: {e}"))?;
 
+    // Under memory pressure the kernel must kill sandboxed code before the runner: memory is
+    // bounded per process only. Raising one's own score needs no privilege and is inherited, but
+    // it has to happen before the uid switch, which makes `/proc/self` unwritable to the process.
+    std::fs::write("/proc/self/oom_score_adj", "1000")
+        .map_err(|e| format!("make the command the OOM killer's first choice: {e}"))?;
     rustix::thread::set_thread_groups(&[]).map_err(os_err("drop groups"))?;
     let g = rustix::fs::Gid::from_raw(gid);
     rustix::thread::set_thread_res_gid(g, g, g).map_err(os_err("set gid"))?;
@@ -378,6 +513,7 @@ fn drop_and_exec(a: Args) -> Result<i32, String> {
     {
         return Err("the privilege drop did not take".into());
     }
+    apply_limits(&a)?;
 
     let err = Command::new(program)
         .args(args)
@@ -412,6 +548,29 @@ mod tests {
         assert_eq!((a.uid, a.gid, a.port), (Some(100), Some(200), Some(3128)));
         assert_eq!(a.hide, vec![PathBuf::from("/home/r")]);
         assert_eq!(a.rest, os(&["sh", "-c", "id"]));
+    }
+
+    #[test]
+    fn parses_limit_flags() {
+        let a = parse(
+            os(&[
+                "--memory",
+                "8589934592",
+                "--tasks",
+                "16",
+                "--cpu",
+                "2",
+                "--",
+                "true",
+            ])
+            .into_iter(),
+        )
+        .expect("parse");
+        assert_eq!(
+            (a.memory, a.tasks, a.cpu),
+            (Some(8 << 30), Some(16), Some(2))
+        );
+        assert!(parse(os(&["--tasks", "-1"]).into_iter()).is_err());
     }
 
     #[test]

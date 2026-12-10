@@ -15,6 +15,9 @@
 //!   with it.
 //! - **Environment.** Built from an allowlist ([`EnvPolicy`]); runner secrets are refused, and the
 //!   environment is never placed in argv or in any runner-uid process's environment.
+//! - **Limits.** Per-process memory, task and CPU rlimits ([`ResourceLimits`]), set before `exec`.
+//! - **Lifetime.** The sandbox dies with the runner process, even one killed with SIGKILL.
+//! - **Descriptors.** Only stdin, stdout and stderr cross into the sandbox.
 //!
 //! [`Executor::prepare_workspace`] hands a worktree to the slot with `.git` left read-only.
 //! The README's "Sandbox" section lists the host setup this needs.
@@ -25,6 +28,7 @@ mod error;
 mod executor;
 #[doc(hidden)]
 pub mod helper;
+mod limits;
 mod proxy;
 mod relay;
 mod subid;
@@ -37,4 +41,5 @@ pub use executor::{
     DEFAULT_MAX_OUTPUT, ExecOutput, ExecRequest, ExecStatus, Executor, PROXY_PORT, SandboxConfig,
     SandboxedChild, default_helper_path,
 };
+pub use limits::{DEFAULT_MEMORY_BYTES, DEFAULT_TASKS, ResourceLimits};
 pub use subid::{IdRange, SlotIds, SubordinateIds};

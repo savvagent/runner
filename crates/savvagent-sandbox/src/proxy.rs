@@ -24,6 +24,8 @@ use crate::error::{Error, Result};
 use crate::relay::{Slot, relay};
 
 pub(crate) const SOCKET_NAME: &str = "egress.sock";
+/// The sandbox's PID 1 connects here and blocks reading; see [`EgressProxy::start`].
+pub(crate) const LIFELINE_NAME: &str = "lifeline.sock";
 const MAX_HEADER: usize = 8 * 1024;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -39,6 +41,8 @@ pub(crate) struct EgressProxy {
     stop: Arc<AtomicBool>,
     denials: Arc<Mutex<Vec<String>>>,
     thread: Option<JoinHandle<()>>,
+    /// Held, never accepted, for as long as the command may run.
+    _lifeline: UnixListener,
 }
 
 /// Create a fresh 0700 directory under `parent` for one sandboxed command's private files.
@@ -67,6 +71,18 @@ impl EgressProxy {
             let _ = std::fs::remove_dir_all(&dir);
             Error::path_io("bind egress proxy socket", &socket, e)
         })?;
+        // The sandbox must not outlive the runner process, even one killed with SIGKILL. The
+        // sandbox's PID 1 connects to this socket and blocks reading from it. The runner never
+        // accepts or writes, so the read returns only when this listener closes: the connection
+        // still queued on it is then reset. The listener closes when the proxy is dropped or the
+        // runner dies, and PID 1 then exits, which kills everything in its PID namespace. A pipe
+        // inherited across exec would need `pre_exec` (unsafe) or a descriptor without
+        // close-on-exec, which every other child started meanwhile would inherit too.
+        let lifeline_path = dir.join(LIFELINE_NAME);
+        let lifeline = UnixListener::bind(&lifeline_path).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&dir);
+            Error::path_io("bind the sandbox lifeline socket", &lifeline_path, e)
+        })?;
         let stop = Arc::new(AtomicBool::new(false));
         let denials = Arc::new(Mutex::new(Vec::new()));
         let thread = {
@@ -84,6 +100,7 @@ impl EgressProxy {
             stop,
             denials,
             thread: Some(thread),
+            _lifeline: lifeline,
         })
     }
 
