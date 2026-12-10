@@ -1,0 +1,21 @@
+[package]
+name = "savvagent-run-store"
+description = "The private per-job run record of savvagent-runner: events, artifacts and a phase timeline."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
