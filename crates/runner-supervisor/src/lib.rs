@@ -32,13 +32,13 @@ mod supervisor;
 mod worktree;
 
 pub use clock::{Clock, ManualClock, SystemClock};
-pub use git::GitWorktree;
+pub use git::{CommitIdentity, DiffStat, GitWorktree};
 pub use ledger::{Counter, Exhausted, Ledger};
 pub use note::{Detector, EscalationReason, TrackerNote};
 pub use path::{PathError, RepoPath};
 pub use source::{ChannelSource, EventSource, Next, ScriptedSource, Step};
 pub use supervisor::{
-    DEFAULT_DRAIN, DEFAULT_POLL, MAX_POLL_FAILURES, Outcome, Supervisor, SupervisorError,
-    SupervisorParts, SupervisorSettings,
+    DEFAULT_DRAIN, DEFAULT_POLL, MAX_POLL_FAILURES, Outcome, ScopeCheck, Supervisor,
+    SupervisorError, SupervisorParts, SupervisorSettings,
 };
 pub use worktree::{Handoff, HandoffError, NoHandoff, Worktree, WorktreeError};

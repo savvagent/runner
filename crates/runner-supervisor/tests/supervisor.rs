@@ -13,7 +13,8 @@ use savvagent_runner_agent::{AgentError, AgentEvent, AgentRun, ExecStatus};
 use savvagent_runner_config::RunnerConfig;
 use savvagent_runner_supervisor::{
     ChannelSource, Clock, Handoff, HandoffError, ManualClock, NoHandoff, Outcome, RepoPath,
-    ScriptedSource, Step, Supervisor, SupervisorParts, SupervisorSettings, Worktree, WorktreeError,
+    ScopeCheck, ScriptedSource, Step, Supervisor, SupervisorParts, SupervisorSettings, Worktree,
+    WorktreeError,
 };
 use time::OffsetDateTime;
 use time::macros::datetime;
@@ -816,4 +817,114 @@ fn an_incomplete_drain_still_retries_since_a_retry_starts_a_new_run() {
     let outcome = h.sup.run_attempt(&mut agent, &mut source).unwrap();
     assert!(matches!(outcome, Outcome::Retry { .. }), "{outcome:?}");
     assert!(actions(&h.run).contains(&"drain_incomplete".to_owned()));
+}
+
+// ---- the authoritative scope check outside an attempt (RUN-9) ----
+
+fn nested(h: &Harness, path: &str) {
+    h.tree
+        .lock()
+        .unwrap()
+        .nested
+        .push(RepoPath::parse(path).unwrap());
+}
+
+#[test]
+fn a_stall_retry_reverts_what_only_the_full_check_finds() {
+    let mut h = harness(&config(""));
+    // A `.git` entry the polls can't see: only the authoritative walk finds it.
+    nested(&h, "vendor/x/.git");
+    let (mut agent, _tx, _log) = FakeAgent::new();
+    let mut source = ScriptedSource::new(
+        h.clock.clone(),
+        [tool("Bash", 1), wait(20 * MIN), exit(None)],
+    );
+    let outcome = h.sup.run_attempt(&mut agent, &mut source).unwrap();
+    let Outcome::Retry { context, .. } = outcome else {
+        panic!("expected a retry, got {outcome:?}");
+    };
+    assert_eq!(
+        h.tree.lock().unwrap().reverted,
+        [RepoPath::parse("vendor/x/.git").unwrap()]
+    );
+    assert!(
+        context
+            .details
+            .contains("reverted your out-of-scope changes"),
+        "{}",
+        context.details
+    );
+    assert!(context.details.contains("vendor/x/.git"));
+    assert_eq!(h.sup.ledger().retries_used(), 1);
+    assert_eq!(h.sup.ledger().resumes_used(), 0);
+    // The stopped process's exit is still behind the scripted wait: the drain gives up on it.
+    assert_eq!(
+        actions(&h.run),
+        ["stop", "drain_incomplete", "revert", "retry"].map(str::to_owned)
+    );
+}
+
+#[test]
+fn a_second_offence_found_at_a_retry_escalates() {
+    let mut h = harness(&config(""));
+    change(&h, T0, ".github/a.yml");
+    let first = h.sup.enforce_scope().unwrap();
+    assert!(matches!(first, ScopeCheck::Reverted { .. }), "{first:?}");
+    nested(&h, "vendor/x/.git");
+    let (mut agent, _tx, _log) = FakeAgent::new();
+    let mut source = ScriptedSource::new(
+        h.clock.clone(),
+        [tool("Bash", 1), wait(20 * MIN), exit(None)],
+    );
+    let outcome = h.sup.run_attempt(&mut agent, &mut source).unwrap();
+    let Outcome::Escalated { note } = outcome else {
+        panic!("expected escalation, got {outcome:?}");
+    };
+    assert!(
+        note.as_str().contains("second out-of-scope change"),
+        "{note}"
+    );
+    assert_eq!(h.sup.ledger().retries_used(), 0);
+    assert_eq!(h.run.summary().unwrap().current, Phase::Escalated);
+}
+
+#[test]
+fn enforce_scope_reports_clean_reverted_and_escalated() {
+    let mut h = harness(&config("[scope]\nallow = [\"src/**\"]\n"));
+    // The agent's report at the root is never a violation.
+    change(&h, T0, "report.json");
+    assert_eq!(h.sup.enforce_scope().unwrap(), ScopeCheck::Clean);
+
+    change(&h, T0, "README.md");
+    let ScopeCheck::Reverted { rules, paths, note } = h.sup.enforce_scope().unwrap() else {
+        panic!("expected a revert");
+    };
+    assert_eq!(
+        rules,
+        ["the path is outside what this repository's scope allows"]
+    );
+    assert_eq!(paths, ["README.md"]);
+    assert_eq!(
+        note.as_str(),
+        "runner: reverted 1 out-of-scope change(s) and resumed the agent with the rule"
+    );
+    // Counting the offence takes no resume: the caller takes one when it sends the agent back.
+    assert_eq!(h.sup.ledger().resumes_used(), 0);
+    assert_eq!(h.run.summary().unwrap().current, Phase::Working);
+
+    change(&h, T0, "Cargo.toml");
+    let ScopeCheck::Escalated { note } = h.sup.enforce_scope().unwrap() else {
+        panic!("expected escalation");
+    };
+    assert!(note.as_str().contains("second out-of-scope change"));
+    assert_eq!(h.run.summary().unwrap().current, Phase::Escalated);
+}
+
+#[test]
+fn enforce_scope_escalates_when_the_tree_cannot_be_reclaimed() {
+    let mut h = harness_with(&config(""), T0, Arc::new(FailingHandoff), |_| {});
+    let ScopeCheck::Escalated { note } = h.sup.enforce_scope().unwrap() else {
+        panic!("expected escalation");
+    };
+    assert!(note.as_str().contains("could not be checked"), "{note}");
 }

@@ -7,6 +7,14 @@ use crate::path::RepoPath;
 /// for the repo. (A `.git` component anywhere, and nested repositories, are refused separately.)
 pub const BUILT_IN_DENY: &[&str] = &[".savvagent/**"];
 
+/// Whether `path` is the agent's `report.json` at the worktree root, which the contract tells it
+/// to write: never a scope violation, whatever `scope.allow` and `scope.deny` say, or reverting it
+/// would delete every report before verify reads it. Verify reads it (refusing anything but a
+/// regular file) and removes it, so it is never committed.
+fn is_report(path: &RepoPath) -> bool {
+    path.as_str() == savvagent_runner_agent::contract::REPORT_FILE
+}
+
 /// Which scope rule a change broke.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Rule {
@@ -112,6 +120,9 @@ impl ScopePolicy {
     /// The rule an ignored file `path` breaks, if any: only the built-in rules and `scope.deny`
     /// apply, since build output is ignored too.
     pub fn check_ignored(&self, path: &RepoPath) -> Option<Rule> {
+        if is_report(path) {
+            return None;
+        }
         let p = path.as_str();
         if path.has_git_component() || self.built_in.is_match(p) {
             return Some(Rule::BuiltIn);
@@ -131,6 +142,9 @@ impl ScopePolicy {
     ) -> Result<Option<Rule>, E> {
         if path.is_dir_entry() || path.components().skip(1).any(|c| c == ".git") {
             return Ok(Some(Rule::NestedRepo));
+        }
+        if is_report(path) {
+            return Ok(None);
         }
         let p = path.as_str();
         if path.has_git_component() || self.built_in.is_match(p) {

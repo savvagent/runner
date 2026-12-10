@@ -434,3 +434,155 @@ fn a_denied_file_in_an_ignored_directory_is_still_judged() {
         .expect("each ignored file is listed");
     assert_eq!(policy.check_ignored(pem), Some(Rule::Denied));
 }
+
+// ---- commits, resets and diffs for verify (RUN-9) ----
+
+fn identity() -> savvagent_runner_supervisor::CommitIdentity {
+    savvagent_runner_supervisor::CommitIdentity::new("savvagent-runner", "runner@example.invalid")
+        .unwrap()
+}
+
+#[test]
+fn commit_all_records_tracked_and_untracked_work_as_the_runner() {
+    let repo = Repo::new();
+    let tree = repo.tree();
+    fs::write(
+        repo.root().join("src/lib.rs"),
+        "pub fn base() {}\npub fn added() {}\n",
+    )
+    .unwrap();
+    fs::write(repo.root().join("src/new.rs"), "pub fn fresh() {}\n").unwrap();
+    let commit = tree
+        .commit_all(&identity(), "runner: verify 1 (RUN-9)")
+        .unwrap();
+    assert_eq!(commit.len(), 40);
+    assert_eq!(tree.head().unwrap(), commit);
+    assert_eq!(
+        git(repo.root(), &["log", "-1", "--format=%an <%ae>|%cn|%s"]),
+        "savvagent-runner <runner@example.invalid>|savvagent-runner|runner: verify 1 (RUN-9)"
+    );
+    assert_eq!(git(repo.root(), &["status", "--porcelain"]), "");
+    // An unchanged tree still gets its own commit.
+    let again = tree
+        .commit_all(&identity(), "runner: verify 2 (RUN-9)")
+        .unwrap();
+    assert_ne!(again, commit);
+}
+
+#[test]
+fn commit_all_never_runs_the_repositorys_hooks() {
+    let repo = Repo::new();
+    let hooks = repo.root().join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let marker = repo.root().join("hook-ran");
+    fs::write(
+        hooks.join("pre-commit"),
+        format!("#!/bin/sh\ntouch {}\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(hooks.join("pre-commit"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(repo.root().join("docs/a.md"), "# changed\n").unwrap();
+    repo.tree()
+        .commit_all(&identity(), "runner: verify")
+        .unwrap();
+    assert!(!marker.exists());
+}
+
+#[test]
+fn commit_identity_and_message_are_validated() {
+    use savvagent_runner_supervisor::CommitIdentity;
+    assert!(CommitIdentity::new("", "a@b").is_err());
+    assert!(CommitIdentity::new("a", "a@b>\nx").is_err());
+    assert!(CommitIdentity::new("a <b>", "a@b").is_err());
+    let repo = Repo::new();
+    assert!(repo.tree().commit_all(&identity(), "bad\0message").is_err());
+}
+
+#[test]
+fn reset_to_restores_a_commit_and_drops_untracked_but_not_ignored_files() {
+    let repo = Repo::new();
+    let tree = repo.tree();
+    fs::write(repo.root().join("src/lib.rs"), "pub fn kept() {}\n").unwrap();
+    let checkpoint = tree.commit_all(&identity(), "checkpoint").unwrap();
+    fs::write(repo.root().join("src/lib.rs"), "pub fn later() {}\n").unwrap();
+    fs::write(repo.root().join("src/extra.rs"), "x\n").unwrap();
+    fs::create_dir_all(repo.root().join("target")).unwrap();
+    fs::write(repo.root().join("target/out"), "build\n").unwrap();
+    tree.commit_all(&identity(), "after").unwrap();
+    fs::write(repo.root().join("stray.txt"), "untracked\n").unwrap();
+
+    tree.reset_to(&checkpoint).unwrap();
+    assert_eq!(tree.head().unwrap(), checkpoint);
+    assert_eq!(
+        fs::read_to_string(repo.root().join("src/lib.rs")).unwrap(),
+        "pub fn kept() {}\n"
+    );
+    assert!(!repo.root().join("src/extra.rs").exists());
+    assert!(!repo.root().join("stray.txt").exists());
+    assert!(
+        repo.root().join("target/out").exists(),
+        "ignored output stays"
+    );
+
+    tree.clean_ignored().unwrap();
+    assert!(!repo.root().join("target").exists());
+    assert!(repo.root().join("src/lib.rs").exists());
+}
+
+#[test]
+fn clean_ignored_removes_a_nested_repository_inside_an_ignored_directory() {
+    let repo = Repo::new();
+    let nested = repo.root().join("target/sub");
+    fs::create_dir_all(&nested).unwrap();
+    git(&nested, &["init", "-q"]);
+    fs::write(nested.join("f"), "x\n").unwrap();
+    repo.tree().clean_ignored().unwrap();
+    assert!(!repo.root().join("target").exists());
+}
+
+#[test]
+fn revisions_must_be_full_commit_ids() {
+    let repo = Repo::new();
+    let tree = repo.tree();
+    for rev in ["HEAD", "--all", "main", &repo.base[..12]] {
+        assert!(tree.reset_to(rev).is_err(), "{rev}");
+        assert!(tree.diff_stat(rev, &repo.base).is_err(), "{rev}");
+    }
+}
+
+#[test]
+fn diff_stat_and_added_lines_between_commits() {
+    let repo = Repo::new();
+    let tree = repo.tree();
+    fs::write(
+        repo.root().join("src/lib.rs"),
+        "pub fn base() {}\npub fn evidence_symbol() {}\n++ not a header\n",
+    )
+    .unwrap();
+    fs::write(repo.root().join("docs/a.md"), "").unwrap();
+    fs::write(repo.root().join("blob.bin"), [0u8, 1, 2, 0, 255]).unwrap();
+    let head = tree.commit_all(&identity(), "work").unwrap();
+
+    let mut stats = tree.diff_stat(&repo.base, &head).unwrap();
+    stats.sort_by(|a, b| a.path.cmp(&b.path));
+    let got: Vec<(String, u64)> = stats
+        .iter()
+        .map(|s| (s.path.as_str().to_owned(), s.lines))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("blob.bin".to_owned(), 1),
+            ("docs/a.md".to_owned(), 1),
+            ("src/lib.rs".to_owned(), 2),
+        ]
+    );
+    let added = tree
+        .added_lines(&repo.base, &head, &RepoPath::parse("src/lib.rs").unwrap())
+        .unwrap();
+    assert_eq!(added, ["pub fn evidence_symbol() {}", "++ not a header"]);
+    let none = tree
+        .added_lines(&repo.base, &head, &RepoPath::parse("docs/a.md").unwrap())
+        .unwrap();
+    assert!(none.is_empty());
+}
