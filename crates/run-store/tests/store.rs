@@ -54,6 +54,7 @@ fn run_dir_is_0700_and_files_0600() {
     let run = store.create_run("job-1", "RUN-3", at(0)).expect("created");
     run.write_contract("contract").expect("contract");
     run.write_report(b"{}").expect("report");
+    run.write_baseline(b"{}").expect("baseline");
     run.write_gate_output("quick", b"ok").expect("gate output");
     run.append_event(&json!({"type": "text"})).expect("event");
     run.set_phase(Phase::Preparing, at(1)).expect("phase");
@@ -68,6 +69,7 @@ fn run_dir_is_0700_and_files_0600() {
     assert_eq!(
         names,
         [
+            "baseline.json",
             "contract.md",
             "events.jsonl",
             "gate-quick.log",
@@ -385,13 +387,14 @@ fn tokens_never_reach_any_file() {
     run.record_detector_hit("loop", &text, at(1)).expect("hit");
     run.write_contract(&text).expect("contract");
     run.write_report(text.as_bytes()).expect("report");
+    run.write_baseline(text.as_bytes()).expect("baseline");
     let mut gate = b"\xff\xfe non-utf8 ".to_vec();
     gate.extend_from_slice(text.as_bytes());
     run.write_gate_output("full", &gate).expect("gate");
     run.set_phase(Phase::Preparing, at(2)).expect("phase");
 
     let files = files_under(run.dir());
-    assert_eq!(files.len(), 5);
+    assert_eq!(files.len(), 6);
     for file in &files {
         let bytes = std::fs::read(file).expect("read");
         for token in &all {

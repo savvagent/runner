@@ -16,6 +16,7 @@ pub(crate) const EVENTS_FILE: &str = "events.jsonl";
 const CONTRACT_FILE: &str = "contract.md";
 const REPORT_FILE: &str = "report.json";
 const TRANSCRIPT_FILE: &str = "transcript.jsonl";
+const BASELINE_FILE: &str = "baseline.json";
 
 /// Where and what kind of JSON error, without serde_json's message: that can quote the stored
 /// value (an unknown phase name, say), which is untrusted text that would reach a terminal.
@@ -206,6 +207,11 @@ impl Run {
     /// Writes `report.json`, as the agent left it.
     pub fn write_report(&self, bytes: &[u8]) -> Result<(), StoreError> {
         self.write_file(REPORT_FILE, bytes)
+    }
+
+    /// Writes `baseline.json`: the quick gate's results on the base commit (design §6.3).
+    pub fn write_baseline(&self, bytes: &[u8]) -> Result<(), StoreError> {
+        self.write_file(BASELINE_FILE, bytes)
     }
 
     /// Writes a gate's output to `gate-<name>.log`. `name` is 1 to 64 of `[a-z0-9_-]`.
