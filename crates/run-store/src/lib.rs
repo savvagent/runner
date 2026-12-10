@@ -110,8 +110,11 @@ impl RunStore {
 
     /// Registers a secret (a claim, lease or agent token, an API key) that must never be written
     /// to any run file. Applies to every run of this store, including ones already opened.
-    pub fn register_secret(&self, secret: &str) {
-        self.redactor.register(secret);
+    /// Returns false, registering nothing, for a secret shorter than 8 bytes: replacing every
+    /// short common string would shred the record, so such a value can't be protected this way.
+    #[must_use = "a false return means the secret is too short to be redacted"]
+    pub fn register_secret(&self, secret: &str) -> bool {
+        self.redactor.register(secret)
     }
 
     /// Creates `runs/<job>/` (0700) with its first `summary.json` (phase `claimed` at `at`).
@@ -129,7 +132,12 @@ impl RunStore {
             return Err(StoreError::AlreadyExists(job.to_owned()));
         }
         let run = Run::new(job, dir, Arc::clone(&self.redactor));
-        run.init(issue, at)?;
+        if let Err(err) = run.init(issue, at) {
+            // Don't leave a run without a summary behind: a retry would get AlreadyExists.
+            // Best effort; the init error is the one worth reporting.
+            let _ = std::fs::remove_dir_all(run.dir());
+            return Err(err);
+        }
         Ok(run)
     }
 

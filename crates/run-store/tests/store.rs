@@ -371,11 +371,11 @@ fn tokens_never_reach_any_file() {
         "gho_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
         "github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz",
     ];
-    store.register_secret(claim);
-    store.register_secret(api_key);
+    assert!(store.register_secret(claim));
+    assert!(store.register_secret(api_key));
     let run = store.create_run("job-1", "RUN-3", at(0)).expect("created");
     // Registered after the run was opened: still applies to it.
-    store.register_secret(late);
+    assert!(store.register_secret(late));
 
     let mut all = vec![claim, api_key, late];
     all.extend(shapes);
@@ -486,4 +486,20 @@ fn reads_change_nothing() {
     assert_eq!(mode(run.dir()), 0o755);
     assert_eq!(mode(&summary), 0o644);
     assert_eq!(std::fs::read(&summary).expect("read"), before);
+}
+
+#[test]
+fn a_corrupt_summary_does_not_echo_its_contents() {
+    let (_tmp, store) = store();
+    let run = store.create_run("job-1", "RUN-3", at(0)).expect("created");
+    let mut summary = summary_json(run.dir());
+    summary["current"] = json!({"phase": "\u{1b}]0;pwned\u{7}"});
+    std::fs::write(
+        run.dir().join("summary.json"),
+        serde_json::to_vec(&summary).expect("serializes"),
+    )
+    .expect("write");
+    let message = run.summary().expect_err("corrupt").to_string();
+    assert!(message.contains("unexpected contents at line"), "{message}");
+    assert!(!message.contains("pwned"), "{message}");
 }

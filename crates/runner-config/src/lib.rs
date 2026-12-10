@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Read as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -250,11 +251,48 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 impl RunnerConfig {
-    /// Reads and validates a `runner.toml` file, refusing one over [`MAX_CONFIG_BYTES`].
+    /// Reads and validates `<repo>/.savvagent/runner.toml`. The repo is untrusted, so a
+    /// `.savvagent` that is a symlink is refused (it could point the runner at its own files),
+    /// as is a `runner.toml` that is one (see [`RunnerConfig::load`]).
+    pub fn load_from_repo(repo: &Path) -> Result<Self, ConfigError> {
+        let dir = repo.join(".savvagent");
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(ConfigError::whole_file(format!(
+                    "{} is not a directory",
+                    dir.display()
+                )));
+            }
+            Err(err) => {
+                return Err(ConfigError::whole_file(format!(
+                    "cannot open {}: {err}",
+                    dir.display()
+                )));
+            }
+        }
+        Self::load(&dir.join("runner.toml"))
+    }
+
+    /// Reads and validates a `runner.toml` file. Only a regular file is read: a symlink is
+    /// refused (`O_NOFOLLOW`), so the file can't stand in for one the runner can read and the
+    /// repo can't, and a FIFO or device is refused without blocking (`O_NONBLOCK`, then a
+    /// regular-file check on the open file). Over [`MAX_CONFIG_BYTES`] is refused too.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let file = std::fs::File::open(path).map_err(|err| {
-            ConfigError::whole_file(format!("cannot open {}: {err}", path.display()))
-        })?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|err| {
+                ConfigError::whole_file(format!("cannot open {}: {err}", path.display()))
+            })?;
+        let is_file = file.metadata().map(|m| m.is_file()).unwrap_or(false);
+        if !is_file {
+            return Err(ConfigError::whole_file(format!(
+                "{} is not a regular file",
+                path.display()
+            )));
+        }
         let mut bytes = Vec::new();
         file.take(MAX_CONFIG_BYTES + 1)
             .read_to_end(&mut bytes)
@@ -293,7 +331,7 @@ impl RunnerConfig {
         non_empty("gate.quick", &gate.quick)?;
         non_empty("gate.full", &gate.full)?;
         if let Some(junit) = &gate.junit {
-            non_empty("gate.junit", junit)?;
+            relative_path("gate.junit", junit)?;
         }
         minutes("gate.quick_timeout_minutes", gate.quick_timeout_minutes)?;
         minutes("gate.full_timeout_minutes", gate.full_timeout_minutes)?;
@@ -338,13 +376,14 @@ impl RunnerConfig {
             non_empty(&key, command)?;
         }
 
-        if let Some(usd) = self.budget.per_job_usd
-            && !(usd.is_finite() && usd > 0.0)
-        {
-            return Err(ConfigError::at(
-                "budget.per_job_usd",
-                format!("must be a positive number of dollars, got {usd}"),
-            ));
+        // No let-chain here: the workspace's rust-version is 1.85.
+        if let Some(usd) = self.budget.per_job_usd {
+            if !(usd.is_finite() && usd > 0.0) {
+                return Err(ConfigError::at(
+                    "budget.per_job_usd",
+                    format!("must be a positive number of dollars, got {usd}"),
+                ));
+            }
         }
         in_range(
             "budget.retry_context_bytes",
@@ -447,10 +486,58 @@ fn validate_branch_format(format: &str) -> Result<(), ConfigError> {
     if rest.contains('}') {
         return Err(ConfigError::at(KEY, "unmatched `}`"));
     }
+    // The literal text becomes part of a git ref and a command argument: keep it to ref-safe
+    // characters, with no leading `-` (an option to git) and no `..` (invalid in a ref).
+    let literal: String = {
+        let mut out = String::new();
+        let mut inside = false;
+        for c in format.chars() {
+            match c {
+                '{' => inside = true,
+                '}' => inside = false,
+                c if !inside => out.push(c),
+                _ => {}
+            }
+        }
+        out
+    };
+    if !literal
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
+    {
+        return Err(ConfigError::at(
+            KEY,
+            "outside placeholders, only letters, digits, `/`, `.`, `_` and `-` are allowed",
+        ));
+    }
+    if format.starts_with('-') || format.starts_with('/') || format.contains("..") {
+        return Err(ConfigError::at(
+            KEY,
+            "must not start with `-` or `/` or contain `..`",
+        ));
+    }
     if !has_issue {
         return Err(ConfigError::at(KEY, "must contain `{issue}`"));
     }
     Ok(())
+}
+
+/// A path relative to the repo root that can't leave it: not absolute, no `..` component.
+fn relative_path(key: &str, value: &str) -> Result<(), ConfigError> {
+    non_empty(key, value)?;
+    let path = Path::new(value);
+    let escapes = path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+    if escapes {
+        Err(ConfigError::at(
+            key,
+            "must be a path inside the repository (relative, with no `..`)",
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 fn non_empty(key: &str, value: &str) -> Result<(), ConfigError> {

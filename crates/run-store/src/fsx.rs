@@ -88,6 +88,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> 
             .write(true)
             .create_new(true)
             .mode(FILE_MODE)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp)
             .map_err(io_error(&tmp))?;
         tighten(&file, &tmp)?;
@@ -109,8 +110,16 @@ pub(crate) fn append(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
         .append(true)
         .create(true)
         .mode(FILE_MODE)
+        // Closes the gap between the check above and this open: a symlink put there since is
+        // refused by the kernel (ELOOP) rather than followed.
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
-        .map_err(io_error(path))?;
+        .map_err(|err| match err.raw_os_error() {
+            Some(libc::ELOOP) => StoreError::NotRegularFile {
+                path: path.to_owned(),
+            },
+            _ => io_error(path)(err),
+        })?;
     tighten(&file, path)?;
     file.write_all(bytes).map_err(io_error(path))
 }

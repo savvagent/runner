@@ -253,3 +253,24 @@ fn reading_the_fixtures_changes_nothing() {
     let after = std::fs::read(fixture_runs().join("job-101/summary.json")).expect("fixture");
     assert_eq!(before, after);
 }
+
+#[test]
+fn show_error_on_a_hostile_summary_is_terminal_safe() {
+    let data = tempfile::tempdir().expect("temp dir");
+    let runs = data.path().join("runs");
+    copy_dir(&fixture_runs(), &runs);
+    std::fs::write(
+        runs.join("job-103/summary.json"),
+        "{\"schema\":1,\"current\":{\"phase\":\"\\u001b]0;pwned\\u0007\"}}",
+    )
+    .expect("write");
+    let output = run(&[
+        "--runs-dir",
+        runs.to_str().expect("UTF-8"),
+        "show",
+        "job-103",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!output.stderr.contains(&0x1b), "{}", stderr(&output));
+    assert!(!stderr(&output).contains("pwned"), "{}", stderr(&output));
+}

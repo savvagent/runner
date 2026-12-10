@@ -19,6 +19,18 @@ const REPORT_FILE: &str = "report.json";
 /// One job's run directory, `runs/<job>/`. Every write goes through the store's redactor and
 /// lands in a 0600 file. A run has one writer (the slot running the job); `summary.json` is
 /// replaced atomically, so concurrent readers such as `status` always see a whole file.
+/// Where and what kind of JSON error, without serde_json's message: that can quote the stored
+/// value (an unknown phase name, say), which is untrusted text that would reach a terminal.
+fn json_error_reason(err: &serde_json::Error) -> String {
+    let kind = match err.classify() {
+        serde_json::error::Category::Io => "I/O error",
+        serde_json::error::Category::Syntax => "invalid JSON",
+        serde_json::error::Category::Data => "unexpected contents",
+        serde_json::error::Category::Eof => "truncated JSON",
+    };
+    format!("{kind} at line {} column {}", err.line(), err.column())
+}
+
 #[derive(Debug, Clone)]
 pub struct Run {
     job: String,
@@ -67,13 +79,10 @@ impl Run {
     /// Reads `summary.json`.
     pub fn summary(&self) -> Result<Summary, StoreError> {
         let path = self.dir.join(SUMMARY_FILE);
-        let bytes = std::fs::read(&path).map_err(|err| StoreError::Corrupt {
-            path: path.clone(),
-            reason: err.to_string(),
-        })?;
+        let bytes = std::fs::read(&path).map_err(io_error(&path))?;
         serde_json::from_slice(&bytes).map_err(|err| StoreError::Corrupt {
             path,
-            reason: err.to_string(),
+            reason: json_error_reason(&err),
         })
     }
 

@@ -27,6 +27,15 @@ impl fmt::Display for CommandError {
     }
 }
 
+impl std::error::Error for CommandError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Store(err) => Some(err),
+            Self::Io(err) => Some(err),
+        }
+    }
+}
+
 impl From<StoreError> for CommandError {
     fn from(err: StoreError) -> Self {
         Self::Store(err)
@@ -117,12 +126,40 @@ pub fn show(
     Ok(())
 }
 
-/// `logs <job>`: `events.jsonl` exactly as stored.
-pub fn logs(store: &RunStore, job: &str, out: &mut impl Write) -> Result<(), CommandError> {
+/// `logs <job>`: `events.jsonl` exactly as stored, or, when `to_terminal`, with the characters
+/// a terminal would act on escaped. serde_json escapes C0 controls, but not DEL, C1 controls
+/// (U+009B is a CSI) or bidi overrides, and event text comes from the agent.
+pub fn logs(
+    store: &RunStore,
+    job: &str,
+    to_terminal: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
     let events = store.run(job)?.events()?;
-    out.write_all(&events)?;
+    if to_terminal {
+        out.write_all(terminal_safe(&String::from_utf8_lossy(&events)).as_bytes())?;
+    } else {
+        out.write_all(&events)?;
+    }
     out.flush()?;
     Ok(())
+}
+
+/// `text` with control characters other than newline, and bidi controls, escaped.
+fn terminal_safe(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if (c.is_control() && c != '\n') || is_bidi_control(c) {
+                c.escape_unicode().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// How long the run took (ended) or has taken so far (in flight). Never negative.
@@ -156,11 +193,11 @@ fn timestamp(at: OffsetDateTime) -> String {
     at.format(&Rfc3339).unwrap_or_else(|_| at.to_string())
 }
 
-/// `text` with control characters (terminal escapes, newlines) escaped.
+/// `text` with control characters (terminal escapes, newlines) and bidi controls escaped.
 pub fn printable(text: &str) -> String {
     text.chars()
         .map(|c| {
-            if c.is_control() {
+            if c.is_control() || is_bidi_control(c) {
                 c.escape_default().to_string()
             } else {
                 c.to_string()
@@ -242,7 +279,28 @@ mod tests {
     }
 
     #[test]
+    fn terminal_logs_escape_c1_and_bidi_but_keep_newlines() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let store = RunStore::open(tmp.path().join("runs"));
+        let run = store
+            .create_run("job-5", "RUN-9", datetime!(2026-12-10 09:00:00 UTC))
+            .expect("run");
+        run.append_event(&serde_json::json!({"t": "a\u{9b}2Jb\u{202e}c\u{7f}"}))
+            .expect("event");
+        let mut raw = Vec::new();
+        logs(&store, "job-5", false, &mut raw).expect("logs");
+        assert_eq!(raw, run.events().expect("events"));
+        let mut safe = Vec::new();
+        logs(&store, "job-5", true, &mut safe).expect("logs");
+        assert_eq!(
+            String::from_utf8(safe).expect("utf-8"),
+            "{\"t\":\"a\\u{9b}2Jb\\u{202e}c\\u{7f}\"}\n"
+        );
+    }
+
+    #[test]
     fn control_characters_are_escaped() {
+        assert_eq!(printable("a\u{202e}b"), "a\\u{202e}b");
         assert_eq!(printable("a\u{1b}[2Jb\nc"), "a\\u{1b}[2Jb\\nc");
         assert_eq!(printable("plain é"), "plain é");
     }

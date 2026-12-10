@@ -34,7 +34,45 @@ fn alnum_underscore(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+fn upper_alnum(b: u8) -> bool {
+    b.is_ascii_uppercase() || b.is_ascii_digit()
+}
+
 const SHAPES: &[Shape] = &[
+    // OpenAI-style keys (`sk-proj-...`, `sk-...`); `sk-ant-` is matched by the same rule.
+    Shape {
+        prefix: b"sk-",
+        min_tail: 20,
+        tail: token_byte,
+    },
+    // AWS access key ids.
+    Shape {
+        prefix: b"AKIA",
+        min_tail: 16,
+        tail: upper_alnum,
+    },
+    // Slack tokens.
+    Shape {
+        prefix: b"xoxb-",
+        min_tail: 10,
+        tail: token_byte,
+    },
+    Shape {
+        prefix: b"xoxp-",
+        min_tail: 10,
+        tail: token_byte,
+    },
+    Shape {
+        prefix: b"xoxa-",
+        min_tail: 10,
+        tail: token_byte,
+    },
+    // GitLab personal access tokens.
+    Shape {
+        prefix: b"glpat-",
+        min_tail: 20,
+        tail: token_byte,
+    },
     // Anthropic API keys.
     Shape {
         prefix: b"sk-ant-",
@@ -81,18 +119,27 @@ pub struct Redactor {
 }
 
 impl Redactor {
-    /// Adds an exact secret. Shorter than 8 bytes is ignored (see `MIN_SECRET_LEN`).
-    pub fn register(&self, secret: &str) {
+    /// Adds an exact secret. Returns false, registering nothing, for one shorter than 8 bytes
+    /// (see `MIN_SECRET_LEN`). The secret's JSON-escaped form is registered too, because
+    /// `events.jsonl` and `summary.json` are redacted after serialization, where a `"` or `\`
+    /// in the secret has already been escaped.
+    pub fn register(&self, secret: &str) -> bool {
         if secret.len() < MIN_SECRET_LEN {
-            return;
+            return false;
         }
+        let escaped = serde_json::to_string(secret)
+            .ok()
+            .and_then(|quoted| Some(quoted.get(1..quoted.len().checked_sub(1)?)?.to_owned()));
         // A poisoned lock only means another thread panicked mid-push; the list is still usable.
         let mut secrets = self.secrets.write().unwrap_or_else(|e| e.into_inner());
-        if !secrets.iter().any(|s| s == secret.as_bytes()) {
-            secrets.push(secret.as_bytes().to_vec());
-            // Longest first, so a secret containing another is replaced whole.
-            secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        for form in std::iter::once(secret.to_owned()).chain(escaped) {
+            if !secrets.iter().any(|s| s == form.as_bytes()) {
+                secrets.push(form.into_bytes());
+            }
         }
+        // Longest first, so a secret containing another is replaced whole.
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        true
     }
 
     /// Returns `input` with every registered secret and token shape replaced.
@@ -208,9 +255,9 @@ mod tests {
     #[test]
     fn registered_secrets_are_redacted_and_short_ones_ignored() {
         let r = Redactor::default();
-        r.register("hunter2");
-        r.register("correct-horse-battery");
-        r.register("correct-horse-battery-staple");
+        assert!(!r.register("hunter2"));
+        assert!(r.register("correct-horse-battery"));
+        assert!(r.register("correct-horse-battery-staple"));
         assert_eq!(
             redact(
                 &r,
@@ -218,6 +265,31 @@ mod tests {
             ),
             "hunter2 [REDACTED] [REDACTED]"
         );
+    }
+
+    #[test]
+    fn json_escaped_secrets_are_redacted() {
+        let r = Redactor::default();
+        assert!(r.register("pa\"ss\\word-123"));
+        let line = serde_json::to_vec(&serde_json::json!({"t": "x pa\"ss\\word-123 y"}))
+            .expect("serializes");
+        assert_eq!(
+            String::from_utf8(r.redact(&line)).expect("utf-8"),
+            "{\"t\":\"x [REDACTED] y\"}"
+        );
+    }
+
+    #[test]
+    fn more_shapes_are_redacted() {
+        let r = Redactor::default();
+        for token in [
+            "sk-proj-AbCdEfGhIjKlMnOpQrStUv",
+            "AKIAABCDEFGHIJKLMNOP",
+            "xoxb-1234567890-abcdef",
+            "glpat-AbCdEfGhIjKlMnOpQrSt",
+        ] {
+            assert_eq!(redact(&r, &format!("x {token} y")), "x [REDACTED] y");
+        }
     }
 
     #[test]

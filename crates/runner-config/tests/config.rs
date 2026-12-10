@@ -361,3 +361,76 @@ fn unknown_key_message_in_full() {
         "handoff.merg: unknown key (expected `merge` or `after_merge`)"
     );
 }
+
+#[test]
+fn junit_must_stay_inside_the_repo() {
+    for junit in ["/etc/x.xml", "../x.xml", "target/../../x.xml"] {
+        let text = format!("[gate]\nquick = \"q\"\nfull = \"f\"\njunit = \"{junit}\"\n");
+        assert_names_key(&parse(&text).expect_err("rejected"), "gate.junit");
+    }
+    let text = "[gate]\nquick = \"q\"\nfull = \"f\"\njunit = \"target/junit.xml\"\n";
+    parse(text).expect("a relative path is fine");
+}
+
+#[test]
+fn branch_format_literal_text_is_ref_safe() {
+    for format in [
+        "-{issue}",
+        "/{issue}",
+        "a..b/{issue}",
+        "feat {issue}",
+        "x~{issue}",
+        "x:{issue}",
+    ] {
+        let message =
+            parse(&format!("branch_format = \"{format}\"\n{MINIMAL}")).expect_err("rejected");
+        assert_names_key(&message, "branch_format");
+    }
+    parse(&format!(
+        "branch_format = \"agents/{{type}}_{{issue}}.{{slug}}\"\n{MINIMAL}"
+    ))
+    .expect("ref-safe literal text is fine");
+}
+
+#[test]
+fn load_refuses_a_symlink() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let secret = dir.path().join("secret");
+    std::fs::write(&secret, "token = \"sav_clm_secretsecretsecret\"\n").expect("write");
+    let link = dir.path().join("runner.toml");
+    std::os::unix::fs::symlink(&secret, &link).expect("symlink");
+    let message = RunnerConfig::load(&link).expect_err("refused").to_string();
+    assert!(!message.contains("sav_clm_"), "{message}");
+}
+
+#[test]
+fn load_refuses_a_fifo_without_blocking() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let fifo = dir.path().join("runner.toml");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo runs");
+    assert!(status.success(), "mkfifo");
+    let message = RunnerConfig::load(&fifo).expect_err("refused").to_string();
+    assert!(message.contains("not a regular file"), "{message}");
+}
+
+#[test]
+fn load_from_repo_reads_dot_savvagent_and_refuses_a_symlinked_dir() {
+    let repo = tempfile::tempdir().expect("temp dir");
+    std::fs::create_dir(repo.path().join(".savvagent")).expect("mkdir");
+    std::fs::write(repo.path().join(".savvagent/runner.toml"), MINIMAL).expect("write");
+    let config = RunnerConfig::load_from_repo(repo.path()).expect("loads");
+    assert_eq!(config.gate.quick, "q");
+
+    let other = tempfile::tempdir().expect("temp dir");
+    std::fs::create_dir(other.path().join("real")).expect("mkdir");
+    std::fs::write(other.path().join("real/runner.toml"), MINIMAL).expect("write");
+    std::os::unix::fs::symlink(other.path().join("real"), other.path().join(".savvagent"))
+        .expect("symlink");
+    let message = RunnerConfig::load_from_repo(other.path())
+        .expect_err("refused")
+        .to_string();
+    assert!(message.contains("not a directory"), "{message}");
+}

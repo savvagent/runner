@@ -318,6 +318,7 @@ dependencies = [
 name = "savvagent-run-store"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -331,6 +332,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "savvagent-run-store",
+ "serde_json",
  "tempfile",
  "time",
 ]
@@ -340,6 +342,7 @@ name = "savvagent-runner-config"
 version = "0.1.0"
 dependencies = [
  "globset",
+ "libc",
  "serde",
  "serde_path_to_error",
  "tempfile",

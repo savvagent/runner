@@ -5,7 +5,7 @@
 
 mod commands;
 
-use std::io::{self, Write as _};
+use std::io::{self, IsTerminal as _, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -61,7 +61,11 @@ fn main() -> ExitCode {
         // `savvagent-runner logs <job> | head` closing the pipe early is not an error.
         Err(CommandError::Io(err)) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("savvagent-runner: {err}");
+            // An error can carry text from the store (a path, a reason): escape it like output.
+            eprintln!(
+                "savvagent-runner: {}",
+                commands::printable(&err.to_string())
+            );
             ExitCode::FAILURE
         }
     }
@@ -74,11 +78,12 @@ fn run(runs_dir: Option<PathBuf>, command: Command) -> Result<(), CommandError> 
     };
     let store = RunStore::open(root);
     let now = OffsetDateTime::now_utc();
+    let to_terminal = io::stdout().is_terminal();
     let mut out = io::stdout().lock();
     match command {
         Command::Status => commands::status(&store, now, &mut out)?,
         Command::Show { job } => commands::show(&store, &job, now, &mut out)?,
-        Command::Logs { job } => commands::logs(&store, &job, &mut out)?,
+        Command::Logs { job } => commands::logs(&store, &job, to_terminal, &mut out)?,
     }
     out.flush()?;
     Ok(())

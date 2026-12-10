@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+libc.workspace = true
 globset.workspace = true
 serde.workspace = true
 serde_path_to_error.workspace = true
