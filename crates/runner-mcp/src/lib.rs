@@ -20,6 +20,10 @@
 
 pub mod auth;
 pub mod backoff;
+pub mod client;
 pub mod secret;
+pub mod transport;
 
+pub use client::{McpClient, McpError};
 pub use secret::Secret;
+pub use transport::{HttpTransport, Transport, TransportError};
