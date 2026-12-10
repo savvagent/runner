@@ -13,17 +13,20 @@ Savvagent only over the public MCP endpoint.
 - `crates/run-store/`: `savvagent-run-store`, the private per-job run record (0700/0600, phase
   timeline in `summary.json`, every write redacted of tokens).
 - `crates/runner-prepare/`: `savvagent-runner-prepare`, a job's worktree, bootstrap and baseline
-  gate run, JUnit parsing and blame (design §6.3).
+  gate run, JUnit parsing and blame (design §6.3), and `scan_push`, the pre-push secret scan
+  over every object a push would send.
 - `crates/savvagent-sandbox/`: the sandbox `Executor` every repo-code command runs through (slot
-  uid, namespaces, egress allowlist), and its `savvagent-sandbox-helper` binary. The README's
-  "Sandbox" section covers the design and the host setup its tests need.
+  uid, namespaces, egress allowlist, runner-side loopback services), and its
+  `savvagent-sandbox-helper` binary. The README's "Sandbox" section covers the design and the
+  host setup its tests need.
 - `crates/runner-mcp/`: `savvagent-runner-mcp`, the runner's side of the Savvagent protocol: the
   MCP client and HTTP transport, typed Tower and Tracker calls, the dispatcher, the claim keeper
   (renewals every 10 minutes), the 0600 claims state file and restart recovery. Its `testkit`
   feature is the fake Tower server the tests use.
 - `crates/runner-agent/`: `savvagent-runner-agent`, the agent boundary: `contract.md` rendering,
   the `AgentAdapter`/`AgentRun`/`AgentEvent` interfaces and the Claude Code print-mode adapter
-  (pinned `claude` version range, recorded stream fixtures under `tests/fixtures/`).
+  (pinned `claude` version range, recorded stream fixtures under `tests/fixtures/`), and
+  `model_proxy`, the per-run loopback endpoint that adds the model API key outside the sandbox.
 - `crates/runner-supervisor/`: `savvagent-runner-supervisor`, the supervisor: records every agent
   event to `events.jsonl` and acts on the stall, loop, scope and budget detectors, counting retries
   and resumes separately; scope reverts walk the worktree without following symlinks.
@@ -129,9 +132,9 @@ Hand these to the repo owner with the exact command or statement; never perform 
 
 ### Invariants
 - Tokens (claim, lease, agent, API keys) never appear in argv, logs, or files the slot user can
-  read. The one exception, by design (runner spec §6.4): the model API key the agent itself
-  needs is set in the agent's sandbox environment, so the slot can read it there. It is never in
-  argv or logs (the transcript is redacted), and it must be a dedicated, spend-capped key.
+  read. The model API key stays in the runner: the agent's sandbox gets a per-run token that only
+  the runner's loopback model endpoint for that run accepts, and the endpoint adds the key on the
+  runner side.
 - No dependency on any savvagent-services crate: the runner talks to Savvagent only over the
   public MCP endpoint.
 - The agent never sees Tower or Tracker tools; the runner owns the protocol.

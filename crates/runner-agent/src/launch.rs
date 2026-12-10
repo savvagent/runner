@@ -9,10 +9,12 @@
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use savvagent_sandbox::{
-    EgressAllowlist, EnvPolicy, ExecRequest, ExecStatus, Executor, Result, SandboxedChild,
+    EgressAllowlist, EnvPolicy, ExecRequest, ExecStatus, Executor, LoopbackService, Result,
+    SandboxedChild,
 };
 
 /// One process an adapter wants started.
@@ -32,6 +34,9 @@ pub struct LaunchSpec {
     pub egress: Vec<String>,
     /// Directories to make visible at the same path (the agent's install, say).
     pub expose: Vec<PathBuf>,
+    /// Runner-side services the process reaches on these loopback ports (the model endpoint,
+    /// say); see [`LoopbackService`].
+    pub services: Vec<(u16, Arc<dyn LoopbackService>)>,
 }
 
 impl std::fmt::Debug for LaunchSpec {
@@ -49,6 +54,10 @@ impl std::fmt::Debug for LaunchSpec {
             .field("env", &env)
             .field("egress", &self.egress)
             .field("expose", &self.expose)
+            .field(
+                "service_ports",
+                &self.services.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -93,6 +102,9 @@ impl Launcher for Executor {
             .egress(egress);
         for dir in &spec.expose {
             req = req.expose(dir.clone());
+        }
+        for (port, service) in &spec.services {
+            req = req.service(*port, Arc::clone(service));
         }
         Ok(Box::new(Executor::spawn(self, &req)?))
     }

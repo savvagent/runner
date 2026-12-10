@@ -7,15 +7,17 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::egress::EgressAllowlist;
-use crate::env::{EnvPolicy, build_env, encode_block, process_env};
+use crate::env::{EnvPolicy, NO_PROXY_VALUE, build_env, encode_block, process_env};
 use crate::error::{Error, Result};
 use crate::helper::{HELPER_FAILED, TRUSTED_PATH};
 use crate::limits::ResourceLimits;
 use crate::proxy::EgressProxy;
+use crate::service::LoopbackService;
 use crate::subid::{SlotIds, SubordinateIds};
 
 /// The loopback port the egress bridge listens on inside the sandbox's own network namespace.
@@ -95,6 +97,7 @@ pub struct ExecRequest {
     expose: Vec<PathBuf>,
     stdin: Option<Vec<u8>>,
     parent_env: Option<HashMap<String, OsString>>,
+    services: Vec<(u16, Arc<dyn LoopbackService>)>,
 }
 
 impl ExecRequest {
@@ -111,6 +114,7 @@ impl ExecRequest {
             expose: Vec::new(),
             stdin: None,
             parent_env: None,
+            services: Vec::new(),
         }
     }
 
@@ -147,6 +151,14 @@ impl ExecRequest {
         self
     }
 
+    /// Serve `127.0.0.1:<port>` inside the sandbox with `service`, which runs in the runner: each
+    /// connection the command opens there is handed to [`LoopbackService::serve`]. The port must
+    /// not be 0 or [`PROXY_PORT`], and each port may be named once.
+    pub fn service(mut self, port: u16, service: Arc<dyn LoopbackService>) -> Self {
+        self.services.push((port, service));
+        self
+    }
+
     /// Resolve [`EnvPolicy::inherit`] names from this map instead of the runner's process
     /// environment.
     pub fn parent_env(mut self, vars: HashMap<String, OsString>) -> Self {
@@ -166,6 +178,10 @@ impl std::fmt::Debug for ExecRequest {
             .field("egress", &self.egress)
             .field("expose", &self.expose)
             .field("stdin_bytes", &self.stdin.as_ref().map(Vec::len))
+            .field(
+                "service_ports",
+                &self.services.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+            )
             .field(
                 "parent_env_vars",
                 &self.parent_env.as_ref().map(HashMap::len),
@@ -425,8 +441,16 @@ impl Executor {
         if req.program.is_empty() {
             return Err(Error::Invalid("empty program".into()));
         }
+        for (i, (port, _)) in req.services.iter().enumerate() {
+            if *port == 0 || *port == PROXY_PORT || req.services[..i].iter().any(|(p, _)| p == port)
+            {
+                return Err(Error::Invalid(format!(
+                    "loopback service port {port} is 0, the egress proxy's or named twice"
+                )));
+            }
+        }
         let proxy_url = format!("http://127.0.0.1:{PROXY_PORT}");
-        let env = match &req.parent_env {
+        let mut env = match &req.parent_env {
             Some(vars) => build_env(
                 &req.env,
                 |n| vars.get(n).cloned(),
@@ -435,11 +459,17 @@ impl Executor {
             )?,
             None => build_env(&req.env, process_env, &self.config.slot_home, &proxy_url)?,
         };
+        if !req.services.is_empty() {
+            for name in ["NO_PROXY", "no_proxy"] {
+                env.push((name.into(), NO_PROXY_VALUE.into()));
+            }
+        }
         let block = encode_block(&env)?;
         let deadline = Instant::now()
             .checked_add(req.timeout)
             .ok_or_else(|| Error::Invalid(format!("timeout {:?} is too large", req.timeout)))?;
-        let proxy = EgressProxy::start(&self.config.runtime_dir, req.egress.clone())?;
+        let proxy =
+            EgressProxy::start(&self.config.runtime_dir, req.egress.clone(), &req.services)?;
 
         let mut cmd = self.base_command();
         cmd.args([
@@ -459,6 +489,9 @@ impl Executor {
         cmd.args(self.config.limits.helper_args());
         cmd.arg("--socket-dir").arg(proxy.dir());
         cmd.args(["--port", &PROXY_PORT.to_string()]);
+        for (port, _) in &req.services {
+            cmd.args(["--service", &port.to_string()]);
+        }
         cmd.arg("--ip").arg(&self.ip);
         for p in &self.config.hide {
             cmd.arg("--hide").arg(p);

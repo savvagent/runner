@@ -17,6 +17,8 @@ const MIN_SECRET_LEN: usize = 8;
 
 /// A token shape: a literal prefix, then at least `min_tail` bytes allowed by `tail`.
 struct Shape {
+    /// What kind of token this is, for [`SecretKind::Shape`].
+    label: &'static str,
     prefix: &'static [u8],
     min_tail: usize,
     tail: fn(u8) -> bool,
@@ -42,8 +44,18 @@ fn upper_alnum(b: u8) -> bool {
 }
 
 const SHAPES: &[Shape] = &[
+    // Anthropic API keys. Ahead of `sk-`, which would match them too, so they get their own
+    // label (the redaction is the same either way).
+    Shape {
+        label: "anthropic-key",
+        prefix: b"sk-ant-",
+        min_tail: 16,
+        tail: token_byte,
+        boundary: false,
+    },
     // OpenAI-style keys (`sk-proj-...`, `sk-...`); `sk-ant-` is matched by the same rule.
     Shape {
+        label: "openai-key",
         prefix: b"sk-",
         min_tail: 20,
         tail: token_byte,
@@ -51,6 +63,7 @@ const SHAPES: &[Shape] = &[
     },
     // AWS access key ids.
     Shape {
+        label: "aws-access-key",
         prefix: b"AKIA",
         min_tail: 16,
         tail: upper_alnum,
@@ -58,18 +71,21 @@ const SHAPES: &[Shape] = &[
     },
     // Slack tokens.
     Shape {
+        label: "slack-token",
         prefix: b"xoxb-",
         min_tail: 10,
         tail: token_byte,
         boundary: false,
     },
     Shape {
+        label: "slack-token",
         prefix: b"xoxp-",
         min_tail: 10,
         tail: token_byte,
         boundary: false,
     },
     Shape {
+        label: "slack-token",
         prefix: b"xoxa-",
         min_tail: 10,
         tail: token_byte,
@@ -77,56 +93,66 @@ const SHAPES: &[Shape] = &[
     },
     // GitLab personal access tokens.
     Shape {
+        label: "gitlab-token",
         prefix: b"glpat-",
         min_tail: 20,
         tail: token_byte,
         boundary: false,
     },
-    // Anthropic API keys.
-    Shape {
-        prefix: b"sk-ant-",
-        min_tail: 16,
-        tail: token_byte,
-        boundary: false,
-    },
     // GitHub tokens.
     Shape {
+        label: "github-token",
         prefix: b"github_pat_",
         min_tail: 20,
         tail: alnum_underscore,
         boundary: false,
     },
     Shape {
+        label: "github-token",
         prefix: b"ghp_",
         min_tail: 20,
         tail: alnum,
         boundary: false,
     },
     Shape {
+        label: "github-token",
         prefix: b"gho_",
         min_tail: 20,
         tail: alnum,
         boundary: false,
     },
     Shape {
+        label: "github-token",
         prefix: b"ghs_",
         min_tail: 20,
         tail: alnum,
         boundary: false,
     },
     Shape {
+        label: "github-token",
         prefix: b"ghu_",
         min_tail: 20,
         tail: alnum,
         boundary: false,
     },
     Shape {
+        label: "github-token",
         prefix: b"ghr_",
         min_tail: 20,
         tail: alnum,
         boundary: false,
     },
 ];
+
+/// Which kind of secret [`Redactor::find`] found. It never carries the secret itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretKind {
+    /// A secret registered with [`Redactor::register`].
+    Registered,
+    /// A known token shape, by label: `anthropic-key`, `openai-key`, `github-token`,
+    /// `savvagent-token`, `aws-access-key`, `slack-token` or `gitlab-token`.
+    Shape(&'static str),
+}
 
 /// Replaces registered secrets and token shapes with [`REDACTED`].
 #[derive(Debug, Default)]
@@ -170,6 +196,25 @@ impl Redactor {
     }
 }
 
+impl Redactor {
+    /// The first secret `input` holds, by the same rules [`Redactor::redact`] replaces them:
+    /// registered secrets first, then token shapes. `None` when `redact` would change nothing.
+    pub fn find(&self, input: &[u8]) -> Option<SecretKind> {
+        let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+        if secrets
+            .iter()
+            .any(|s| input.windows(s.len()).any(|w| w == s.as_slice()))
+        {
+            return Some(SecretKind::Registered);
+        }
+        drop(secrets);
+        (0..input.len()).find_map(|i| {
+            let at_boundary = i == 0 || !token_byte(input[i - 1]);
+            shape_at(&input[i..], at_boundary).map(|(_, label)| SecretKind::Shape(label))
+        })
+    }
+}
+
 fn replace_all(haystack: &[u8], needle: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(haystack.len());
     let mut i = 0;
@@ -202,8 +247,13 @@ fn savvagent_token_len(bytes: &[u8]) -> Option<usize> {
 }
 
 fn shape_len(bytes: &[u8], at_boundary: bool) -> Option<usize> {
+    shape_at(bytes, at_boundary).map(|(len, _)| len)
+}
+
+/// The length and label of the token shape starting at `bytes`, if one does.
+fn shape_at(bytes: &[u8], at_boundary: bool) -> Option<(usize, &'static str)> {
     if let Some(len) = savvagent_token_len(bytes) {
-        return Some(len);
+        return Some((len, "savvagent-token"));
     }
     SHAPES.iter().find_map(|shape| {
         if shape.boundary && !at_boundary {
@@ -211,7 +261,7 @@ fn shape_len(bytes: &[u8], at_boundary: bool) -> Option<usize> {
         }
         let rest = bytes.strip_prefix(shape.prefix)?;
         let tail = rest.iter().take_while(|b| (shape.tail)(**b)).count();
-        (tail >= shape.min_tail).then_some(shape.prefix.len() + tail)
+        (tail >= shape.min_tail).then_some((shape.prefix.len() + tail, shape.label))
     })
 }
 
@@ -238,7 +288,34 @@ fn redact_shapes(input: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::Redactor;
+    use super::{Redactor, SecretKind};
+
+    #[test]
+    fn find_reports_registered_secrets_and_shapes() {
+        let r = Redactor::default();
+        assert!(r.register("my-registered-secret-value"));
+        assert_eq!(
+            r.find(b"x my-registered-secret-value y"),
+            Some(SecretKind::Registered)
+        );
+        for (text, label) in [
+            ("key sk-ant-api03-abcdefghijklmnopqrstu", "anthropic-key"),
+            ("key sk-proj-abcdefghijklmnopqrstuvwxyz", "openai-key"),
+            ("sav_clm_NhgnOICZyAAAAAAAAAAAAAAAAAAAA", "savvagent-token"),
+            ("token=ghp_abcdefghijklmnopqrstuvwxyz", "github-token"),
+            ("AKIAABCDEFGHIJKLMNOP", "aws-access-key"),
+        ] {
+            assert_eq!(
+                r.find(text.as_bytes()),
+                Some(SecretKind::Shape(label)),
+                "{text}"
+            );
+        }
+        assert_eq!(r.find(b"nothing secret here"), None);
+        // A boundary shape inside a word is not a token, as for `redact`.
+        assert_eq!(r.find(b"disk-usage-abcdefghijklmnopqrstuvwxyz"), None);
+        assert_eq!(r.find(b""), None);
+    }
 
     fn redact(r: &Redactor, s: &str) -> String {
         String::from_utf8(r.redact(s.as_bytes())).expect("utf-8 stays utf-8")

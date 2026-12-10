@@ -4,7 +4,8 @@
 //! operator exported. None of that may reach repo code, so the sandbox starts from an empty
 //! environment and adds only:
 //!
-//! - a fixed base (`PATH`, `HOME`, `LANG`, `TMPDIR` and the egress proxy variables),
+//! - a fixed base (`PATH`, `HOME`, `LANG`, `TMPDIR` and the egress proxy variables; the executor
+//!   adds `NO_PROXY` for loopback when the command has loopback services),
 //! - names the request explicitly `inherit`s from the runner's environment,
 //! - values the request explicitly `set`s.
 //!
@@ -37,6 +38,12 @@ pub(crate) const PROXY_VARS: &[&str] = &[
     "ALL_PROXY",
     "all_proxy",
 ];
+
+/// `NO_PROXY` and `no_proxy` for a command with loopback services: loopback is reached directly,
+/// not through the egress proxy (which would refuse it, or take it to the runner's host). Inside
+/// the sandbox, loopback holds only the bridges the sandbox itself runs. Set only then, so a
+/// command allowed to reach a host-loopback destination through the proxy still can.
+pub(crate) const NO_PROXY_VALUE: &str = "localhost,127.0.0.1,::1";
 
 /// Names the sandbox owns; a request may not set or inherit them.
 const RESERVED: &[&str] = &["HOME", "NO_PROXY", "no_proxy"];
@@ -294,6 +301,7 @@ mod tests {
             .find(|(n, _)| n == "HOME")
             .map(|(_, v)| v.clone());
         assert_eq!(home, Some(OsString::from("/slot/home")));
+        assert!(!names.contains(&"NO_PROXY") && !names.contains(&"no_proxy"));
     }
 
     #[test]

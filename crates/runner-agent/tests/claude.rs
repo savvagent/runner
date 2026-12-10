@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use savvagent_run_store::RunStore;
-use savvagent_runner_agent::claude::{ClaudeCodeAdapter, ClaudeConfig, stream};
+use savvagent_runner_agent::claude::{ClaudeCodeAdapter, ClaudeConfig, MODEL_PORT, stream};
 use savvagent_runner_agent::launch::{LaunchSpec, LaunchedProcess, Launcher};
 use savvagent_runner_agent::{
     AgentAdapter, AgentError, AgentEvent, AgentRun, ApiKey, ExecStatus, RunRequest,
@@ -153,6 +153,8 @@ enum Script {
     Replay(PathBuf),
     /// Print `line`, then exit with `code`.
     Print(String, i32),
+    /// Run a shell script with the spec's environment (as the sandbox would set it).
+    Shell(String),
     /// Sleep with stdout open.
     Hang,
     /// Sleep, and fail every `wait_timeout`.
@@ -282,6 +284,7 @@ impl Launcher for FakeLauncher {
                 .args(["-c", "printf '%s\\n' \"$1\"; exit \"$2\"", "sh"])
                 .arg(line)
                 .arg(code.to_string()),
+            Script::Shell(script) => cmd.args(["-c", &script]).env_clear().envs(spec.env.clone()),
             // `exec` so a kill reaches the sleeping process and closes stdout.
             Script::Hang | Script::FailWait => cmd.args(["-c", "exec sleep 30"]),
         };
@@ -454,8 +457,10 @@ fn argv_is_pinned_and_carries_no_job_text_or_key() {
     );
 }
 
+/// RUN-16: the real key never reaches the sandbox. The agent gets the run's token and the
+/// loopback model endpoint, which the spec carries as a service; the model API is not egress.
 #[test]
-fn key_config_dir_and_egress_go_to_the_sandbox_spec() {
+fn the_key_stays_out_of_the_sandbox_spec() {
     let s = setup();
     let launcher = FakeLauncher::new(&s.root(), [Script::Replay(fixture(RUN_FIXTURE))]);
     let run = s
@@ -469,17 +474,62 @@ fn key_config_dir_and_egress_go_to_the_sandbox_spec() {
         .iter()
         .map(|(k, v)| (k.clone(), v.to_string_lossy().into_owned()))
         .collect();
-    assert!(env.contains(&("ANTHROPIC_API_KEY".into(), KEY.into())));
+    for (name, value) in &env {
+        assert!(!value.contains(KEY), "{name} holds the key");
+    }
+    for arg in strings(&spec.args) {
+        assert!(!arg.contains(KEY), "an argument holds the key");
+    }
+    let token = token_of(&spec);
+    assert!(
+        token.starts_with("savvagent-run-") && token.len() > 64,
+        "{token}"
+    );
+    assert!(env.contains(&(
+        "ANTHROPIC_BASE_URL".into(),
+        format!("http://127.0.0.1:{MODEL_PORT}")
+    )));
     let home = s.root().join("home");
     assert!(env.contains(&("CLAUDE_CONFIG_DIR".into(), home.display().to_string())));
     assert!(env.contains(&("DISABLE_AUTOUPDATER".into(), "1".into())));
-    assert!(
-        !format!("{spec:?}").contains(KEY),
-        "Debug of the spec hides the key"
-    );
-    assert_eq!(spec.egress, ["api.anthropic.com:443", "index.crates.io"]);
+    let debug = format!("{spec:?}");
+    assert!(!debug.contains(KEY) && !debug.contains(&token), "{debug}");
+    assert_eq!(spec.egress, ["index.crates.io"]);
+    let ports: Vec<u16> = spec.services.iter().map(|(p, _)| *p).collect();
+    assert_eq!(ports, [MODEL_PORT]);
     assert_eq!(spec.cwd, s.root().join("wt"));
     assert_eq!(spec.expose, [s.root().join("versions")]);
+}
+
+/// The run's token, as the spec hands it to the agent.
+fn token_of(spec: &LaunchSpec) -> String {
+    spec.env
+        .iter()
+        .find(|(k, _)| k == "ANTHROPIC_API_KEY")
+        .map(|(_, v)| v.to_string_lossy().into_owned())
+        .expect("ANTHROPIC_API_KEY is set")
+}
+
+#[test]
+fn every_run_gets_its_own_token_and_resumes_keep_it() {
+    let s = setup();
+    let launcher = FakeLauncher::new(
+        &s.root(),
+        [
+            Script::Replay(fixture(RUN_FIXTURE)),
+            Script::Replay(fixture(RESUME_FIXTURE)),
+            Script::Replay(fixture(RUN_FIXTURE)),
+        ],
+    );
+    let adapter = s.adapter(Arc::clone(&launcher));
+    let mut run = adapter.start(s.request("c")).expect("start");
+    until_exit(run.as_ref());
+    run.resume("again").expect("resume");
+    until_exit(run.as_ref());
+    let other = adapter.start(s.request("c")).expect("start");
+    until_exit(other.as_ref());
+    assert_eq!(token_of(&launcher.spec(0)), token_of(&launcher.spec(1)));
+    assert_ne!(token_of(&launcher.spec(0)), token_of(&launcher.spec(2)));
 }
 
 #[test]
@@ -552,14 +602,17 @@ fn the_timeout_kills_a_silent_agent() {
 }
 
 #[test]
-fn the_transcript_gets_raw_lines_with_the_key_redacted() {
+fn the_transcript_gets_raw_lines_with_the_key_and_token_redacted() {
     let s = setup();
     let store = RunStore::open(s.root().join("runs"));
     let job = store
         .create_run("job-7", "RUN-7", OffsetDateTime::now_utc())
         .expect("run");
-    let line = format!(r#"{{"type":"user","note":"env shows ANTHROPIC_API_KEY={KEY}"}}"#);
-    let launcher = FakeLauncher::new(&s.root(), [Script::Print(line, 3)]);
+    // The key as if the agent had found it somewhere, and the token as it really sees it.
+    let script = format!(
+        r#"printf '{{"type":"user","note":"key {KEY} token %s"}}\n' "$ANTHROPIC_API_KEY"; exit 3"#
+    );
+    let launcher = FakeLauncher::new(&s.root(), [Script::Shell(script)]);
     let mut req = s.request("c");
     req.transcript = Some(job.clone());
     let run = s.adapter(Arc::clone(&launcher)).start(req).expect("start");
@@ -571,8 +624,9 @@ fn the_transcript_gets_raw_lines_with_the_key_redacted() {
         }]
     );
     let text = std::fs::read_to_string(job.dir().join("transcript.jsonl")).expect("transcript");
-    assert!(text.contains("ANTHROPIC_API_KEY=[REDACTED]"), "{text}");
+    assert!(text.contains("key [REDACTED] token [REDACTED]"), "{text}");
     assert!(!text.contains(KEY));
+    assert!(!text.contains(&token_of(&launcher.spec(0))));
 }
 
 #[test]
@@ -606,6 +660,10 @@ fn preflight_with(s: &Setup, line: &str, code: i32) -> Result<String, AgentError
     assert_eq!(strings(&spec.args), ["--version"]);
     assert!(spec.egress.is_empty(), "--version needs no network");
     assert!(spec.env.iter().all(|(k, _)| k != "ANTHROPIC_API_KEY"));
+    assert!(
+        spec.services.is_empty(),
+        "--version needs no model endpoint"
+    );
     Ok(info.version)
 }
 

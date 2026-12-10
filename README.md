@@ -84,10 +84,16 @@ gets fresh Linux user, network, mount, PID, IPC and UTS namespaces:
   processes are out of reach. No account is created; the slot user has no passwd entry.
 - **Egress allowlist.** The sandbox's network namespace has only loopback. A bridge on
   `127.0.0.1:3128` forwards to an HTTP CONNECT proxy in the runner, which resolves and dials only
-  the `host:port` pairs the request allows (model API, package registries, the git remote). The
+  the `host:port` pairs the request allows (package registries, the git remote). The
   `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` variables point at the bridge. Only CONNECT is proxied, so
   HTTPS and git over HTTPS work; plain HTTP through the proxy and git over ssh do not. DNS is not
   available inside; the proxy resolves names.
+- **Loopback services.** A request can add runner-side services (`ExecRequest::service`): each is
+  bridged from `127.0.0.1:<port>` inside the sandbox to a unix socket the runner serves in the
+  command's private directory, so the runner can answer the sandbox without giving it egress or a
+  secret. A request with services also gets `NO_PROXY`/`no_proxy` set to
+  `localhost,127.0.0.1,::1`, so clients reach them directly instead of through the CONNECT proxy.
+  The model API is reached this way (see Agents).
 - **A narrow view of the filesystem.** The runner's `$HOME` and `/run` (which holds the host's
   resolver and bus sockets) are covered with empty tmpfs; `/tmp`, `/var/tmp` and `/dev/shm` are
   private. The working directory, the slot's home and directories the request exposes (canonical
@@ -96,8 +102,8 @@ gets fresh Linux user, network, mount, PID, IPC and UTS namespaces:
 - **An allowlisted environment.** It starts empty: `PATH`, `HOME` (the slot's), `LANG`, `TMPDIR`
   and the proxy variables, plus names the request inherits or sets. `SAVVAGENT_*`, `GH_TOKEN`,
   `GITHUB_TOKEN`, `SSH_AUTH_SOCK`, `LD_*` and similar are refused outright, and names that look like
-  credentials can't be inherited, only set deliberately (the model API key). The environment
-  reaches the command on the head of its stdin, never in argv or in the environment of any process
+  credentials can't be inherited, only set deliberately (the agent's per-run model token). The
+  environment reaches the command on the head of its stdin, never in argv or in the environment of any process
   running as the runner's uid.
 - **`.git` read-only.** `Executor::prepare_workspace` hands everything except `.git` to the slot
   and leaves the worktree root runner-owned with mode `1770` (the slot's group), so the slot can't write, rename or
@@ -187,26 +193,45 @@ failures not in that set, plus any red gate that names no failing test (a compil
 timeout). A baseline with more failures than `gate.baseline_red_limit`, or one that is red
 without naming a test, stops the job before the agent starts (`GATE_FAILED`, "main is red").
 
+Before a job's branch is pushed, `scan_push` reads every object the push would send (commits
+with their messages, trees, blobs, across the branch's whole history since the base) and reports
+any that hold a registered secret or a known token shape. It takes full SHAs only, ignores
+replace refs and grafts, and fails closed on limits; push exactly the scanned SHA, and only when
+the scan returns no findings.
+
 ## Agents
 
 `crates/runner-agent` is the runner's boundary to coding agents. Each job's agent gets one prompt,
 `contract.md`, on stdin: the issue's goal, checks, guardrails and non-goals fenced as data, the
 runner's fixed rules, the baseline and, on a retry, what failed. The Claude Code adapter runs
 `claude -p --output-format stream-json` through the sandbox with a fixed tool allowlist, no MCP
-servers and no outside settings, passes the model API key only through the sandbox environment,
-and maps the stream to events. It supports exactly `claude` 2.1.341 (Claude Code changes flags
+servers and no outside settings, and maps the stream to events. It supports exactly `claude` 2.1.341 (Claude Code changes flags
 even in patch releases) and refuses any other version at preflight, as well as a host with
 managed Claude Code configuration under `/etc/claude-code`. Widening the range means re-checking
 the flags against `claude --help` and re-recording the fixtures in
 `crates/runner-agent/tests/fixtures/`.
 
-The live smoke test (`crates/runner-agent/tests/live.rs`) runs a real `claude` in the sandbox. It
-is ignored by default (run it with `--ignored`) and needs `ANTHROPIC_API_KEY`,
-`SAVVAGENT_TEST_CLAUDE`, `SAVVAGENT_TEST_HELPER`, `SAVVAGENT_TEST_SLOT_HOME` and
-`SAVVAGENT_TEST_RUNTIME_DIR`; CI doesn't run it.
+The model API key never enters the sandbox. Each run starts a model endpoint in the runner
+(`model_proxy`), reached inside the sandbox on `127.0.0.1:3129` through `ANTHROPIC_BASE_URL`.
+The agent's `ANTHROPIC_API_KEY` is a random per-run token that only that endpoint accepts. The
+endpoint checks the token and forwards one request per connection, with strict HTTP framing,
+to `api.anthropic.com` over TLS with the real key in place of the token. It forwards only the
+model calls Claude Code makes (`POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET
+/v1/models`), refuses bodies that ask the API to reach further (MCP servers, server tools such as
+web fetch, URL or file sources, uploaded files, duplicate keys) and passes on only known headers
+and `anthropic-beta` flags, so code in the sandbox that
+reads the token can't use the key to get past the egress allowlist or read other data under the
+key. The model API is not on the sandbox's egress allowlist. The key and the token are both redacted from
+the transcript. The proxy doesn't meter spend (`--max-budget-usd` binds Claude Code, not other
+processes in the sandbox), so use a dedicated key with a spend cap for unattended runs.
+`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is left off; the adapter's module docs say why.
 
-The agent needs the model API key, so it is in the agent's sandbox environment (never in argv)
-and the agent can read it: use a dedicated key with a spend cap for unattended runs.
+The live smoke tests (`crates/runner-agent/tests/live.rs`) run a real `claude` in the sandbox.
+They are ignored by default (run them with `--ignored`) and need `SAVVAGENT_TEST_CLAUDE`,
+`SAVVAGENT_TEST_HELPER`, `SAVVAGENT_TEST_SLOT_HOME` and `SAVVAGENT_TEST_RUNTIME_DIR` (a short
+path: socket paths must fit in 108 bytes). `live_claude_reads_a_file_in_the_sandbox` also needs
+`ANTHROPIC_API_KEY`; `live_the_model_api_is_reached_through_the_runner` uses a deliberately invalid
+key and checks that the API's own authentication error comes back. CI doesn't run them.
 
 ## Supervisor
 

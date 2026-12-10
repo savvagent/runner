@@ -10,6 +10,9 @@
 //! from a file the slot can touch. A baseline red beyond `gate.baseline_red_limit` returns
 //! [`PrepareError::BaselineRed`], which RUN-11 turns into `fail_job` (`GATE_FAILED`, "main is
 //! red") before any agent starts.
+//!
+//! [`scan_push`] is the pre-push secret scan the deliver step runs before it pushes a job's
+//! branch (RUN-16); its module docs say how to call it.
 
 mod branch;
 mod error;
@@ -17,6 +20,7 @@ mod gate;
 mod git;
 mod junit;
 mod prepare;
+mod scan;
 
 pub use branch::{
     BranchInputs, IssueType, MAX_BRANCH_BYTES, MAX_SLUG_BYTES, render_branch, validate_branch_name,
@@ -30,3 +34,7 @@ pub use junit::{
     parse_junit, read_junit,
 };
 pub use prepare::{PrepareRequest, Prepared, discard, prepare, run_bootstrap};
+pub use scan::{
+    MAX_SCAN_OBJECT_BYTES, MAX_SCAN_OBJECTS, MAX_SCAN_TOTAL_BYTES, ObjectKind, SCAN_DEADLINE,
+    SecretFinding, scan_push,
+};

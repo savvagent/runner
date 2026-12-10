@@ -7,6 +7,8 @@
 //!   runtime, and the sandbox executor they run through is blocking.
 //! - [`claude`]: the Claude Code adapter, which runs `claude` in print mode with streamed JSON in
 //!   the slot's sandbox.
+//! - [`model_proxy`]: the runner-side endpoint the agent reaches the model API through, which adds
+//!   the API key, so the key never enters the sandbox (RUN-16).
 //! - [`launch`]: the seam between an adapter and the sandbox, so adapters can be tested without
 //!   one.
 
@@ -15,6 +17,7 @@ pub mod claude;
 pub mod contract;
 mod event;
 pub mod launch;
+pub mod model_proxy;
 
 pub use adapter::{AdapterInfo, AgentAdapter, AgentError, AgentRun, ApiKey, RunRequest};
 pub use event::AgentEvent;

@@ -74,6 +74,10 @@ impl Git {
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_LFS_SKIP_SMUDGE", "1")
             .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+            // Objects are what they are: a replace ref or a grafts file must not make git show
+            // the runner (the pre-push scan, say) a different object than a push sends.
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_GRAFT_FILE", "/dev/null")
             .args([
                 "-c",
                 "core.hooksPath=/dev/null",
@@ -93,7 +97,7 @@ impl Git {
     }
 
     /// Runs git with `args` and [`GIT_TIMEOUT`].
-    fn run<I, S>(&self, action: &'static str, args: I) -> Result<Vec<u8>, PrepareError>
+    pub(crate) fn run<I, S>(&self, action: &'static str, args: I) -> Result<Vec<u8>, PrepareError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
@@ -113,7 +117,22 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let (status, stdout, stderr) = self.exec_for(action, args, timeout)?;
+        self.run_input(action, args, timeout, None)
+    }
+
+    /// Runs git with `args` within `timeout`, writing `input` (if any) to its stdin.
+    pub(crate) fn run_input<I, S>(
+        &self,
+        action: &'static str,
+        args: I,
+        timeout: Duration,
+        input: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, PrepareError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let (status, stdout, stderr) = self.exec_for(action, args, timeout, input)?;
         if status.success() {
             return Ok(stdout);
         }
@@ -122,24 +141,36 @@ impl Git {
 
     /// Runs git to completion or `timeout`. git runs in its own process group, and on timeout
     /// the whole group is killed, helpers (`git-remote-https`, ssh) included. Output is read
-    /// up to [`MAX_GIT_STDOUT`] and [`MAX_GIT_STDERR`]; once git has exited, its streams get
+    /// up to [`MAX_GIT_STDOUT`] (more is an error, never a silently cut-off result) and
+    /// [`MAX_GIT_STDERR`] (cut off); once git has exited, its streams get
     /// [`DRAIN_TIMEOUT`] to finish, so a helper that kept a pipe open can't block the runner.
     fn exec_for<I, S>(
         &self,
         action: &'static str,
         args: I,
         timeout: Duration,
+        input: Option<Vec<u8>>,
     ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), PrepareError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut child = self
-            .command()
+        let mut cmd = self.command();
+        if input.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
+        let mut child = cmd
             .args(args)
             .process_group(0)
             .spawn()
             .map_err(|e| PrepareError::io(format!("start git {action}"), e))?;
+        // Written from its own thread, so a large input can't block on a git that is busy
+        // writing output nobody reads yet; dropping the pipe at the end gives git its EOF.
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            std::thread::spawn(move || {
+                let _ = std::io::Write::write_all(&mut stdin, &input);
+            });
+        }
         fn drain(stream: Option<impl Read + Send + 'static>, max: u64) -> mpsc::Receiver<Vec<u8>> {
             let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
@@ -151,7 +182,8 @@ impl Git {
             });
             rx
         }
-        let stdout = drain(child.stdout.take(), MAX_GIT_STDOUT);
+        // One byte past the cap tells a full read from a cut-off one.
+        let stdout = drain(child.stdout.take(), MAX_GIT_STDOUT + 1);
         let stderr = drain(child.stderr.take(), MAX_GIT_STDERR);
         let deadline = Instant::now() + timeout;
         let status = loop {
@@ -181,6 +213,13 @@ impl Git {
             action,
             detail: "its output did not finish after it exited".to_owned(),
         })?;
+        // Output cut off at the cap must never pass for the whole of it.
+        if stdout.len() as u64 > MAX_GIT_STDOUT {
+            return Err(PrepareError::Git {
+                action,
+                detail: format!("its output is larger than {MAX_GIT_STDOUT} bytes"),
+            });
+        }
         Ok((status, stdout, stderr))
     }
 
@@ -351,6 +390,7 @@ impl Git {
                 &refname,
             ],
             GIT_TIMEOUT,
+            None,
         )?;
         match status.code() {
             Some(0) => Ok(true),
@@ -604,6 +644,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn output_past_the_cap_is_an_error_not_a_cut_off_result() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (seed, _) = origin_and_clone(tmp.path(), &[("a.txt", "1")]);
+        let big = vec![b'x'; usize::try_from(MAX_GIT_STDOUT).expect("size") + 10];
+        fs::write(seed.join("big"), &big).expect("write");
+        let git = Git::new(&seed);
+        let sha = git
+            .text(
+                "hash-object",
+                &[
+                    OsStr::new("hash-object"),
+                    OsStr::new("-w"),
+                    OsStr::new("big"),
+                ],
+            )
+            .expect("hash");
+        let res = git.run("cat-file", ["cat-file", "blob", sha.as_str()]);
+        assert!(
+            matches!(&res, Err(PrepareError::Git { detail, .. }) if detail.contains("larger")),
+            "{:?}",
+            res.map(|v| v.len())
+        );
+    }
+
+    #[test]
     fn git_runs_with_a_cleared_environment_and_bounded_network_settings() {
         let tmp = tempfile::tempdir().expect("tmp");
         let cmd = Git::new(tmp.path()).command();
@@ -622,6 +687,8 @@ pub(crate) mod tests {
             ("GIT_TERMINAL_PROMPT", "0"),
             ("GIT_LFS_SKIP_SMUDGE", "1"),
             ("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"),
+            ("GIT_NO_REPLACE_OBJECTS", "1"),
+            ("GIT_GRAFT_FILE", "/dev/null"),
         ] {
             assert!(
                 envs.contains(&(name.to_owned(), Some(value.to_owned()))),
@@ -635,6 +702,8 @@ pub(crate) mod tests {
             "GIT_TERMINAL_PROMPT",
             "GIT_LFS_SKIP_SMUDGE",
             "GIT_SSH_COMMAND",
+            "GIT_NO_REPLACE_OBJECTS",
+            "GIT_GRAFT_FILE",
         ];
         assert!(
             envs.iter()

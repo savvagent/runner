@@ -9,7 +9,8 @@
 //! - `init` is PID 1 of the sandbox. It brings `lo` up, covers the hidden paths with tmpfs,
 //!   mounts the exposed trees back, holds the runner's lifeline (and exits when the runner dies),
 //!   runs the egress bridge (`127.0.0.1:<port>` to the runner's
-//!   proxy socket), starts `drop` with stdin inherited, reaps every process, and exits with the
+//!   proxy socket) and one bridge per loopback service (`127.0.0.1:<service port>` to its
+//!   socket), starts `drop` with stdin inherited, reaps every process, and exits with the
 //!   command's status (`128 + signal` when the command was killed by a signal). When it exits the
 //!   kernel kills everything left in the PID namespace.
 //! - `drop` is single-threaded, so the per-thread id syscalls apply to the whole process. It reads
@@ -42,6 +43,7 @@ use rustix::mount::{MountFlags, MoveMountFlags, OpenTreeFlags};
 use crate::env::decode_block;
 use crate::proxy::{LIFELINE_NAME, SOCKET_NAME};
 use crate::relay::{Slot, relay};
+use crate::service::socket_name;
 
 pub(crate) const HELPER_FAILED: i32 = 125;
 const EXEC_FAILED: i32 = 127;
@@ -54,6 +56,7 @@ struct Args {
     gid: Option<u32>,
     socket_dir: Option<PathBuf>,
     port: Option<u16>,
+    services: Vec<u16>,
     ip: Option<PathBuf>,
     hide: Vec<PathBuf>,
     private: Vec<PathBuf>,
@@ -109,6 +112,10 @@ fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Args, String> {
             "--uid" => a.uid = Some(num(&text)?),
             "--gid" => a.gid = Some(num(&text)?),
             "--port" => a.port = Some(text.parse().map_err(|_| "--port: not a port".to_string())?),
+            "--service" => a.services.push(
+                text.parse()
+                    .map_err(|_| "--service: not a port".to_string())?,
+            ),
             "--socket-dir" => a.socket_dir = Some(value.into()),
             "--ip" => a.ip = Some(value.into()),
             "--hide" => a.hide.push(value.into()),
@@ -339,16 +346,22 @@ fn init(a: Args) -> Result<i32, String> {
     std::fs::write("/proc/sys/user/max_user_namespaces", "0")
         .map_err(|e| format!("limit nested user namespaces: {e}"))?;
 
-    let listener =
-        TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("bind bridge: {e}"))?;
-    let upstream = PathBuf::from(format!(
-        "/proc/self/fd/{}/{SOCKET_NAME}",
-        rustix::fd::AsRawFd::as_raw_fd(&socket_dir_fd)
-    ));
-    thread::Builder::new()
-        .name("bridge".into())
-        .spawn(move || bridge(listener, upstream))
-        .map_err(|e| format!("start bridge: {e}"))?;
+    // The egress bridge, then one per loopback service, each to its socket in the runner's
+    // private directory (reached through the descriptor opened before the mounts).
+    let mut bridges = vec![(port, SOCKET_NAME.to_string())];
+    bridges.extend(a.services.iter().map(|p| (*p, socket_name(*p))));
+    for (port, socket) in bridges {
+        let listener = TcpListener::bind(("127.0.0.1", port))
+            .map_err(|e| format!("bind bridge on port {port}: {e}"))?;
+        let upstream = PathBuf::from(format!(
+            "/proc/self/fd/{}/{socket}",
+            rustix::fd::AsRawFd::as_raw_fd(&socket_dir_fd)
+        ));
+        thread::Builder::new()
+            .name("bridge".into())
+            .spawn(move || bridge(listener, upstream))
+            .map_err(|e| format!("start bridge: {e}"))?;
+    }
 
     let mut cmd = Command::new("/proc/self/exe");
     cmd.arg("drop")
@@ -548,6 +561,15 @@ mod tests {
         assert_eq!((a.uid, a.gid, a.port), (Some(100), Some(200), Some(3128)));
         assert_eq!(a.hide, vec![PathBuf::from("/home/r")]);
         assert_eq!(a.rest, os(&["sh", "-c", "id"]));
+    }
+
+    #[test]
+    fn parses_service_flags() {
+        let a = parse(os(&["--service", "3129", "--service", "4000", "--", "true"]).into_iter())
+            .expect("parse");
+        assert_eq!(a.services, vec![3129, 4000]);
+        assert!(parse(os(&["--service", "x"]).into_iter()).is_err());
+        assert!(parse(os(&["--service", "70000"]).into_iter()).is_err());
     }
 
     #[test]
