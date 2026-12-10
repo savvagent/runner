@@ -540,7 +540,12 @@ fn ac1_a_check_without_verifiable_evidence_is_sent_back_once_then_escalated_spec
     assert_eq!(kind, FailureKind::SpecAmbiguous);
     assert_eq!(escalation.key, "RUN-9");
     assert_eq!(escalation.kind, EscalationKind::Decision);
-    assert!(escalation.reason.starts_with("DECISION FOR ROB:"));
+    // Nobody is named unless the repository says who acts.
+    assert!(
+        escalation.reason.starts_with("DECISION: "),
+        "{}",
+        escalation.reason
+    );
     assert!(escalation.reason.contains("AC-2"), "{}", escalation.reason);
     assert!(note.as_str().contains("AC-2"));
     assert_eq!(h.phase(), Phase::Escalated);
@@ -701,6 +706,19 @@ fn escalation(reason: &str) -> serde_json::Value {
 }
 
 #[test]
+fn escalations_address_whoever_policy_escalate_to_names() {
+    let mut h = harness("escalate_to = \"Rob\"\n", &["AC-1"]);
+    h.report(escalation("credentials"));
+    let Verdict::Escalate { escalation, .. } = h.verify() else {
+        panic!("expected an escalation");
+    };
+    assert_eq!(
+        escalation.reason,
+        "ACTION FOR Rob: \"Create the deploy key\""
+    );
+}
+
+#[test]
 fn ac3_an_escalation_for_a_reason_not_in_human_only_is_resumed_then_fails_the_job_other() {
     let mut h = harness("", &["AC-1"]);
     h.report(escalation("too_hard"));
@@ -751,13 +769,14 @@ fn ac3_an_allowed_escalation_becomes_an_escalate_issue_request_and_blocked_on_hu
     assert_eq!(kind, FailureKind::BlockedOnHuman);
     assert_eq!(escalation.key, "RUN-9");
     assert_eq!(escalation.kind, EscalationKind::Action);
-    assert_eq!(escalation.reason, "ACTION FOR ROB: Create the deploy key");
+    // Every agent-written field is quoted, so a person reads it as the agent's.
+    assert_eq!(escalation.reason, "ACTION: \"Create the deploy key\"");
     assert_eq!(
         escalation.steps.as_deref(),
-        Some(&["gh secret set DEPLOY_KEY".to_owned()][..])
+        Some(&["\"gh secret set DEPLOY_KEY\"".to_owned()][..])
     );
-    assert_eq!(escalation.check.as_deref(), Some("CI goes green"));
-    assert_eq!(escalation.cost.as_deref(), Some("none"));
+    assert_eq!(escalation.check.as_deref(), Some("> CI goes green"));
+    assert_eq!(escalation.cost.as_deref(), Some("> none"));
     let why = escalation.why.unwrap();
     assert!(why.contains("Tried: everything else"), "{why}");
     assert!(
