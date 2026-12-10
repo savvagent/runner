@@ -421,6 +421,9 @@ fn wait(proc: &mut dyn LaunchedProcess) -> savvagent_sandbox::Result<ExecStatus>
 struct Current {
     proc: Arc<Mutex<Box<dyn LaunchedProcess>>>,
     monitor: JoinHandle<Result<ExecStatus, savvagent_sandbox::Error>>,
+    /// Set just before the monitor sends `Exit`: once a caller has seen the `Exit`, the process
+    /// is over, even if the monitor thread hasn't returned yet.
+    exited: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A Claude Code session, across its processes.
@@ -545,6 +548,8 @@ impl ClaudeRun {
         let tx = self.tx.clone();
         let transcript = self.transcript.clone();
         let shared = Arc::clone(&proc);
+        let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let exited_flag = Arc::clone(&exited);
         let monitor = thread::spawn(move || {
             // Poll without blocking under the lock, and sleep outside it, so `stop` gets the
             // lock promptly. `wait_timeout` also enforces the spec's timeout.
@@ -578,13 +583,18 @@ impl ClaudeRun {
                 Ok(ExecStatus::Signaled(_) | ExecStatus::TimedOut) | Err(_) => None,
             };
             // Every process ends with exactly one Exit, even when watching it failed.
+            exited_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = tx.send(AgentEvent::Exit {
                 at: OffsetDateTime::now_utc(),
                 code,
             });
             result
         });
-        self.current = Some(Current { proc, monitor });
+        self.current = Some(Current {
+            proc,
+            monitor,
+            exited,
+        });
         Ok(())
     }
 
@@ -615,7 +625,7 @@ impl AgentRun for ClaudeRun {
         if self
             .current
             .as_ref()
-            .is_some_and(|c| !c.monitor.is_finished())
+            .is_some_and(|c| !c.exited.load(std::sync::atomic::Ordering::SeqCst))
         {
             return Err(AgentError::Busy);
         }
