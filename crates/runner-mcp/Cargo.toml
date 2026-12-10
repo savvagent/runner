@@ -1,0 +1,33 @@
+[package]
+name = "savvagent-runner-mcp"
+description = "savvagent-runner's MCP client, dispatcher, claim keeper and restart recovery for Savvagent Tower."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# The fake Tower MCP server, for this crate's tests and for other crates' end-to-end tests.
+testkit = ["dep:axum"]
+
+[dependencies]
+axum = { workspace = true, optional = true }
+reqwest.workspace = true
+rustix.workspace = true
+savvagent-run-store = { path = "../run-store" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+savvagent-runner-mcp = { path = ".", features = ["testkit"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
