@@ -79,6 +79,7 @@ pub fn prepare(exec: &Executor, req: &PrepareRequest<'_>) -> Result<Prepared, Pr
     validate_remote(req.remote)?;
     validate_branch_name(req.default_branch)?;
     check_worktree_path(req.worktree)?;
+    check_parent_exists(req.worktree)?;
     if std::fs::symlink_metadata(req.worktree).is_ok() {
         return Err(PrepareError::invalid("worktree path", "already exists"));
     }
@@ -111,7 +112,11 @@ pub fn prepare(exec: &Executor, req: &PrepareRequest<'_>) -> Result<Prepared, Pr
             format!("{branch} already exists in the runner's clone"),
         ));
     }
-    git.worktree_add(req.worktree, &branch, &base)?;
+    if let Err(error) = git.worktree_add(req.worktree, &branch, &base) {
+        // A checkout killed partway can leave the new branch and a partial directory; the
+        // branch was just shown not to exist, so both are this call's to remove.
+        return Err(cleanup_after(exec, req, &branch, error));
+    }
 
     // From here on the worktree and branch exist: a failure removes them again, so a caller
     // never has to know a branch name it didn't render. The run record keeps the logs.
@@ -123,14 +128,25 @@ pub fn prepare(exec: &Executor, req: &PrepareRequest<'_>) -> Result<Prepared, Pr
             config,
             baseline,
         }),
-        Err(error) => match discard(exec, req.repo, req.worktree, &branch) {
-            Ok(()) => Err(error),
-            Err(cleanup) => Err(PrepareError::CleanupFailed {
-                error: Box::new(error),
-                cleanup: Box::new(cleanup),
-                worktree: req.worktree.to_path_buf(),
-                branch,
-            }),
+        Err(error) => Err(cleanup_after(exec, req, &branch, error)),
+    }
+}
+
+/// Removes the worktree and branch `prepare` made, returning `error`, or
+/// [`PrepareError::CleanupFailed`] when the removal fails too.
+fn cleanup_after(
+    exec: &Executor,
+    req: &PrepareRequest<'_>,
+    branch: &str,
+    error: PrepareError,
+) -> PrepareError {
+    match discard(exec, req.repo, req.worktree, branch) {
+        Ok(()) => error,
+        Err(cleanup) => PrepareError::CleanupFailed {
+            error: Box::new(error),
+            cleanup: Box::new(cleanup),
+            worktree: req.worktree.to_path_buf(),
+            branch: branch.to_owned(),
         },
     }
 }
@@ -192,18 +208,24 @@ fn prepare_worktree(
     Ok(baseline)
 }
 
-/// An absolute path with no `..`, in a directory that exists.
+/// An absolute path with no `..`.
 fn check_worktree_path(path: &Path) -> Result<(), PrepareError> {
     let clean = path.is_absolute()
         && path
             .components()
             .all(|c| !matches!(c, std::path::Component::ParentDir));
-    if !clean {
-        return Err(PrepareError::invalid(
+    if clean {
+        Ok(())
+    } else {
+        Err(PrepareError::invalid(
             "worktree path",
             "must be absolute, with no `..`",
-        ));
+        ))
     }
+}
+
+/// The path's parent is an existing directory.
+fn check_parent_exists(path: &Path) -> Result<(), PrepareError> {
     match path.parent().map(std::fs::symlink_metadata) {
         Some(Ok(meta)) if meta.is_dir() => Ok(()),
         _ => Err(PrepareError::invalid(

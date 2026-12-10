@@ -8,8 +8,10 @@
 
 use std::ffi::OsStr;
 use std::io::Read;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::error::{PrepareError, clean_detail};
@@ -18,6 +20,12 @@ use crate::error::{PrepareError, clean_detail};
 const MAX_GIT_DETAIL: usize = 2000;
 /// How long a local git command may run.
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+/// The most of git's stdout kept (blobs are size-checked before they are read).
+const MAX_GIT_STDOUT: u64 = 16 << 20;
+/// The most of git's stderr kept.
+const MAX_GIT_STDERR: u64 = 64 << 10;
+/// How long git's output streams may take to finish once it has exited.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a fetch or a checkout may run.
 const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -105,37 +113,52 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let (status, stdout, stderr) = self.exec_for(action, args, timeout)?;
+        if status.success() {
+            return Ok(stdout);
+        }
+        Err(git_failure(action, status, &stderr))
+    }
+
+    /// Runs git to completion or `timeout`. git runs in its own process group, and on timeout
+    /// the whole group is killed, helpers (`git-remote-https`, ssh) included. Output is read
+    /// up to [`MAX_GIT_STDOUT`] and [`MAX_GIT_STDERR`]; once git has exited, its streams get
+    /// [`DRAIN_TIMEOUT`] to finish, so a helper that kept a pipe open can't block the runner.
+    fn exec_for<I, S>(
+        &self,
+        action: &'static str,
+        args: I,
+        timeout: Duration,
+    ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), PrepareError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let mut child = self
             .command()
             .args(args)
+            .process_group(0)
             .spawn()
             .map_err(|e| PrepareError::io(format!("start git {action}"), e))?;
-        let read = |stream: Option<Box<dyn Read + Send>>| {
+        fn drain(stream: Option<impl Read + Send + 'static>, max: u64) -> mpsc::Receiver<Vec<u8>> {
+            let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
                 let mut bytes = Vec::new();
-                if let Some(mut stream) = stream {
-                    let _ = stream.read_to_end(&mut bytes);
+                if let Some(stream) = stream {
+                    let _ = stream.take(max).read_to_end(&mut bytes);
                 }
-                bytes
-            })
-        };
-        let stdout = read(
-            child
-                .stdout
-                .take()
-                .map(|s| Box::new(s) as Box<dyn Read + Send>),
-        );
-        let stderr = read(
-            child
-                .stderr
-                .take()
-                .map(|s| Box::new(s) as Box<dyn Read + Send>),
-        );
+                let _ = tx.send(bytes);
+            });
+            rx
+        }
+        let stdout = drain(child.stdout.take(), MAX_GIT_STDOUT);
+        let stderr = drain(child.stderr.take(), MAX_GIT_STDERR);
         let deadline = Instant::now() + timeout;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) if Instant::now() >= deadline => {
+                    kill_group(&child);
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(PrepareError::Git {
@@ -144,19 +167,21 @@ impl Git {
                     });
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                Err(e) => return Err(PrepareError::io(format!("wait for git {action}"), e)),
+                Err(e) => {
+                    kill_group(&child);
+                    return Err(PrepareError::io(format!("wait for git {action}"), e));
+                }
             }
         };
-        let stdout = stdout.join().unwrap_or_default();
-        let stderr = stderr.join().unwrap_or_default();
-        if status.success() {
-            return Ok(stdout);
-        }
-        let mut detail = clean_detail(&String::from_utf8_lossy(&stderr), MAX_GIT_DETAIL);
-        if detail.is_empty() {
-            detail = status.to_string();
-        }
-        Err(PrepareError::Git { action, detail })
+        let stdout = stdout.recv_timeout(DRAIN_TIMEOUT);
+        let stderr = stderr.recv_timeout(DRAIN_TIMEOUT).unwrap_or_default();
+        // Anything git left running in its group goes now.
+        kill_group(&child);
+        let stdout = stdout.map_err(|_| PrepareError::Git {
+            action,
+            detail: "its output did not finish after it exited".to_owned(),
+        })?;
+        Ok((status, stdout, stderr))
     }
 
     fn text(&self, action: &'static str, args: &[&OsStr]) -> Result<String, PrepareError> {
@@ -316,30 +341,43 @@ impl Git {
     /// Whether the local branch exists. A git failure is an error, not "no".
     pub(crate) fn has_branch(&self, branch: &str) -> Result<bool, PrepareError> {
         let refname = format!("refs/heads/{branch}");
-        let out = self
-            .command()
-            .args([
+        let (status, _, stderr) = self.exec_for(
+            "rev-parse",
+            [
                 "rev-parse",
                 "--verify",
                 "--quiet",
                 "--end-of-options",
                 &refname,
-            ])
-            .output()
-            .map_err(|e| PrepareError::io("start git rev-parse", e))?;
-        match out.status.code() {
+            ],
+            GIT_TIMEOUT,
+        )?;
+        match status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
-            _ => Err(PrepareError::Git {
-                action: "rev-parse",
-                detail: clean_detail(&String::from_utf8_lossy(&out.stderr), MAX_GIT_DETAIL),
-            }),
+            _ => Err(git_failure("rev-parse", status, &stderr)),
         }
     }
 
     /// Forgets worktrees whose directories are gone, so their branches can be deleted.
     pub(crate) fn worktree_prune(&self) -> Result<(), PrepareError> {
         self.run("worktree prune", ["worktree", "prune"]).map(drop)
+    }
+}
+
+/// The error for a git command that exited unsuccessfully.
+fn git_failure(action: &'static str, status: ExitStatus, stderr: &[u8]) -> PrepareError {
+    let mut detail = clean_detail(&String::from_utf8_lossy(stderr), MAX_GIT_DETAIL);
+    if detail.is_empty() {
+        detail = status.to_string();
+    }
+    PrepareError::Git { action, detail }
+}
+
+/// SIGKILL to the process group git leads (it was started with `process_group(0)`).
+fn kill_group(child: &Child) {
+    if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
     }
 }
 
@@ -631,6 +669,8 @@ pub(crate) mod tests {
             )
             .expect_err("timed out");
         assert!(err.to_string().contains("timed out"), "{err}");
+        // The alias's shell and its `sleep` were killed with git's group, so nothing holds the
+        // pipes and the call returned promptly.
         assert!(start.elapsed() < Duration::from_secs(10));
     }
 
