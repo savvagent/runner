@@ -1,0 +1,948 @@
+//! Shared setup for the slot's end-to-end tests: the fake Tower, a local bare remote and the
+//! runner's clone, a workshop that needs no sandbox, a scripted agent and a scripted forge. No
+//! sandbox host, network or model is used.
+
+#![allow(dead_code)] // Each test binary uses a different part of this module.
+#![allow(clippy::unwrap_used)]
+
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use savvagent_run_store::{Phase, Run, RunStore};
+use savvagent_runner_agent::{
+    AdapterInfo, AgentAdapter, AgentError, AgentEvent, AgentRun, ExecStatus, RunRequest,
+};
+use savvagent_runner_config::RunnerConfig;
+use savvagent_runner_deliver::{
+    DeliverError, Forge, ForgeError, FullGate, FullGateRun, GitPusher, NewPr, PrRef, PrState,
+    PrStatus,
+};
+use savvagent_runner_mcp::state::StateDir;
+use savvagent_runner_mcp::testkit::FakeTower;
+use savvagent_runner_mcp::{DispatchConfig, Dispatcher, McpClient, TowerApi};
+use savvagent_runner_prepare::{
+    GateRun, PrepareError, Prepared, TestResults, parse_junit, render_branch,
+};
+use savvagent_runner_slot::{
+    HomeError, PrepareInputs, RepoTools, Runner, RunnerError, RunnerSettings, SlotTools, Workshop,
+};
+use savvagent_runner_supervisor::{CommitIdentity, Handoff, NoHandoff};
+use savvagent_runner_verify::{CommandRun, GateSandbox, VerifyError};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+
+/// Text the fake agent puts in everything it writes: it must never reach Tracker.
+pub const MARKER: &str = "AGENT-TEXT-MARKER-9f2c";
+pub const RUNNER_EMAIL: &str = "runner@example.invalid";
+pub const REPO: &str = "runner";
+/// The test the fake agent names as evidence, and the id the fake quick gate reports as passed.
+pub const EVIDENCE_TEST: &str = "slot::evidence";
+pub const PR_URL: &str = "https://github.com/acme/widgets/pull/7";
+
+/// Runs git in `dir` as a bare environment; its stdout, or its stderr on failure.
+fn git_result(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("git runs");
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    } else {
+        Err(format!(
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+}
+
+pub fn git(dir: &Path, args: &[&str]) -> String {
+    git_result(dir, args).unwrap()
+}
+
+fn try_git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    git_result(dir, args)
+}
+
+pub fn identity() -> CommitIdentity {
+    CommitIdentity::new("savvagent-runner", RUNNER_EMAIL).unwrap()
+}
+
+/// The `runner.toml` every test starts from; `extra` is appended (more tables, or keys under
+/// the last one).
+pub fn runner_toml(extra: &str) -> String {
+    format!(
+        "[gate]\nquick = \"true\"\nfull = \"true\"\n\n[handoff]\npoll_minutes = 5\n\
+         after_merge = \"await_deploy\"\n\n{extra}\n"
+    )
+}
+
+// ---- the repository -----------------------------------------------------------------------
+
+/// A bare remote and the runner's clone of it, whose base commit carries `runner.toml`.
+pub struct Repos {
+    pub remote: PathBuf,
+    pub clone: PathBuf,
+    pub base: String,
+}
+
+impl Repos {
+    pub fn new(dir: &Path, toml: &str) -> Self {
+        let remote = dir.join("remote.git");
+        let clone = dir.join("clone");
+        fs::create_dir_all(&remote).unwrap();
+        git(&remote, &["init", "-q", "--bare"]);
+        fs::create_dir_all(clone.join(".savvagent")).unwrap();
+        git(&clone, &["init", "-q"]);
+        fs::write(clone.join("README"), "base\n").unwrap();
+        fs::write(clone.join(".savvagent/runner.toml"), toml).unwrap();
+        git(&clone, &["add", "-A"]);
+        git(&clone, &["commit", "-q", "-m", "base"]);
+        let base = git(&clone, &["rev-parse", "HEAD"]);
+        git(
+            &clone,
+            &["remote", "add", "origin", remote.to_str().expect("utf-8")],
+        );
+        git(&clone, &["push", "-q", "origin", "main"]);
+        Self {
+            remote,
+            clone,
+            base,
+        }
+    }
+
+    /// The commit the remote's `branch` is at, if it exists.
+    pub fn remote_head(&self, branch: &str) -> Option<String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.remote)
+            .args(["rev-parse", "--verify", "-q"])
+            .arg(format!("refs/heads/{branch}"))
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    /// Every branch of the remote.
+    pub fn remote_branches(&self) -> Vec<String> {
+        git(
+            &self.remote,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        )
+        .lines()
+        .map(str::to_owned)
+        .collect()
+    }
+}
+
+// ---- the workshop -------------------------------------------------------------------------
+
+/// How the fake quick gate answers.
+#[derive(Debug, Clone, Copy)]
+pub enum Quick {
+    /// Green, with `EVIDENCE_TEST` passed.
+    Green,
+    /// Red: `EVIDENCE_TEST` failed, a failure the baseline did not have.
+    Red,
+}
+
+fn junit(outcome: Quick) -> TestResults {
+    let xml = match outcome {
+        Quick::Green => "<testsuite><testcase classname=\"slot\" name=\"evidence\"/></testsuite>",
+        Quick::Red => {
+            "<testsuite><testcase classname=\"slot\" name=\"evidence\"><failure/></testcase></testsuite>"
+        }
+    };
+    parse_junit(xml.as_bytes()).unwrap()
+}
+
+/// A [`Workshop`] over git alone: a real worktree of the clone, scripted gates, no sandbox.
+pub struct FakeWorkshop {
+    /// Serializes git on the clone.
+    git: Mutex<()>,
+    home_root: PathBuf,
+    pub quick: Mutex<VecDeque<Quick>>,
+    pub full_exits: Arc<Mutex<VecDeque<i32>>>,
+    pub discarded: Mutex<Vec<String>>,
+    pub homes_released: Mutex<Vec<PathBuf>>,
+}
+
+impl FakeWorkshop {
+    pub fn new(dir: &Path) -> Arc<Self> {
+        let home_root = dir.join("homes");
+        fs::create_dir_all(&home_root).unwrap();
+        Arc::new(Self {
+            git: Mutex::new(()),
+            home_root,
+            quick: Mutex::new(VecDeque::new()),
+            full_exits: Arc::new(Mutex::new(VecDeque::new())),
+            discarded: Mutex::new(Vec::new()),
+            homes_released: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+fn git_error(detail: String) -> PrepareError {
+    PrepareError::Git {
+        action: "fake workshop",
+        detail,
+    }
+}
+
+impl Workshop for FakeWorkshop {
+    fn prepare(&self, req: &PrepareInputs<'_>) -> Result<Prepared, PrepareError> {
+        let _guard = self.git.lock().unwrap();
+        try_git(req.repo, &["fetch", "-q", req.remote, req.default_branch]).map_err(git_error)?;
+        let base = try_git(
+            req.repo,
+            &[
+                "rev-parse",
+                &format!("refs/remotes/{}/{}", req.remote, req.default_branch),
+            ],
+        )
+        .map_err(git_error)?;
+        let toml = try_git(
+            req.repo,
+            &["show", &format!("{base}:.savvagent/runner.toml")],
+        )
+        .map_err(git_error)?;
+        let config =
+            RunnerConfig::from_toml_str(&toml).map_err(|e| PrepareError::Config(e.to_string()))?;
+        let branch = render_branch(&config, &req.branch)?;
+        try_git(
+            req.repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &branch,
+                req.worktree.to_str().expect("utf-8"),
+                &base,
+            ],
+        )
+        .map_err(git_error)?;
+        Ok(Prepared {
+            worktree: req.worktree.to_path_buf(),
+            branch,
+            base,
+            config,
+            baseline: GateRun {
+                status: ExecStatus::Exited(0),
+                results: None,
+                failures: Default::default(),
+                log: Vec::new(),
+            },
+        })
+    }
+
+    fn discard(&self, repo: &Path, worktree: &Path, branch: &str) -> Result<(), PrepareError> {
+        let _guard = self.git.lock().unwrap();
+        if worktree.exists() {
+            try_git(
+                repo,
+                &[
+                    "worktree",
+                    "remove",
+                    "--force",
+                    worktree.to_str().expect("utf-8"),
+                ],
+            )
+            .map_err(git_error)?;
+        }
+        try_git(repo, &["worktree", "prune"]).map_err(git_error)?;
+        try_git(repo, &["branch", "-D", branch]).map_err(git_error)?;
+        self.discarded.lock().unwrap().push(branch.to_owned());
+        Ok(())
+    }
+
+    fn handoff(&self) -> Arc<dyn Handoff> {
+        Arc::new(NoHandoff)
+    }
+
+    fn gate_sandbox(&self) -> Box<dyn GateSandbox + '_> {
+        Box::new(ScriptedSandbox { shop: self })
+    }
+
+    fn full_gate(&self) -> Box<dyn FullGate + '_> {
+        Box::new(ScriptedFullGate {
+            exits: Arc::clone(&self.full_exits),
+        })
+    }
+
+    fn agent_home(&self, run: &Run) -> Result<PathBuf, HomeError> {
+        let home = self.home_root.join(run.job());
+        fs::create_dir_all(&home)?;
+        Ok(home)
+    }
+
+    fn release_agent_home(&self, home: &Path) -> Result<(), HomeError> {
+        self.homes_released.lock().unwrap().push(home.to_path_buf());
+        fs::remove_dir_all(home)?;
+        Ok(())
+    }
+}
+
+struct ScriptedSandbox<'a> {
+    shop: &'a FakeWorkshop,
+}
+
+impl GateSandbox for ScriptedSandbox<'_> {
+    fn bootstrap(
+        &mut self,
+        _root: &Path,
+        _config: &RunnerConfig,
+        _run: &Run,
+        _log_prefix: &str,
+    ) -> Result<Option<String>, VerifyError> {
+        Ok(None)
+    }
+
+    fn quick_gate(&mut self, _root: &Path, _config: &RunnerConfig) -> Result<GateRun, VerifyError> {
+        let outcome = self
+            .shop
+            .quick
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Quick::Green);
+        let results = junit(outcome);
+        let failures = results
+            .failed()
+            .into_iter()
+            .map(savvagent_runner_prepare::Failure::Test)
+            .collect();
+        let code = i32::from(matches!(outcome, Quick::Red));
+        Ok(GateRun {
+            status: ExecStatus::Exited(code),
+            results: Some(results),
+            failures,
+            log: b"quick gate\n".to_vec(),
+        })
+    }
+
+    fn evidence_command(
+        &mut self,
+        _root: &Path,
+        _name: &str,
+        _command: &str,
+        _timeout: Duration,
+    ) -> Result<CommandRun, VerifyError> {
+        Ok(CommandRun {
+            status: ExecStatus::Exited(0),
+            log: Vec::new(),
+        })
+    }
+}
+
+struct ScriptedFullGate {
+    exits: Arc<Mutex<VecDeque<i32>>>,
+}
+
+impl FullGate for ScriptedFullGate {
+    fn run(&mut self, _root: &Path, _config: &RunnerConfig) -> Result<FullGateRun, DeliverError> {
+        let code = self.exits.lock().unwrap().pop_front().unwrap_or(0);
+        Ok(FullGateRun {
+            status: ExecStatus::Exited(code),
+            log: format!("status: exited {code}\n").into_bytes(),
+        })
+    }
+}
+
+// ---- the agent ----------------------------------------------------------------------------
+
+/// What a fake agent does for one start.
+#[derive(Debug, Clone)]
+pub struct Script {
+    /// Files written into the worktree (relative path, text).
+    pub files: Vec<(String, String)>,
+    /// The raw `report.json`; none writes no report.
+    pub report: Option<String>,
+    /// Reported in a `Usage` event before the exit.
+    pub cost_usd: Option<f64>,
+    /// Never finishes on its own: it waits to be stopped.
+    pub hang: bool,
+    /// A hanging agent that survives SIGTERM (only SIGKILL ends it).
+    pub ignore_sigterm: bool,
+}
+
+impl Script {
+    /// Writes one file and a report with evidence for AC-1.
+    pub fn delivers() -> Self {
+        Self {
+            files: vec![("src/feature.txt".to_owned(), format!("feature {MARKER}\n"))],
+            report: Some(report(&[("AC-1", EVIDENCE_TEST)])),
+            cost_usd: None,
+            hang: false,
+            ignore_sigterm: false,
+        }
+    }
+
+    pub fn hangs() -> Self {
+        Self {
+            files: Vec::new(),
+            report: None,
+            cost_usd: None,
+            hang: true,
+            ignore_sigterm: false,
+        }
+    }
+
+    pub fn ignoring_sigterm(mut self) -> Self {
+        self.ignore_sigterm = true;
+        self
+    }
+
+    pub fn costing(mut self, usd: f64) -> Self {
+        self.cost_usd = Some(usd);
+        self
+    }
+
+    pub fn reporting(mut self, report: Value) -> Self {
+        self.report = Some(report.to_string());
+        self
+    }
+}
+
+/// A report whose summary carries the marker, with test evidence for each `(check, test)`.
+pub fn report(evidence: &[(&str, &str)]) -> String {
+    json!({
+        "summary": format!("Changed things. {MARKER}"),
+        "acceptance": evidence
+            .iter()
+            .map(|(id, test)| json!({"id": id, "evidence": {"test": test}}))
+            .collect::<Vec<_>>(),
+        "follow_ups": [],
+    })
+    .to_string()
+}
+
+/// What the supervisor asked of one fake agent, in order, with when.
+#[derive(Debug, Default)]
+pub struct AgentLog {
+    pub calls: Mutex<Vec<(&'static str, Instant)>>,
+}
+
+impl AgentLog {
+    pub fn names(&self) -> Vec<&'static str> {
+        self.calls.lock().unwrap().iter().map(|(n, _)| *n).collect()
+    }
+
+    pub fn at(&self, name: &str) -> Option<Instant> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, at)| *at)
+    }
+}
+
+/// An adapter that plays a script per job (the job comes from the request's run).
+pub struct FakeAdapter {
+    fake: Arc<FakeTower>,
+    scripts: Mutex<HashMap<String, VecDeque<Script>>>,
+    logs: Mutex<HashMap<String, Arc<AgentLog>>>,
+    pub starts: Mutex<Vec<String>>,
+}
+
+impl FakeAdapter {
+    pub fn new(fake: Arc<FakeTower>) -> Arc<Self> {
+        Arc::new(Self {
+            fake,
+            scripts: Mutex::new(HashMap::new()),
+            logs: Mutex::new(HashMap::new()),
+            starts: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The scripts `job`'s agents play, one per start.
+    pub fn script(&self, job: &str, scripts: impl IntoIterator<Item = Script>) {
+        self.scripts
+            .lock()
+            .unwrap()
+            .insert(job.to_owned(), scripts.into_iter().collect());
+    }
+
+    pub fn log(&self, job: &str) -> Arc<AgentLog> {
+        Arc::clone(self.logs.lock().unwrap().entry(job.to_owned()).or_default())
+    }
+}
+
+impl AgentAdapter for FakeAdapter {
+    fn id(&self) -> &'static str {
+        "fake"
+    }
+
+    fn preflight(&self) -> Result<AdapterInfo, AgentError> {
+        Ok(AdapterInfo {
+            id: "fake",
+            version: "0".to_owned(),
+        })
+    }
+
+    fn start(&self, req: RunRequest) -> Result<Box<dyn AgentRun>, AgentError> {
+        let run = req
+            .transcript
+            .clone()
+            .ok_or_else(|| AgentError::Invalid("no run".to_owned()))?;
+        let job = run.job().to_owned();
+        self.starts.lock().unwrap().push(job.clone());
+        let script = self
+            .scripts
+            .lock()
+            .unwrap()
+            .get_mut(&job)
+            .and_then(VecDeque::pop_front)
+            .ok_or_else(|| AgentError::Invalid(format!("no script for {job}")))?;
+        let (tx, rx) = channel();
+        let agent = FakeAgent {
+            tx,
+            rx,
+            log: self.log(&job),
+            ignore_sigterm: script.ignore_sigterm,
+            exited: Arc::new(AtomicBool::new(false)),
+        };
+        run.append_transcript(format!("the agent wrote: {MARKER}").as_bytes())
+            .unwrap();
+        if !script.hang {
+            // Works until the claim has been renewed once, so every job has a renewal.
+            let fake = Arc::clone(&self.fake);
+            let tx = agent.tx.clone();
+            let exited = Arc::clone(&agent.exited);
+            let worktree = req.worktree.clone();
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let renewed = || {
+                    fake.calls_named("renew_claim")
+                        .iter()
+                        .any(|c| c.args["job"] == job.as_str())
+                };
+                while !renewed() && started.elapsed() < Duration::from_secs(50) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if exited.swap(true, Ordering::SeqCst) {
+                    return; // stopped while working
+                }
+                for (path, text) in &script.files {
+                    let path = worktree.join(path);
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, text).unwrap();
+                }
+                if let Some(report) = &script.report {
+                    fs::write(worktree.join("report.json"), report).unwrap();
+                }
+                let at = OffsetDateTime::now_utc();
+                let _ = tx.send(AgentEvent::Text { at, chars: 10 });
+                if let Some(cost_usd) = script.cost_usd {
+                    let _ = tx.send(AgentEvent::Usage {
+                        at,
+                        input_tokens: 1,
+                        output_tokens: 1,
+                        cost_usd: Some(cost_usd),
+                    });
+                }
+                let _ = tx.send(AgentEvent::Exit { at, code: Some(0) });
+            });
+        }
+        Ok(Box::new(agent))
+    }
+}
+
+struct FakeAgent {
+    tx: Sender<AgentEvent>,
+    rx: Receiver<AgentEvent>,
+    log: Arc<AgentLog>,
+    ignore_sigterm: bool,
+    exited: Arc<AtomicBool>,
+}
+
+impl FakeAgent {
+    fn note(&self, name: &'static str) {
+        self.log.calls.lock().unwrap().push((name, Instant::now()));
+    }
+
+    /// The process ends, killed: its `Exit` is queued once.
+    fn die(&self) {
+        if !self.exited.swap(true, Ordering::SeqCst) {
+            let _ = self.tx.send(AgentEvent::Exit {
+                at: OffsetDateTime::now_utc(),
+                code: None,
+            });
+        }
+    }
+}
+
+impl AgentRun for FakeAgent {
+    fn events(&self) -> &Receiver<AgentEvent> {
+        &self.rx
+    }
+
+    fn resume(&mut self, _message: &str) -> Result<(), AgentError> {
+        Err(AgentError::Invalid(
+            "the fake agent cannot resume".to_owned(),
+        ))
+    }
+
+    fn terminate(&mut self) -> Result<(), AgentError> {
+        self.note("terminate");
+        if !self.ignore_sigterm {
+            self.die();
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<ExecStatus, AgentError> {
+        self.note("stop");
+        self.die();
+        Ok(ExecStatus::Signaled(9))
+    }
+}
+
+// ---- the forge ----------------------------------------------------------------------------
+
+/// What the fake PR does on each `pr_status`.
+#[derive(Debug, Clone, Copy)]
+pub enum PrMode {
+    /// Open for this many polls, then merged.
+    MergeAfter(usize),
+    /// Open until the test changes it.
+    OpenForever,
+}
+
+/// A forge in memory: one PR at the branch the runner pushed, whose head is read from the
+/// remote.
+pub struct FakeForge {
+    remote: PathBuf,
+    mode: Mutex<PrMode>,
+    polls: Mutex<usize>,
+    pub opened: Mutex<Vec<NewPr>>,
+}
+
+impl FakeForge {
+    pub fn new(remote: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            remote: remote.to_path_buf(),
+            mode: Mutex::new(PrMode::MergeAfter(3)),
+            polls: Mutex::new(0),
+            opened: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn set_mode(&self, mode: PrMode) {
+        *self.mode.lock().unwrap() = mode;
+        *self.polls.lock().unwrap() = 0;
+    }
+
+    fn head(&self, branch: &str) -> String {
+        git(
+            &self.remote,
+            &["rev-parse", &format!("refs/heads/{branch}")],
+        )
+    }
+}
+
+impl Forge for FakeForge {
+    fn find_pr(&self, _head: &str, _base: &str) -> Result<Option<PrRef>, ForgeError> {
+        Ok(None)
+    }
+
+    fn open_pr(&self, pr: &NewPr) -> Result<PrRef, ForgeError> {
+        self.opened.lock().unwrap().push(pr.clone());
+        Ok(PrRef {
+            number: 7,
+            url: PR_URL.to_owned(),
+        })
+    }
+
+    fn update_body(&self, _number: u64, _body: &str) -> Result<(), ForgeError> {
+        Ok(())
+    }
+
+    fn pr_status(&self, _number: u64) -> Result<PrStatus, ForgeError> {
+        let branch = self
+            .opened
+            .lock()
+            .unwrap()
+            .last()
+            .map(|pr| pr.head.clone())
+            .ok_or(ForgeError {
+                action: "fake",
+                detail: "no PR".to_owned(),
+            })?;
+        let head = self.head(&branch);
+        let mut polls = self.polls.lock().unwrap();
+        *polls += 1;
+        let merged = matches!(*self.mode.lock().unwrap(), PrMode::MergeAfter(n) if *polls > n);
+        Ok(PrStatus {
+            state: if merged {
+                PrState::Merged {
+                    merge_sha: head.clone(),
+                }
+            } else {
+                PrState::Open
+            },
+            head_sha: head,
+            base: "main".to_owned(),
+        })
+    }
+
+    fn merge(&self, _number: u64, _head_sha: &str, _key: &str) -> Result<(), ForgeError> {
+        Ok(())
+    }
+}
+
+// ---- the host -----------------------------------------------------------------------------
+
+/// Everything a test runs the runner against.
+pub struct Host {
+    pub tmp: tempfile::TempDir,
+    pub fake: Arc<FakeTower>,
+    pub repos: Repos,
+    pub workshop: Arc<FakeWorkshop>,
+    pub adapter: Arc<FakeAdapter>,
+    pub forge: Arc<FakeForge>,
+}
+
+impl Host {
+    pub fn new(toml_extra: &str) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = FakeTower::new();
+        let repos = Repos::new(tmp.path(), &runner_toml(toml_extra));
+        let workshop = FakeWorkshop::new(tmp.path());
+        let adapter = FakeAdapter::new(Arc::clone(&fake));
+        let forge = FakeForge::new(&repos.remote);
+        Self {
+            tmp,
+            fake,
+            repos,
+            workshop,
+            adapter,
+            forge,
+        }
+    }
+
+    pub fn store_root(&self) -> PathBuf {
+        self.tmp.path().join("runs")
+    }
+
+    pub fn state_dir(&self) -> PathBuf {
+        self.tmp.path().join("state")
+    }
+
+    /// A pending job for issue `key` with a real-looking context bundle.
+    pub fn add_job(&self, job: &str, key: &str) {
+        self.fake.add_job(job, key, REPO);
+        self.fake.set_context(
+            job,
+            json!({
+                "issue": {"key": key, "title": "Run N slots end to end", "type": "feature"},
+                "spec": {
+                    "goal": "wire the slots",
+                    "acceptance_checks": [{"id": "AC-1", "text": "covers every exit path"}],
+                    "guardrails": ["keep tokens out of logs"],
+                    "non_goals": []
+                },
+                "parent_epic": {"key": "RUN-1"}
+            }),
+        );
+    }
+
+    /// The run record of `job`.
+    pub fn run(&self, job: &str) -> Run {
+        RunStore::open(self.store_root()).run(job).unwrap()
+    }
+
+    pub fn phase(&self, job: &str) -> Phase {
+        self.run(job).summary().unwrap().current
+    }
+
+    /// The phase of `job`'s run, if it has one yet.
+    pub fn phase_of(&self, job: &str) -> Option<Phase> {
+        RunStore::open(self.store_root())
+            .run(job)
+            .ok()
+            .and_then(|run| run.summary().ok())
+            .map(|summary| summary.current)
+    }
+
+    /// Starts a runner with `slots` slots on this host's state and store.
+    pub async fn start(&self, slots: u32, drain: Duration) -> Running {
+        let api = Arc::new(TowerApi::new(McpClient::new(self.fake.transport())));
+        let dispatcher = Dispatcher::start(
+            api,
+            DispatchConfig {
+                repos: vec![REPO.to_owned()],
+                slots,
+                host: "host-a".to_owned(),
+                name_prefix: "runner".to_owned(),
+            },
+            StateDir::open(self.state_dir()).unwrap(),
+            RunStore::open(self.store_root()),
+        )
+        .await
+        .unwrap();
+        let tools = SlotTools {
+            workshop: self.workshop.clone(),
+            adapter: self.adapter.clone(),
+        };
+        let runner = Runner {
+            dispatcher: Arc::new(dispatcher),
+            repos: vec![RepoTools {
+                slug: REPO.to_owned(),
+                clone: self.repos.clone.clone(),
+                remote: "origin".to_owned(),
+                default_branch: "main".to_owned(),
+                pusher: Arc::new(GitPusher::new(&self.repos.clone, "origin").unwrap()),
+                forge: self.forge.clone(),
+            }],
+            slots: vec![tools; slots as usize],
+            identity: identity(),
+            settings: RunnerSettings { drain },
+        };
+        let (stop, rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            runner
+                .run(async {
+                    let _ = rx.await;
+                })
+                .await
+        });
+        Running { stop, task }
+    }
+
+    /// Every `add_issue_note` text sent for issue `key`, in order.
+    pub fn notes(&self, key: &str) -> Vec<String> {
+        self.fake
+            .calls_named("add_issue_note")
+            .iter()
+            .filter(|c| c.args["key"] == key)
+            .map(|c| c.args["text"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// Whether `renew_claim` was called for `job`.
+    pub fn renewals(&self, job: &str) -> usize {
+        self.fake
+            .calls_named("renew_claim")
+            .iter()
+            .filter(|c| c.args["job"] == job)
+            .count()
+    }
+
+    /// A one-line summary of the jobs, for a timeout's message.
+    pub fn describe(&self, jobs: &[&str]) -> String {
+        jobs.iter()
+            .map(|job| {
+                format!(
+                    "{job}: {:?} {:?} phase {:?}",
+                    self.fake.job_status(job),
+                    self.fake.failure_of(job),
+                    RunStore::open(self.store_root())
+                        .run(job)
+                        .ok()
+                        .and_then(|r| r.summary().ok())
+                        .map(|s| s.current.to_string())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// Asserts the phase notes of `job` (issue `key`): one per timeline entry, in order, in the
+    /// runner's words, with none of the agent's text anywhere in them.
+    pub fn assert_notes(&self, job: &str, key: &str) {
+        let timeline = self.run(job).summary().unwrap().timeline;
+        let notes = self.notes(key);
+        for note in &notes {
+            assert!(note.starts_with("runner: "), "{note}");
+            assert!(!note.contains(MARKER), "agent text in a note: {note}");
+            assert!(
+                !note.contains('\n') && note.chars().count() <= 300,
+                "{note}"
+            );
+        }
+        let phase_notes: Vec<&String> = notes
+            .iter()
+            .filter(|n| !n.starts_with("runner: delivered") && !n.starts_with("runner: cannot"))
+            .collect();
+        assert_eq!(
+            phase_notes.len(),
+            timeline.len(),
+            "notes {notes:?} against timeline {timeline:?}"
+        );
+        for (note, entry) in phase_notes.iter().zip(&timeline) {
+            let phase = format!("runner: {}", entry.phase);
+            assert!(
+                *note == &phase || note.starts_with(&format!("{phase}: ")),
+                "note {note:?} for phase {phase:?}"
+            );
+        }
+    }
+}
+
+/// A runner running in the background.
+pub struct Running {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Result<(), RunnerError>>,
+}
+
+impl Running {
+    /// Asks the runner to stop and waits for it.
+    pub async fn stop(self) {
+        let _ = self.stop.send(());
+        self.task.await.unwrap().unwrap();
+    }
+}
+
+/// Lets time pass while blocking work runs: a blocking task keeps tokio from advancing paused
+/// time by itself, so each round waits 10 ms of real time, then advances the clock by `step`.
+/// Returns when `done` is true; panics with `describe` after 60 s of real time.
+pub async fn pump_until(
+    step: Duration,
+    mut done: impl FnMut() -> bool,
+    describe: impl Fn() -> String,
+) {
+    let started = Instant::now();
+    while !done() {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "timed out: {}",
+            describe()
+        );
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(10)))
+            .await
+            .unwrap();
+        tokio::time::advance(step).await;
+    }
+}
+
+/// A minute per round.
+pub const MINUTE: Duration = Duration::from_secs(60);
+/// A second per round.
+pub const SECOND: Duration = Duration::from_secs(1);
