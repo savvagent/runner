@@ -340,7 +340,7 @@ fn endpoint_ok(endpoint: &str) -> bool {
 }
 
 /// `owner/name`, each part letters, digits, `.`, `_` and `-`, not starting with `-` or `.`.
-fn github_ok(value: &str) -> bool {
+pub(crate) fn github_ok(value: &str) -> bool {
     value.split_once('/').is_some_and(|(owner, name)| {
         [owner, name].iter().all(|part| {
             !part.is_empty()

@@ -31,6 +31,7 @@ use savvagent_runner_supervisor::{CommitIdentity, DEFAULT_DRAIN};
 use savvagent_sandbox::{Executor, SandboxConfig, SubordinateIds};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
+use crate::checkout::Checkout;
 use crate::host_config::sandbox::Protected;
 use crate::host_config::{HostConfig, RepoConfig, default_path_from_env};
 
@@ -429,6 +430,46 @@ pub async fn start_session(
     }
 }
 
+/// The slugs `run` takes jobs from (RUN-34). With `all`, every configured repository, in order.
+/// Otherwise only the one `cwd` belongs to: a checkout whose `origin` is the entry's `github`
+/// (`checkout` finds it, and is not called with `all`), or a directory inside the entry's
+/// `clone`. Anywhere else `run` refuses, naming `--all` and `init`. Only what is claimed is
+/// narrowed: every configured repository's tools are still built, so a job in review for
+/// another one, recovered after a restart, is still watched.
+pub fn select_repos(
+    config: &HostConfig,
+    cwd: &Path,
+    all: bool,
+    checkout: impl FnOnce() -> Result<Checkout, String>,
+) -> Result<Vec<String>, RunError> {
+    if all {
+        return Ok(config.repos.iter().map(|r| r.slug.clone()).collect());
+    }
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let cwd = canonical(cwd);
+    let in_clone = config
+        .repos
+        .iter()
+        .find(|r| cwd.starts_with(canonical(&r.clone)));
+    let found = match in_clone {
+        Some(repo) => Some(repo),
+        None => checkout().ok().and_then(|here| {
+            config
+                .repos
+                .iter()
+                .find(|r| r.github.eq_ignore_ascii_case(&here.github))
+        }),
+    };
+    match found {
+        Some(repo) => Ok(vec![repo.slug.clone()]),
+        None => Err(RunError(format!(
+            "{} is not in a checkout of a configured repository: run `savvagent-runner init` \
+             there to add it, or `savvagent-runner run --all` to work every configured repository",
+            cwd.display()
+        ))),
+    }
+}
+
 /// SIGINT and SIGTERM, registered up front so none is missed while the runner starts.
 struct Signals {
     int: Signal,
@@ -462,7 +503,7 @@ impl Signals {
 }
 
 /// Runs the runner until it is told to stop. Builds its own multi-thread runtime.
-pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>) -> Result<(), RunError> {
+pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>, all: bool) -> Result<(), RunError> {
     // Secrets first, then the store they are registered with, then nothing else is touched.
     let secrets = Secrets::read()?;
     let root = match runs_dir {
@@ -480,6 +521,8 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>) -> Result<(), Run
         None => default_path_from_env().map_err(|e| RunError(e.to_string()))?,
     };
     let config = HostConfig::load(&path).map_err(|e| RunError(e.to_string()))?;
+    let cwd = std::env::current_dir().map_err(ctx("current directory"))?;
+    let claim_from = select_repos(&config, &cwd, all, || Checkout::find(&cwd))?;
 
     let layout = Layout::from_env()?;
     let homes = savvagent_sandbox::runner_homes();
@@ -508,7 +551,7 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>) -> Result<(), Run
         Arc::new(move |secret: &str| store.register_secret(secret))
     };
     let dispatch = DispatchConfig {
-        repos: config.repos.iter().map(|r| r.slug.clone()).collect(),
+        repos: claim_from.clone(),
         slots: config.slots,
         host: config.host.clone(),
         name_prefix: "runner".to_owned(),
@@ -549,9 +592,9 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>) -> Result<(), Run
             }
         };
         eprintln!(
-            "savvagent-runner: running {} slot(s) for {} repository(ies)",
+            "savvagent-runner: running {} slot(s), taking jobs from {}",
             config.slots,
-            config.repos.len()
+            claim_from.join(", ")
         );
         Runner {
             dispatcher,
@@ -921,6 +964,62 @@ mod tests {
             err.to_string().contains("repos[0].sandbox.expose[0]"),
             "{err}"
         );
+    }
+
+    fn two_repos(root: &Path) -> HostConfig {
+        HostConfig::from_toml_str(
+            &format!(
+                "slots = 1\nhost = \"h\"\nclaude = \"/bin/true\"\ngh = \"/usr/bin/gh\"\n\
+                 helper = \"/bin/true\"\n[commit]\nname = \"n\"\nemail = \"e@example.com\"\n\
+                 [[repos]]\nslug = \"runner\"\ngithub = \"savvagent/runner\"\nclone = {:?}\n\
+                 [[repos]]\nslug = \"api\"\ngithub = \"savvagent/API\"\nclone = {:?}\n",
+                root.join("clones/runner").display().to_string(),
+                root.join("clones/api").display().to_string(),
+            ),
+            || "h".into(),
+        )
+        .expect("config")
+    }
+
+    fn at(github: &str) -> Result<Checkout, String> {
+        Ok(Checkout {
+            toplevel: PathBuf::from("/src/x"),
+            github: github.to_owned(),
+        })
+    }
+
+    /// RUN-34 AC-6.
+    #[test]
+    fn run_takes_jobs_from_the_checkout_it_is_started_in() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = two_repos(tmp.path());
+        let elsewhere = tmp.path().join("src");
+        std::fs::create_dir_all(&elsewhere).expect("src");
+
+        let picked = select_repos(&config, &elsewhere, false, || at("savvagent/api"))
+            .expect("the origin matches, case aside");
+        assert_eq!(picked, ["api"]);
+
+        let all = select_repos(&config, &elsewhere, true, || {
+            panic!("not consulted with --all")
+        })
+        .expect("all");
+        assert_eq!(all, ["runner", "api"]);
+
+        // Inside a configured clone, without asking git.
+        let inside = tmp.path().join("clones/runner/crates");
+        std::fs::create_dir_all(&inside).expect("clone");
+        let picked = select_repos(&config, &inside, false, || panic!("the clone path decides"))
+            .expect("in the clone");
+        assert_eq!(picked, ["runner"]);
+
+        for here in [at("savvagent/other"), Err("not a checkout".to_owned())] {
+            let err = select_repos(&config, &elsewhere, false, || here)
+                .expect_err("not configured")
+                .to_string();
+            assert!(err.contains("run --all"), "{err}");
+            assert!(err.contains("savvagent-runner init"), "{err}");
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! Savvagent until SIGINT or SIGTERM (see the README's "Running the runner"); `status`, `show <job>` and `logs <job>` read the run store, so they work while it
 //! runs.
 
+mod checkout;
 mod commands;
 mod host_config;
 mod log;
@@ -64,6 +65,10 @@ enum Command {
         /// ~/.config/savvagent-runner/config.toml.
         #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
+        /// Take jobs from every configured repository. Without it, `run` takes jobs only from the
+        /// repository whose checkout (or runner clone) it is started in.
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -91,8 +96,8 @@ fn main() -> ExitCode {
             }
         };
     }
-    if let Command::Run { config } = command {
-        return match run::run(config, cli.runs_dir) {
+    if let Command::Run { config, all } = command {
+        return match run::run(config, cli.runs_dir, all) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!(
