@@ -9,14 +9,17 @@
 //!   point the walk (or a chown) at a runner file elsewhere;
 //! - it stays on the root's filesystem;
 //! - it only touches entries owned by the `from` owner;
-//! - handing runner files *to* the slot, it refuses a regular file with a name outside the tree:
+//! - handing runner files *to* the slot, it refuses a file (anything but a directory) with a name
+//!   outside the tree:
 //!   one with more links than the tree has names for it, which could be a second name for a
 //!   runner file elsewhere. Links that are all inside the tree are handed over (cargo links each
 //!   built binary from `deps/` into its profile directory, and the runner took those back from
 //!   the slot after the agent ran). The links are counted in a pass before anything changes
 //!   owner, and a count that changed since is refused. Taking files back from the slot, hard links
-//!   are expected and can only join slot-owned files, because `fs.protected_hardlinks` stops a
-//!   user linking files it doesn't own.
+//!   are expected: with `fs.protected_hardlinks`, a user can link only files it owns or regular,
+//!   non-setuid files it can read and write, and inside the sandbox the worktree is a bind mount,
+//!   so no link reaches outside it. A runner file linked that way stays the runner's on reclaim
+//!   and is refused at the next handover.
 //!
 //! Callers run it only while no sandboxed command is running for the tree.
 
@@ -131,9 +134,9 @@ pub(crate) fn chown_tree(
         None
     };
     walk(root, from.0, skip_top, &mut |e| {
-        let is_file = FileType::from_raw_mode(e.stat.st_mode) == FileType::RegularFile;
+        let not_dir = FileType::from_raw_mode(e.stat.st_mode) != FileType::Directory;
         if let Some(links) = &links
-            && is_file
+            && not_dir
             && e.stat.st_nlink > 1
         {
             // Counted before: every link was a name in the tree, and none was added since.
@@ -169,7 +172,7 @@ pub(crate) fn chown_tree(
     Ok(())
 }
 
-/// Each regular file under `root` owned by `from_uid` with more than one link, by device and
+/// Each file (anything but a directory) under `root` owned by `from_uid` with more than one link, by device and
 /// inode: its link count and how many names the tree has for it. Refuses one with a name outside
 /// the tree (fewer names inside than links).
 fn links_inside(
@@ -180,7 +183,7 @@ fn links_inside(
     let mut links: HashMap<(u64, u64), (u64, u64)> = HashMap::new();
     let mut names: HashMap<(u64, u64), CString> = HashMap::new();
     walk(root, from_uid, skip_top, &mut |e| {
-        if FileType::from_raw_mode(e.stat.st_mode) == FileType::RegularFile && e.stat.st_nlink > 1 {
+        if FileType::from_raw_mode(e.stat.st_mode) != FileType::Directory && e.stat.st_nlink > 1 {
             let key = (e.stat.st_dev, e.stat.st_ino);
             let seen = links.entry(key).or_insert((e.stat.st_nlink, 0));
             if seen.0 != e.stat.st_nlink {
@@ -299,6 +302,25 @@ mod tests {
         fs::write(root.join(".git/config"), "c").expect("config");
         fs::hard_link(root.join(".git/config"), root.join("config")).expect("link");
         let err = chown_tree(&root, me(), me(), &[".git"], false, true).expect_err("refused");
+        assert!(err.to_string().contains("outside the tree"), "{err}");
+    }
+
+    /// Not only regular files: a FIFO linked from outside the tree is refused too.
+    #[test]
+    fn a_fifo_linked_from_outside_the_tree_is_refused() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("wt");
+        fs::create_dir(&root).expect("wt");
+        rustix::fs::mknodat(
+            CWD,
+            tmp.path().join("pipe"),
+            FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .expect("fifo");
+        fs::hard_link(tmp.path().join("pipe"), root.join("pipe")).expect("link");
+        let err = chown_tree(&root, me(), me(), &[], false, true).expect_err("refused");
         assert!(err.to_string().contains("outside the tree"), "{err}");
     }
 
