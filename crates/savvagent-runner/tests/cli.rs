@@ -275,16 +275,50 @@ fn show_error_on_a_hostile_summary_is_terminal_safe() {
     assert!(!stderr(&output).contains("pwned"), "{}", stderr(&output));
 }
 
-/// `run` with the three secrets set to fake values (so the keyring is never asked) and `args`.
+/// The keyring is out of reach (no session bus), so a test never reads the operator's.
+const NO_KEYRING: &str = "unix:path=/nonexistent/savvagent-runner-test-bus";
+
+/// `run` with the model key and GitHub token set to fake values, no `SAVVAGENT_TOKEN`, no
+/// keyring, and `args`.
 fn run_with_fake_secrets(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_savvagent-runner"))
         .arg("run")
         .args(args)
-        .env("SAVVAGENT_TOKEN", "fake-savvagent-token-0001")
+        .env_remove("SAVVAGENT_TOKEN")
+        .env("DBUS_SESSION_BUS_ADDRESS", NO_KEYRING)
         .env("ANTHROPIC_API_KEY", "fake-anthropic-key-0002")
         .env("GH_TOKEN", "fake-github-token-0003")
         .output()
         .expect("the savvagent-runner binary runs")
+}
+
+/// RUN-36: a personal token in `SAVVAGENT_TOKEN` stops `run` before anything else, naming
+/// `login`, and is never echoed.
+#[test]
+fn run_refuses_a_personal_token_naming_login() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = dir.path().join("absent.toml");
+    let output = Command::new(env!("CARGO_BIN_EXE_savvagent-runner"))
+        .args(["run", "--config", missing.to_str().expect("utf-8")])
+        .args([
+            "--runs-dir",
+            dir.path().join("runs").to_str().expect("utf-8"),
+        ])
+        .env("SAVVAGENT_TOKEN", "fake-savvagent-token-0001")
+        .env("DBUS_SESSION_BUS_ADDRESS", NO_KEYRING)
+        .env("ANTHROPIC_API_KEY", "fake-anthropic-key-0002")
+        .env("GH_TOKEN", "fake-github-token-0003")
+        .output()
+        .expect("the savvagent-runner binary runs");
+    assert!(!output.status.success());
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("SAVVAGENT_TOKEN"), "{err}");
+    assert!(err.contains("savvagent-runner login"), "{err}");
+    assert!(
+        !err.contains("cannot read"),
+        "refused before the config: {err}"
+    );
+    assert!(!err.contains("fake-savvagent-token-0001"), "{err}");
 }
 
 #[test]
@@ -319,11 +353,7 @@ fn run_refuses_a_config_with_a_secret_field_and_never_echoes_it() {
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("unknown field"), "{err}");
     assert!(!err.contains("fake-pasted-secret-9999"), "{err}");
-    for fake in [
-        "fake-savvagent-token-0001",
-        "fake-anthropic-key-0002",
-        "fake-github-token-0003",
-    ] {
+    for fake in ["fake-anthropic-key-0002", "fake-github-token-0003"] {
         assert!(!err.contains(fake), "{err}");
     }
 }
@@ -336,7 +366,8 @@ fn run_installs_the_log_before_reading_the_config() {
     let output = Command::new(env!("CARGO_BIN_EXE_savvagent-runner"))
         .args(["run", "--config", missing.to_str().expect("utf-8")])
         .args(["--runs-dir", runs.to_str().expect("utf-8")])
-        .env("SAVVAGENT_TOKEN", "fake-savvagent-token-0001")
+        .env_remove("SAVVAGENT_TOKEN")
+        .env("DBUS_SESSION_BUS_ADDRESS", NO_KEYRING)
         .env("ANTHROPIC_API_KEY", "fake-anthropic-key-0002")
         .env("GH_TOKEN", "fake-github-token-0003")
         .env("SAVVAGENT_RUNNER_LOG", "warn,=[")
