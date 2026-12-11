@@ -1,5 +1,6 @@
 //! The runner-side model endpoint (RUN-16): the agent reaches the model API through it, so the
-//! real API key never enters the sandbox.
+//! real credential (an API key, or a Claude subscription's OAuth token, RUN-35) never enters the
+//! sandbox.
 //!
 //! The agent's sandbox gets `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>` and, as its API key, a
 //! per-run token ([`ModelProxy::token`]). The sandbox bridges that loopback port to this proxy in
@@ -26,7 +27,9 @@
 //! 6. passes on only the `anthropic-beta` flags in [`ALLOWED_BETAS`] (the ones the pinned Claude
 //!    Code sends), dropping the others;
 //! 7. sends the request, byte for byte as checked, to `api.anthropic.com:443` over TLS with only
-//!    the headers in [`FORWARDED_HEADERS`], the real key in `x-api-key` and `connection: close`;
+//!    the headers in [`FORWARDED_HEADERS`], the real credential and `connection: close`. An API
+//!    key goes in `x-api-key`; an OAuth token goes in `authorization: Bearer`, with [`OAUTH_BETA`]
+//!    added to the `anthropic-beta` flags (the proxy adds it: the agent never sends it);
 //! 8. relays the response back until the upstream closes, and stops soon after the client goes
 //!    away (the sandbox's end shuts its connections down).
 //!
@@ -36,7 +39,8 @@
 //! carries the key.
 //!
 //! Spend is not metered here: `--max-budget-usd` binds Claude Code, not a process in the sandbox
-//! that calls the proxy itself, so the key's own spend cap is the hard limit.
+//! that calls the proxy itself, so the key's own spend cap is the hard limit. A subscription's
+//! OAuth token has no spend cap, only the subscription's usage limits.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
@@ -47,7 +51,7 @@ use std::time::{Duration, Instant};
 
 use savvagent_sandbox::LoopbackService;
 
-use crate::adapter::{AgentError, ApiKey};
+use crate::adapter::{AgentError, ModelCredential};
 
 /// The model API host the proxy forwards to, over TLS on port 443.
 pub const MODEL_HOST: &str = "api.anthropic.com";
@@ -75,6 +79,11 @@ pub const ALLOWED_BETAS: &[&str] = &[
     "effort-2025-11-24",
     "thinking-display-updates-2026-08-18",
 ];
+/// The `anthropic-beta` flag the model API requires with an OAuth token. The proxy adds it
+/// itself when it authenticates with one; an agent that sends it has it dropped like any flag
+/// not in [`ALLOWED_BETAS`]. It may change between Claude Code versions: re-check it whenever
+/// [`ALLOWED_BETAS`] is re-checked against the pinned Claude Code.
+pub const OAUTH_BETA: &str = "oauth-2025-04-20";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long either side may stay silent once the request is under way. Long enough for a model
 /// stream that pauses while the model thinks; the same as the egress proxy's.
@@ -112,7 +121,7 @@ enum Upstream {
 
 /// The loopback endpoint one agent run talks to instead of the model API. See the module docs.
 pub struct ModelProxy {
-    key: ApiKey,
+    credential: ModelCredential,
     token: String,
     upstream: Upstream,
     in_flight: Arc<AtomicUsize>,
@@ -145,7 +154,7 @@ impl Drop for InFlight {
 impl std::fmt::Debug for ModelProxy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ModelProxy")
-            .field("key", &self.key)
+            .field("credential", &self.credential)
             .field("token", &"[REDACTED]")
             .finish_non_exhaustive()
     }
@@ -165,8 +174,8 @@ fn new_token() -> Result<String, AgentError> {
 }
 
 impl ModelProxy {
-    /// A proxy to [`MODEL_HOST`] that adds `api_key`, with a fresh token.
-    pub fn new(api_key: ApiKey) -> Result<Self, AgentError> {
+    /// A proxy to [`MODEL_HOST`] that adds `credential`, with a fresh token.
+    pub fn new(credential: impl Into<ModelCredential>) -> Result<Self, AgentError> {
         let roots = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
@@ -177,7 +186,7 @@ impl ModelProxy {
             .with_root_certificates(roots)
             .with_no_client_auth();
         Ok(Self {
-            key: api_key,
+            credential: credential.into(),
             token: new_token()?,
             upstream: Upstream::Tls {
                 host: MODEL_HOST,
@@ -189,9 +198,9 @@ impl ModelProxy {
     }
 
     #[cfg(test)]
-    fn plain(api_key: ApiKey, addr: std::net::SocketAddr) -> Self {
+    fn plain(credential: impl Into<ModelCredential>, addr: std::net::SocketAddr) -> Self {
         Self {
-            key: api_key,
+            credential: credential.into(),
             token: new_token().expect("token"),
             upstream: Upstream::Plain(addr),
             in_flight: Arc::new(AtomicUsize::new(0)),
@@ -306,7 +315,7 @@ impl ModelProxy {
     }
 
     /// The head sent upstream: the request line as received, then the kept headers, then the
-    /// host, the key, the checked length and `connection: close`.
+    /// host, the credential, the checked length and `connection: close`.
     fn upstream_head(&self, req: &Request) -> Vec<u8> {
         let mut head = format!(
             "{} {} HTTP/1.1\r\nhost: {}\r\n",
@@ -329,13 +338,23 @@ impl ModelProxy {
                 head.push_str("\r\n");
             }
         }
+        // One decision per credential: the header it travels in, and the flag it needs.
+        let (auth_header, beta) = match &self.credential {
+            ModelCredential::ApiKey(_) => ("x-api-key: ", None),
+            ModelCredential::OAuthToken(_) => ("authorization: Bearer ", Some(OAUTH_BETA)),
+        };
+        if let Some(flag) = beta
+            && !betas.contains(&flag)
+        {
+            betas.push(flag);
+        }
         if !betas.is_empty() {
             head.push_str("anthropic-beta: ");
             head.push_str(&betas.join(","));
             head.push_str("\r\n");
         }
-        head.push_str("x-api-key: ");
-        head.push_str(self.key.expose());
+        head.push_str(auth_header);
+        head.push_str(self.credential.expose());
         head.push_str("\r\n");
         if req.method == "POST" || req.length > 0 {
             head.push_str(&format!("content-length: {}\r\n", req.length));
@@ -803,6 +822,7 @@ fn parse_head(head: &[u8]) -> Result<Request, Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapter::{ApiKey, OAuthToken};
     use std::net::TcpListener;
     use std::sync::mpsc;
     use std::thread;
@@ -910,6 +930,80 @@ mod tests {
         );
         assert!(out.starts_with("HTTP/1.1 200"), "{out}");
         let got = String::from_utf8(rx.recv().expect("upstream")).expect("utf8");
+        assert!(!got.to_ascii_lowercase().contains("authorization"), "{got}");
+        assert!(got.contains(&format!("x-api-key: {KEY}\r\n")), "{got}");
+    }
+
+    const OAUTH: &str = "sk-ant-oat01-subscription-token-for-tests-only";
+
+    /// RUN-35: with a subscription's OAuth token the request goes upstream with the token as a
+    /// bearer and the OAuth beta flag, and with no `x-api-key` and no run token.
+    #[test]
+    fn a_subscription_token_goes_upstream_as_a_bearer() {
+        let (addr, rx) = fake_upstream(OK);
+        let p = Arc::new(ModelProxy::plain(
+            OAuthToken::new(OAUTH).expect("token"),
+            addr,
+        ));
+        for auth in [
+            format!("x-api-key: {}", p.token()),
+            format!("Authorization: Bearer {}", p.token()),
+        ] {
+            let auth = format!(
+                "{auth}\r\nanthropic-beta: claude-code-20250219,oauth-2025-04-20,files-api-2025-04-14"
+            );
+            let out = send(&p, &post(&auth, "{\"a\":1}"));
+            assert!(out.starts_with("HTTP/1.1 200 OK"), "{out}");
+            let got = String::from_utf8(rx.recv().expect("upstream")).expect("utf8");
+            assert!(
+                got.contains(&format!("authorization: Bearer {OAUTH}\r\n")),
+                "{got}"
+            );
+            assert_eq!(
+                got.to_ascii_lowercase().matches("authorization").count(),
+                1,
+                "{got}"
+            );
+            assert!(!got.to_ascii_lowercase().contains("x-api-key"), "{got}");
+            assert!(!got.contains(p.token()), "the token went upstream: {got}");
+            assert!(
+                got.contains("anthropic-beta: claude-code-20250219,oauth-2025-04-20\r\n"),
+                "{got}"
+            );
+            assert!(!got.contains("files-api"), "{got}");
+            assert!(got.ends_with("\r\n\r\n{\"a\":1}"), "{got}");
+        }
+        // With no flag from the agent at all, the OAuth flag is still sent.
+        let out = send(&p, &post(&format!("x-api-key: {}", p.token()), "{}"));
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        let got = String::from_utf8(rx.recv().expect("upstream")).expect("utf8");
+        assert!(
+            got.contains("anthropic-beta: oauth-2025-04-20\r\n"),
+            "{got}"
+        );
+        // A wrong run token still never reaches upstream.
+        let out = send(&p, &post(&format!("Authorization: Bearer {OAUTH}"), "{}"));
+        assert!(out.starts_with("HTTP/1.1 401"), "{out}");
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    /// With an API key the OAuth flag is the agent's to send, and it is not allowed: dropped.
+    #[test]
+    fn an_agent_sent_oauth_flag_is_dropped_with_an_api_key() {
+        let (addr, rx) = fake_upstream(OK);
+        let p = proxy(addr);
+        let auth = format!(
+            "x-api-key: {}\r\nanthropic-beta: oauth-2025-04-20,effort-2025-11-24",
+            p.token()
+        );
+        let out = send(&p, &post(&auth, "{}"));
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        let got = String::from_utf8(rx.recv().expect("upstream")).expect("utf8");
+        assert!(
+            got.contains("anthropic-beta: effort-2025-11-24\r\n"),
+            "{got}"
+        );
+        assert!(!got.contains("oauth"), "{got}");
         assert!(!got.to_ascii_lowercase().contains("authorization"), "{got}");
         assert!(got.contains(&format!("x-api-key: {KEY}\r\n")), "{got}");
     }
@@ -1386,5 +1480,8 @@ mod tests {
         assert_eq!(a.token().len(), TOKEN_PREFIX.len() + 64);
         let dbg = format!("{a:?}");
         assert!(!dbg.contains(KEY) && !dbg.contains(a.token()), "{dbg}");
+        let c = ModelProxy::new(OAuthToken::new(OAUTH).expect("token")).expect("proxy");
+        let dbg = format!("{c:?}");
+        assert!(!dbg.contains(OAUTH) && !dbg.contains(c.token()), "{dbg}");
     }
 }

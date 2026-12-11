@@ -18,12 +18,14 @@ use savvagent_run_store::RunStore;
 use savvagent_runner_agent::claude::{ClaudeCodeAdapter, ClaudeConfig, MODEL_PORT, stream};
 use savvagent_runner_agent::launch::{LaunchSpec, LaunchedProcess, Launcher};
 use savvagent_runner_agent::{
-    AgentAdapter, AgentError, AgentEvent, AgentRun, ApiKey, ExecStatus, RunRequest,
+    AgentAdapter, AgentError, AgentEvent, AgentRun, ApiKey, ExecStatus, ModelCredential,
+    OAuthToken, RunRequest,
 };
 use serde_json::json;
 use time::OffsetDateTime;
 
 const KEY: &str = "sk-ant-test-0000000000000000000000000000";
+const OAUTH: &str = "sk-ant-oat01-test-000000000000000000000000";
 const EPOCH: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
 
 fn fixture(name: &str) -> PathBuf {
@@ -344,8 +346,15 @@ impl Setup {
     }
 
     fn adapter(&self, launcher: Arc<FakeLauncher>) -> ClaudeCodeAdapter {
-        let config =
-            ClaudeConfig::new(&self.program, ApiKey::new(KEY).expect("key")).expect("config");
+        self.adapter_with(launcher, ApiKey::new(KEY).expect("key"))
+    }
+
+    fn adapter_with(
+        &self,
+        launcher: Arc<FakeLauncher>,
+        credential: impl Into<ModelCredential>,
+    ) -> ClaudeCodeAdapter {
+        let config = ClaudeConfig::new(&self.program, credential).expect("config");
         ClaudeCodeAdapter::new(config, launcher)
     }
 
@@ -701,6 +710,47 @@ fn the_transcript_gets_raw_lines_with_the_key_and_token_redacted() {
     assert!(!text.contains(&token_of(&launcher.spec(0))));
 }
 
+/// RUN-35: a subscription's OAuth token is kept like the key: the sandbox gets only the run's
+/// token, and the transcript has the OAuth token redacted.
+#[test]
+fn a_subscription_token_stays_out_of_the_sandbox_and_the_transcript() {
+    let s = setup();
+    let store = RunStore::open(s.root().join("runs"));
+    let job = store
+        .create_run("job-8", "RUN-8", OffsetDateTime::now_utc())
+        .expect("run");
+    let script = format!(
+        r#"printf '{{"type":"user","note":"oauth {OAUTH} token %s"}}\n' "$ANTHROPIC_API_KEY"; exit 3"#
+    );
+    let launcher = FakeLauncher::new(&s.root(), [Script::Shell(script)]);
+    let mut req = s.request("c");
+    req.transcript = Some(job.clone());
+    let run = s
+        .adapter_with(
+            Arc::clone(&launcher),
+            OAuthToken::new(OAUTH).expect("token"),
+        )
+        .start(req)
+        .expect("start");
+    until_exit(run.as_ref());
+    let spec = launcher.spec(0);
+    for (name, value) in &spec.env {
+        assert!(
+            !value.to_string_lossy().contains(OAUTH),
+            "{name} holds the OAuth token"
+        );
+    }
+    for arg in strings(&spec.args) {
+        assert!(!arg.contains(OAUTH), "an argument holds the OAuth token");
+    }
+    let token = token_of(&spec);
+    assert!(token.starts_with("savvagent-run-"), "{token}");
+    assert!(!format!("{spec:?}").contains(OAUTH));
+    let text = std::fs::read_to_string(job.dir().join("transcript.jsonl")).expect("transcript");
+    assert!(text.contains("oauth [REDACTED] token [REDACTED]"), "{text}");
+    assert!(!text.contains(OAUTH) && !text.contains(&token), "{text}");
+}
+
 #[test]
 fn a_bad_budget_is_refused() {
     let s = setup();
@@ -770,7 +820,26 @@ fn api_keys_are_never_printed_and_never_empty() {
     assert_eq!(format!("{key:?}"), "ApiKey([REDACTED])");
     for bad in ["", "   ", "a\nb"] {
         assert!(ApiKey::new(bad).is_err(), "{bad:?}");
+        assert!(OAuthToken::new(bad).is_err(), "{bad:?}");
     }
+    for bad in [
+        "sk-ant oat",
+        "\u{201c}sk-ant-oat01\u{201d}",
+        "abc=def",
+        "==",
+        "tok\u{e9}n",
+    ] {
+        assert!(OAuthToken::new(bad).is_err(), "{bad:?}");
+    }
+    assert!(OAuthToken::new("sk-ant-oat01-Ab_9.~+/xyz==").is_ok());
+    let token = OAuthToken::new(OAUTH).expect("token");
+    assert_eq!(format!("{token:?}"), "OAuthToken([REDACTED])");
+    let credential = ModelCredential::from(token);
+    assert_eq!(credential.expose(), OAUTH);
+    assert_eq!(credential.kind(), "Claude subscription OAuth token");
+    assert!(!format!("{credential:?}").contains(OAUTH));
+    let credential = ModelCredential::from(key);
+    assert_eq!(credential.kind(), "Anthropic API key");
 }
 
 #[test]

@@ -13,10 +13,11 @@
 //! - **No outside settings.** `--setting-sources ""` loads no user, project or local settings
 //!   (their hooks, permissions and MCP servers), and `CLAUDE_CONFIG_DIR` points at the run's own
 //!   `agent_home`, so nothing an earlier job left in the slot's home is read.
-//! - **Credentials.** The API key never enters the sandbox (RUN-16). Each run starts a
-//!   [`ModelProxy`] in the runner, reached inside the sandbox on `127.0.0.1:`[`MODEL_PORT`]:
-//!   `ANTHROPIC_BASE_URL` points there and `ANTHROPIC_API_KEY` holds the run's token, which only
-//!   that proxy accepts; it adds the real key on the runner side. The token travels in the
+//! - **Credentials.** The model credential (an API key, or a subscription's OAuth token, RUN-35)
+//!   never enters the sandbox (RUN-16). Each run starts a [`ModelProxy`] in the runner, reached
+//!   inside the sandbox on `127.0.0.1:`[`MODEL_PORT`]: `ANTHROPIC_BASE_URL` points there and
+//!   `ANTHROPIC_API_KEY` holds the run's token, which only that proxy accepts; it adds the real
+//!   credential on the runner side. The token travels in the
 //!   sandbox environment (on the helper's stdin, never in argv) and is redacted from the
 //!   transcript like the key. It is the only credential the sandbox has.
 //! - **Egress.** Only the request's extra rules: the model API is reached through the proxy, not
@@ -50,7 +51,9 @@ use savvagent_run_store::Run;
 use savvagent_sandbox::ExecStatus;
 use time::OffsetDateTime;
 
-use crate::adapter::{AdapterInfo, AgentAdapter, AgentError, AgentRun, ApiKey, RunRequest};
+use crate::adapter::{
+    AdapterInfo, AgentAdapter, AgentError, AgentRun, ModelCredential, RunRequest,
+};
 use crate::event::AgentEvent;
 use crate::launch::{LaunchSpec, LaunchedProcess, Launcher};
 use crate::model_proxy::ModelProxy;
@@ -96,15 +99,19 @@ const QUIET_ENV: &[(&str, &str)] = &[
 #[derive(Clone, Debug)]
 pub struct ClaudeConfig {
     program: PathBuf,
-    api_key: ApiKey,
+    credential: ModelCredential,
     model: Option<String>,
 }
 
 impl ClaudeConfig {
     /// `program` is the `claude` binary; it is resolved to its real file (the usual
     /// `~/.local/bin/claude` is a symlink into a versions directory), whose directory is made
-    /// visible in the sandbox.
-    pub fn new(program: impl AsRef<Path>, api_key: ApiKey) -> Result<Self, AgentError> {
+    /// visible in the sandbox. `credential` is what the run's model endpoint authenticates
+    /// upstream with: an [`ApiKey`](crate::ApiKey) or an [`OAuthToken`](crate::OAuthToken).
+    pub fn new(
+        program: impl AsRef<Path>,
+        credential: impl Into<ModelCredential>,
+    ) -> Result<Self, AgentError> {
         let program = program.as_ref();
         if !program.is_absolute() {
             return Err(AgentError::Invalid(format!(
@@ -124,7 +131,7 @@ impl ClaudeConfig {
         }
         Ok(Self {
             program,
-            api_key,
+            credential: credential.into(),
             model: None,
         })
     }
@@ -313,12 +320,13 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 "max_budget_usd must be positive".into(),
             ));
         }
-        let model = Arc::new(ModelProxy::new(self.config.api_key.clone())?);
+        let model = Arc::new(ModelProxy::new(self.config.credential.clone())?);
         if let Some(run) = &req.transcript {
-            if !run.register_secret(self.config.api_key.expose()) {
-                return Err(AgentError::Invalid(
-                    "the API key is too short to be redacted from the transcript".into(),
-                ));
+            if !run.register_secret(self.config.credential.expose()) {
+                return Err(AgentError::Invalid(format!(
+                    "the {} is too short to be redacted from the transcript",
+                    self.config.credential.kind()
+                )));
             }
             // Long enough by construction; a false return can't happen.
             let _ = run.register_secret(model.token());
