@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["termios"] }
 savvagent-run-store = { path = "../run-store" }
 savvagent-runner-agent = { path = "../runner-agent" }
 savvagent-runner-config = { path = "../runner-config" }
