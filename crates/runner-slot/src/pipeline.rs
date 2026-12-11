@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use savvagent_run_store::{Phase, Run, StoreError};
-use savvagent_runner_agent::RunRequest;
 use savvagent_runner_agent::contract::{Baseline, Contract, RetryContext};
+use savvagent_runner_agent::{CredentialCheck, RunRequest};
 use savvagent_runner_config::RunnerConfig;
 use savvagent_runner_deliver::{DeliverContext, DeliverStep, deliver};
 use savvagent_runner_mcp::tower::{Escalation, EscalationKind};
@@ -51,6 +51,9 @@ pub(crate) enum Ended {
     },
     /// The claim was lost (or the runner is stopping): the run's phase is left to the async half.
     Lost,
+    /// Phase `failed`: the model API refused the runner's credential (RUN-43). The job did
+    /// nothing wrong: hand it back, and stop claiming work no job could finish.
+    CredentialRejected,
 }
 
 /// Sent to the async half: post the phase notes up to the first `at_len` timeline entries, with
@@ -160,6 +163,10 @@ fn capped_prefix(prefix: &str) -> String {
     cut
 }
 
+/// The reason on the phase note of a run whose agent the model API refused (RUN-43).
+pub(crate) const CREDENTIAL_REJECTED: &str =
+    "the model API refused the runner's credential; the job is handed back";
+
 /// The fixed texts `fail_job` gets for a runner failure, by source: the detail goes only to the
 /// log and the run record.
 fn runner_error(source: &str) -> String {
@@ -248,6 +255,48 @@ impl Pipeline {
             kind,
             error,
         }
+    }
+
+    /// Whether the runner's own check finds the credential refused, after the agent looked
+    /// refused. Anything else (taken, or no clear answer) leaves the job to end as it would have,
+    /// so a job whose agent fakes a refusal is failed like any other, never handed back.
+    fn credential_confirmed(&self) -> bool {
+        let check = self.tools.adapter.check_credential();
+        let recorded = self.run.append_event(&serde_json::json!({
+            "kind": "slot",
+            "action": "credential_check",
+            "result": format!("{check:?}").to_lowercase(),
+        }));
+        if let Err(err) = recorded {
+            tracing::warn!(job = %self.job, error = %err, "could not record the credential check");
+        }
+        if check != CredentialCheck::Rejected {
+            tracing::warn!(
+                job = %self.job,
+                ?check,
+                "the agent looked refused by the model API, but the runner's own check does not \
+                 confirm it; the job goes on"
+            );
+        }
+        check == CredentialCheck::Rejected
+    }
+
+    /// The model API refused the credential: the run ends here, before any retry or verify (a
+    /// missing report would otherwise spend the job's retry on an agent that never ran).
+    fn credential_rejected(&self) -> Ended {
+        tracing::warn!(job = %self.job, "the model API refused the credential; ending the run");
+        let recorded = self.run.append_event(&serde_json::json!({
+            "kind": "slot",
+            "action": "credential_rejected",
+        }));
+        if let Err(err) = recorded {
+            tracing::warn!(job = %self.job, error = %err, "could not record the refusal");
+        }
+        if let Err(err) = self.enter(Phase::Failed) {
+            tracing::error!(job = %self.job, error = %err, "could not mark the run failed");
+        }
+        self.progress(Some(CREDENTIAL_REJECTED));
+        Ended::CredentialRejected
     }
 
     /// The runner escalated (budget, scope, retries exhausted): a decision for a person.
@@ -427,6 +476,11 @@ impl Pipeline {
                 Ok(agent) => agent,
                 Err(err) => return self.tool_error("agent start", &err),
             };
+            // The runner checks the credential itself at most once per agent: the agent could
+            // otherwise have it check over and over. A check that finds nothing either way (a
+            // network blip) is not repeated for this agent: the job then ends as usual, and the
+            // next job's agent checks again.
+            let mut credential_checked = false;
 
             'agent: loop {
                 let outcome = match supervisor.run_attempt(&mut *agent, &mut ChannelSource) {
@@ -440,6 +494,19 @@ impl Pipeline {
                         return self.tool_error("supervise", &err);
                     }
                 };
+                // Before the outcome is acted on: a refused credential is no reason to retry,
+                // escalate or verify. The agent's word is only a suspicion (the sandbox can fake
+                // it), so the runner's own check decides. A stopped run is the claim's or the
+                // runner's to end.
+                if !matches!(outcome, Outcome::Stopped { .. })
+                    && !credential_checked
+                    && agent.credential_suspected()
+                {
+                    credential_checked = true;
+                    if self.credential_confirmed() {
+                        return self.credential_rejected();
+                    }
+                }
                 match outcome {
                     Outcome::Exited { .. } => {}
                     Outcome::Retry { context, note } => {

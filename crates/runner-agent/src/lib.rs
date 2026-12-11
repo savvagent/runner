@@ -20,8 +20,8 @@ pub mod launch;
 pub mod model_proxy;
 
 pub use adapter::{
-    AdapterInfo, AgentAdapter, AgentError, AgentRun, ApiKey, ModelCredential, OAuthToken,
-    RunRequest,
+    AdapterInfo, AgentAdapter, AgentError, AgentRun, ApiKey, CredentialCheck, ModelCredential,
+    OAuthToken, RunRequest,
 };
 pub use event::AgentEvent;
 pub use savvagent_sandbox::ExecStatus;

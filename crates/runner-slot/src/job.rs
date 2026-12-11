@@ -57,6 +57,10 @@ pub struct JobEnv {
     pub tools: SlotTools,
     pub identity: CommitIdentity,
     pub settings: RunnerSettings,
+    /// The line logged when the model API refuses the credential (see [`Runner`]).
+    ///
+    /// [`Runner`]: crate::Runner
+    pub credential_notice: Arc<str>,
 }
 
 impl JobEnv {
@@ -377,6 +381,16 @@ async fn finish(
             }
             JobEnd::Resolved
         }
+        Ended::CredentialRejected => {
+            // Before anything that waits on Tower, so no other slot claims a job meanwhile;
+            // logged by the first job only.
+            if dispatcher.stop_claiming() {
+                tracing::error!("{}", env.credential_notice);
+            }
+            notifier.sync(&api, run, None).await;
+            resolve_repended(dispatcher, job, run).await;
+            JobEnd::Resolved
+        }
         Ended::Lost => {
             // A runner that is stopping writes nothing: its next start fails the job as
             // `runner restarted`. A lost claim ends the run, and tells Tower nothing.
@@ -523,6 +537,51 @@ pub(crate) async fn resolve_failed(
     }
     dispatcher.keeper().release(job);
     tracing::error!(job, "the job could not be failed; its claim was let go");
+}
+
+/// The `fail_job` error of a job the model API refused that could not be re-pended.
+pub(crate) const CREDENTIAL_NOT_REPENDED: &str =
+    "runner error: the model API refused the runner's credential";
+
+/// Hands `job` back to the queue (RUN-43): the job did nothing wrong, so it is re-pended, not
+/// failed, and needs no person to re-pend it. Tried twice; a claim refusal means the claim is
+/// not ours any more. When it cannot be re-pended the job is failed as the runner's own error,
+/// so the claim is never left held with nobody working it.
+async fn resolve_repended(dispatcher: &Dispatcher, job: &str, run: &Run) {
+    for attempt in 1..=2 {
+        match dispatcher.resolve(job, Resolution::Repend).await {
+            Ok(()) => {
+                tracing::info!(job, "the job was handed back to the queue");
+                return;
+            }
+            Err(DispatchError::Mcp(err)) if err.is_claim_refusal() => {
+                // An earlier attempt may have got through: the job is then pending (or taken).
+                tracing::info!(
+                    job,
+                    "the claim is no longer ours; the job is not re-pended here"
+                );
+                return;
+            }
+            Err(DispatchError::NotHeld(_)) => {
+                tracing::warn!(job, "no claim is held for the job any more");
+                return;
+            }
+            Err(err) => tracing::warn!(
+                job,
+                attempt,
+                kind = dispatch_kind(&err),
+                "could not re-pend the job"
+            ),
+        }
+    }
+    resolve_failed(
+        dispatcher,
+        job,
+        Some(run),
+        FailureKind::ToolError,
+        CREDENTIAL_NOT_REPENDED,
+    )
+    .await;
 }
 
 /// After a claim refusal: was the job already finished by an earlier attempt?

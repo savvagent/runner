@@ -94,6 +94,32 @@ impl ModelSecret {
         }
     }
 
+    /// The line `run` logs when the model API refuses this credential (RUN-43): what it is, that
+    /// the runner has stopped taking work, and how to replace it. Never the value.
+    pub fn rejected_notice(&self) -> String {
+        let replace = match self {
+            Self::ApiKey(_) => format!(
+                "replace the key with `secret-tool store --label=savvagent-runner service \
+                 savvagent-runner kind {}` (or set {} where `run` starts)",
+                auth::ANTHROPIC_KEY_KIND,
+                auth::ANTHROPIC_KEY_ENV,
+            ),
+            Self::OAuthToken(_) => format!(
+                "make a new token with `claude setup-token` and store it with `secret-tool store \
+                 --label=savvagent-runner service savvagent-runner kind {}` (or set {} where \
+                 `run` starts)",
+                auth::CLAUDE_OAUTH_TOKEN_KIND,
+                auth::CLAUDE_OAUTH_TOKEN_ENV,
+            ),
+        };
+        format!(
+            "savvagent-runner: the model API refused the {what} (401 or 403), so this runner \
+             claims no more jobs; jobs already running finish or are handed back. To go on, \
+             {replace}, then start `savvagent-runner run` again",
+            what = self.what(),
+        )
+    }
+
     fn secret(&self) -> &Secret {
         match self {
             Self::ApiKey(secret) | Self::OAuthToken(secret) => secret,
@@ -617,6 +643,7 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>, all: bool) -> Res
     let refresh = refresh_token(&store)?;
     let repos = build_repos(&config, &layout, &secrets.github, &store)?;
     let credential = secrets.model.credential()?;
+    let credential_notice = secrets.model.rejected_notice();
     let ids = SubordinateIds::for_current_user().map_err(ctx("subordinate ids"))?;
     let slots = (1..=config.slots)
         .map(|n| build_slot(&config, &layout, &ids, n, &credential))
@@ -679,6 +706,7 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>, all: bool) -> Res
             slots,
             identity,
             settings: RunnerSettings::default(),
+            credential_notice,
         }
         .run({
             // Stops on a signal, or when the session ends: nothing can reach Savvagent then.
@@ -844,6 +872,37 @@ mod tests {
                 .contains("Claude subscription OAuth token is too short"),
             "{err}"
         );
+    }
+
+    /// RUN-43: the line logged when the model API refuses the credential names its kind and the
+    /// command that replaces that kind, on one line, without the value.
+    #[test]
+    fn the_rejected_notice_names_the_kind_and_its_fix_but_no_secret() {
+        let key = ModelSecret::ApiKey(Secret::new("fake-anthropic-key-0002"));
+        let token = ModelSecret::OAuthToken(Secret::new("sk-ant-oat01-fake-token-0004"));
+        for (model, value, fix) in [
+            (
+                &key,
+                "fake-anthropic-key-0002",
+                "secret-tool store --label=savvagent-runner service savvagent-runner kind \
+                 anthropic-api-key",
+            ),
+            (
+                &token,
+                "sk-ant-oat01-fake-token-0004",
+                "secret-tool store --label=savvagent-runner service savvagent-runner kind \
+                 claude-oauth-token",
+            ),
+        ] {
+            let notice = model.rejected_notice();
+            assert!(notice.contains(model.what()), "{notice}");
+            assert!(notice.contains(fix), "{notice}");
+            assert!(notice.contains("claims no more jobs"), "{notice}");
+            assert!(!notice.contains(value), "{notice}");
+            assert!(!notice.contains('\n'), "{notice}");
+        }
+        assert!(token.rejected_notice().contains("claude setup-token"));
+        assert!(!key.rejected_notice().contains("claude-oauth-token"));
     }
 
     /// RUN-35: the API key wins when both are set (and the token is then not looked up), the

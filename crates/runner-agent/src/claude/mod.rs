@@ -52,7 +52,7 @@ use savvagent_sandbox::ExecStatus;
 use time::OffsetDateTime;
 
 use crate::adapter::{
-    AdapterInfo, AgentAdapter, AgentError, AgentRun, ModelCredential, RunRequest,
+    AdapterInfo, AgentAdapter, AgentError, AgentRun, CredentialCheck, ModelCredential, RunRequest,
 };
 use crate::event::AgentEvent;
 use crate::launch::{LaunchSpec, LaunchedProcess, Launcher};
@@ -311,6 +311,12 @@ impl AgentAdapter for ClaudeCodeAdapter {
         }
     }
 
+    fn check_credential(&self) -> CredentialCheck {
+        // A proxy of its own: the check shares nothing with any run's.
+        ModelProxy::new(self.config.credential.clone())
+            .map_or(CredentialCheck::Unknown, |proxy| proxy.check_credential())
+    }
+
     fn start(&self, req: RunRequest) -> Result<Box<dyn AgentRun>, AgentError> {
         refuse_managed_config()?;
         if let Some(usd) = req.max_budget_usd
@@ -353,6 +359,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
             current: None,
             last: None,
             malformed: Arc::new(AtomicU64::new(0)),
+            rejected: Arc::new(AtomicBool::new(false)),
         };
         run.launch(true, req.contract.into_bytes())?;
         Ok(Box::new(run))
@@ -458,6 +465,9 @@ pub struct ClaudeRun {
     current: Option<Current>,
     last: Option<ExecStatus>,
     malformed: Arc<AtomicU64>,
+    /// Set when a process's `result` said the model API refused the credential (a suspicion:
+    /// see [`AgentRun::credential_suspected`]).
+    rejected: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for ClaudeRun {
@@ -565,7 +575,10 @@ impl ClaudeRun {
             let tx = self.tx.clone();
             let transcript = self.transcript.clone();
             let malformed = Arc::clone(&self.malformed);
-            thread::spawn(move || read_stream(stdout, &tx, transcript.as_deref(), &malformed))
+            let rejected = Arc::clone(&self.rejected);
+            thread::spawn(move || {
+                read_stream(stdout, &tx, transcript.as_deref(), &malformed, &rejected);
+            })
         });
         let errors = stderr.map(|stderr| thread::spawn(move || tail(stderr, STDERR_TAIL_BYTES)));
 
@@ -645,6 +658,10 @@ impl AgentRun for ClaudeRun {
         &self.rx
     }
 
+    fn credential_suspected(&self) -> bool {
+        self.model.credential_rejected() || self.rejected.load(Ordering::SeqCst)
+    }
+
     fn resume(&mut self, message: &str) -> Result<(), AgentError> {
         if self
             .current
@@ -686,12 +703,15 @@ impl Drop for ClaudeRun {
     }
 }
 
-/// Read stream lines until EOF: tee each to the transcript, map it and send its events.
+/// Read stream lines until EOF: tee each to the transcript, map it and send its events. A
+/// `result` saying the model API refused the credential sets `rejected` before its events are
+/// sent, so it is set before the process's `Exit` (sent once this returns).
 fn read_stream(
     stdout: Box<dyn Read + Send>,
     tx: &Sender<AgentEvent>,
     transcript: Option<&Transcript>,
     malformed: &AtomicU64,
+    rejected: &AtomicBool,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
@@ -713,6 +733,10 @@ fn read_stream(
         }
         if let Some(t) = transcript {
             t.append(text.as_bytes());
+        }
+        // Only a line naming the field is parsed a second time.
+        if text.contains("\"api_error_") && stream::rejects_credential(text) {
+            rejected.store(true, Ordering::SeqCst);
         }
         match stream::map_line(text, OffsetDateTime::now_utc()) {
             Some(events) => {

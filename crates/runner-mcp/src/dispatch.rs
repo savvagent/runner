@@ -53,6 +53,9 @@ pub enum DispatchError {
     UnknownSlot(u32),
     #[error("no claim is held for job {0}")]
     NotHeld(String),
+    /// [`Dispatcher::stop_claiming`] was called: this runner takes no more work.
+    #[error("this runner has stopped claiming work")]
+    ClaimingStopped,
 }
 
 /// A slot's registered identity.
@@ -84,8 +87,16 @@ pub struct ClaimHandle {
 /// How a claim ends.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Resolution {
-    Complete { result: String },
-    Fail { kind: FailureKind, error: String },
+    Complete {
+        result: String,
+    },
+    Fail {
+        kind: FailureKind,
+        error: String,
+    },
+    /// `repend_job`: hand the job back to the queue unharmed, for a failure that was the host's,
+    /// not the job's (RUN-43).
+    Repend,
 }
 
 /// The identity name for `slot`: `<prefix>@<host>.<slot>`. Tower allows 1 to 64 of
@@ -129,6 +140,8 @@ pub struct Dispatcher {
     store: RunStore,
     keeper: ClaimKeeper,
     slots: Vec<SlotIdentity>,
+    /// True once [`Dispatcher::stop_claiming`] was called; a slot waiting for work watches it.
+    stopped: tokio::sync::watch::Sender<bool>,
 }
 
 impl Dispatcher {
@@ -167,7 +180,34 @@ impl Dispatcher {
             store,
             keeper,
             slots,
+            stopped: tokio::sync::watch::Sender::new(false),
         })
+    }
+
+    /// Stops every slot claiming work, for the life of this dispatcher (RUN-43: the model API
+    /// refused the credential, so no job could succeed). A slot waiting in
+    /// [`Dispatcher::next_claim`] wakes from its idle or backoff wait at once; one already
+    /// asking Tower for a claim finishes that one call (a granted claim is always kept, so it is
+    /// resolved like any other), and checks before the next. Every later call returns
+    /// [`DispatchError::ClaimingStopped`]. Claims already held are not touched. True the first
+    /// time only, so exactly one caller reports it.
+    #[must_use]
+    pub fn stop_claiming(&self) -> bool {
+        !self.stopped.send_replace(true)
+    }
+
+    /// Whether [`Dispatcher::stop_claiming`] was called.
+    pub fn claiming_stopped(&self) -> bool {
+        *self.stopped.borrow()
+    }
+
+    /// Sleeps for `delay`, or less when claiming stops meanwhile.
+    async fn pause(&self, delay: Duration) {
+        let mut stopped = self.stopped.subscribe();
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            _ = stopped.wait_for(|stopped| *stopped) => {}
+        }
     }
 
     pub fn identities(&self) -> &[SlotIdentity] {
@@ -211,16 +251,19 @@ impl Dispatcher {
         let identity = self.identity(slot)?.clone();
         let mut backoff = Backoff::new(UNREACHABLE_INITIAL, UNREACHABLE_MAX);
         loop {
+            if self.claiming_stopped() {
+                return Err(DispatchError::ClaimingStopped);
+            }
             match self.claim_round(&identity).await {
                 Ok(Some(handle)) => return Ok(handle),
                 Ok(None) => {
                     backoff.reset();
-                    tokio::time::sleep(IDLE_POLL).await;
+                    self.pause(IDLE_POLL).await;
                 }
                 Err(DispatchError::Mcp(err)) if err.is_transient() => {
                     let delay = backoff.next_delay();
                     tracing::warn!(slot, error = %err, ?delay, "dispatch backing off");
-                    tokio::time::sleep(delay).await;
+                    self.pause(delay).await;
                 }
                 Err(err) => return Err(err),
             }
@@ -235,6 +278,11 @@ impl Dispatcher {
         for repo in &self.config.repos {
             let jobs = self.api.ready(repo, &identity.agent_token).await?;
             for job in jobs {
+                // Checked before each claim: one that Tower granted is always kept (and so
+                // resolved), never dropped on the floor.
+                if self.claiming_stopped() {
+                    return Err(DispatchError::ClaimingStopped);
+                }
                 match self.try_claim(identity, repo, &job).await? {
                     Attempt::Claimed(handle) => return Ok(Some(handle)),
                     Attempt::Next => {}
@@ -375,9 +423,9 @@ impl Dispatcher {
         }))
     }
 
-    /// Completes or fails `job`'s claim, retrying while the endpoint is unreachable. Each attempt
-    /// holds the claim's gate, so it never races a renewal; between attempts the gate is free
-    /// and the keeper keeps renewing. On success the claim is released and its record removed.
+    /// Completes, fails or re-pends `job`'s claim, retrying while the endpoint is unreachable.
+    /// Each attempt holds the claim's gate, so it never races a renewal; between attempts the gate
+    /// is free and the keeper keeps renewing. On success the claim is released and its record removed.
     /// A claim refusal does the same and returns the error. Any other refusal (bad arguments, a
     /// bad token) returns the error and leaves the claim held and renewed, so the caller can
     /// retry with a fixed resolution.
@@ -398,8 +446,13 @@ impl Dispatcher {
                 .or_else(|| self.state.record(job).map(|r| claim_ref(&r)))
                 .ok_or_else(|| McpError::Protocol(format!("no claim is held for job {job}")))?;
             let result = match &resolution {
-                Resolution::Complete { result } => self.api.complete_job(&claim, result).await,
-                Resolution::Fail { kind, error } => self.api.fail_job(&claim, *kind, error).await,
+                Resolution::Complete { result } => {
+                    self.api.complete_job(&claim, result).await.map(drop)
+                }
+                Resolution::Fail { kind, error } => {
+                    self.api.fail_job(&claim, *kind, error).await.map(drop)
+                }
+                Resolution::Repend => self.api.repend_job(&claim).await,
             };
             if result.is_ok() {
                 // Released under the gate, so no renewal follows the final call.

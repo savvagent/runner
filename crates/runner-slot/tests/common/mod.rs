@@ -10,14 +10,15 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use savvagent_run_store::{Phase, Run, RunStore};
 use savvagent_runner_agent::{
-    AdapterInfo, AgentAdapter, AgentError, AgentEvent, AgentRun, ExecStatus, RunRequest,
+    AdapterInfo, AgentAdapter, AgentError, AgentEvent, AgentRun, CredentialCheck, ExecStatus,
+    RunRequest,
 };
 use savvagent_runner_config::RunnerConfig;
 use savvagent_runner_deliver::{
@@ -46,6 +47,8 @@ pub const REPO: &str = "runner";
 /// The test the fake agent names as evidence, and the id the fake quick gate reports as passed.
 pub const EVIDENCE_TEST: &str = "slot::evidence";
 pub const PR_URL: &str = "https://github.com/acme/widgets/pull/7";
+/// The line the runner logs when the model API refuses its credential.
+pub const CREDENTIAL_NOTICE: &str = "test: the model API refused the credential";
 
 /// Runs git in `dir` as a bare environment; its stdout, or its stderr on failure.
 fn git_result(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -469,6 +472,12 @@ pub struct Script {
     pub panic_on_start: bool,
     /// `stop` (SIGKILL) fails: the process may still be running.
     pub stop_fails: bool,
+    /// The model API refused the credential (or the agent says so): the agent exits 1 at once
+    /// with no report, as claude did while the host's subscription token was invalid (RUN-43).
+    /// Whether the runner believes it is [`FakeAdapter::credential`].
+    pub credential_rejected: bool,
+    /// The agent does nothing until this job has been claimed.
+    pub after_claim_of: Option<String>,
 }
 
 impl Script {
@@ -482,6 +491,8 @@ impl Script {
             ignore_sigterm: false,
             panic_on_start: false,
             stop_fails: false,
+            credential_rejected: false,
+            after_claim_of: None,
         }
     }
 
@@ -494,6 +505,8 @@ impl Script {
             ignore_sigterm: false,
             panic_on_start: false,
             stop_fails: false,
+            credential_rejected: false,
+            after_claim_of: None,
         }
     }
 
@@ -502,6 +515,23 @@ impl Script {
             panic_on_start: true,
             ..Self::hangs()
         }
+    }
+
+    /// Refused by the model API: no files, no report, exit 1.
+    pub fn credential_rejected() -> Self {
+        Self {
+            files: Vec::new(),
+            report: None,
+            hang: false,
+            credential_rejected: true,
+            ..Self::hangs()
+        }
+    }
+
+    /// Waits for `job` to be claimed before it does anything.
+    pub fn after_claim_of(mut self, job: &str) -> Self {
+        self.after_claim_of = Some(job.to_owned());
+        self
     }
 
     pub fn stop_failing(mut self) -> Self {
@@ -567,6 +597,10 @@ pub struct FakeAdapter {
     pub starts: Mutex<Vec<String>>,
     /// Each start's `(extra_egress, extra_expose, extra_env)`.
     pub sandboxes: Mutex<Vec<AgentSandbox>>,
+    /// What the runner's own credential check finds (`Unknown` by default).
+    pub credential: Mutex<CredentialCheck>,
+    /// How many times the runner checked the credential.
+    pub credential_checks: AtomicUsize,
 }
 
 /// What a [`RunRequest`] asked of the agent's sandbox.
@@ -580,6 +614,8 @@ impl FakeAdapter {
             logs: Mutex::new(HashMap::new()),
             starts: Mutex::new(Vec::new()),
             sandboxes: Mutex::new(Vec::new()),
+            credential: Mutex::new(CredentialCheck::Unknown),
+            credential_checks: AtomicUsize::new(0),
         })
     }
 
@@ -606,6 +642,11 @@ impl AgentAdapter for FakeAdapter {
             id: "fake",
             version: "0".to_owned(),
         })
+    }
+
+    fn check_credential(&self) -> CredentialCheck {
+        self.credential_checks.fetch_add(1, Ordering::SeqCst);
+        *self.credential.lock().unwrap()
     }
 
     fn start(&self, req: RunRequest) -> Result<Box<dyn AgentRun>, AgentError> {
@@ -636,6 +677,7 @@ impl AgentAdapter for FakeAdapter {
             ignore_sigterm: script.ignore_sigterm,
             stop_fails: script.stop_fails,
             exited: Arc::new(AtomicBool::new(false)),
+            credential_rejected: Arc::new(AtomicBool::new(false)),
         };
         run.append_transcript(format!("the agent wrote: {MARKER}").as_bytes())
             .unwrap();
@@ -644,6 +686,7 @@ impl AgentAdapter for FakeAdapter {
             let fake = Arc::clone(&self.fake);
             let tx = agent.tx.clone();
             let exited = Arc::clone(&agent.exited);
+            let rejected = Arc::clone(&agent.credential_rejected);
             let worktree = req.worktree.clone();
             std::thread::spawn(move || {
                 let started = Instant::now();
@@ -652,7 +695,14 @@ impl AgentAdapter for FakeAdapter {
                         .iter()
                         .any(|c| c.args["job"] == job.as_str())
                 };
-                while !renewed() && started.elapsed() < Duration::from_secs(50) {
+                let claimed = || {
+                    script.after_claim_of.as_ref().is_none_or(|other| {
+                        fake.calls_named("claim_jobs")
+                            .iter()
+                            .any(|c| c.args["jobs"][0] == other.as_str())
+                    })
+                };
+                while !(renewed() && claimed()) && started.elapsed() < Duration::from_secs(50) {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 if exited.swap(true, Ordering::SeqCst) {
@@ -667,6 +717,12 @@ impl AgentAdapter for FakeAdapter {
                     fs::write(worktree.join("report.json"), report).unwrap();
                 }
                 let at = OffsetDateTime::now_utc();
+                if script.credential_rejected {
+                    // Set before the exit, as the adapter does.
+                    rejected.store(true, Ordering::SeqCst);
+                    let _ = tx.send(AgentEvent::Exit { at, code: Some(1) });
+                    return;
+                }
                 let _ = tx.send(AgentEvent::Text { at, chars: 10 });
                 if let Some(cost_usd) = script.cost_usd {
                     let _ = tx.send(AgentEvent::Usage {
@@ -690,6 +746,7 @@ struct FakeAgent {
     ignore_sigterm: bool,
     stop_fails: bool,
     exited: Arc<AtomicBool>,
+    credential_rejected: Arc<AtomicBool>,
 }
 
 impl FakeAgent {
@@ -711,6 +768,10 @@ impl FakeAgent {
 impl AgentRun for FakeAgent {
     fn events(&self) -> &Receiver<AgentEvent> {
         &self.rx
+    }
+
+    fn credential_suspected(&self) -> bool {
+        self.credential_rejected.load(Ordering::SeqCst)
     }
 
     fn resume(&mut self, _message: &str) -> Result<(), AgentError> {
@@ -959,6 +1020,7 @@ impl Host {
             slots: vec![tools; slots as usize],
             identity: identity(),
             settings: RunnerSettings { drain },
+            credential_notice: CREDENTIAL_NOTICE.to_owned(),
         };
         let (stop, rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {

@@ -156,6 +156,17 @@ impl From<OAuthToken> for ModelCredential {
     }
 }
 
+/// What the runner's own check of the model credential found (RUN-43).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialCheck {
+    /// The model API refused it: no job can succeed until the operator replaces it.
+    Rejected,
+    /// The model API took it.
+    Accepted,
+    /// No answer that says either way (another status, no answer, no check at all).
+    Unknown,
+}
+
 /// What preflight found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdapterInfo {
@@ -225,6 +236,13 @@ pub trait AgentAdapter: Send + Sync {
     fn preflight(&self) -> Result<AdapterInfo, AgentError>;
     /// Start the agent on a job.
     fn start(&self, req: RunRequest) -> Result<Box<dyn AgentRun>, AgentError>;
+    /// The runner's own check of the model credential, made outside any sandbox with a request
+    /// nothing in a job shapes (RUN-43). Blocks for up to a network round trip. Ask only once a
+    /// run is [`AgentRun::credential_suspected`]: it is what turns that suspicion into proof.
+    /// The default checks nothing.
+    fn check_credential(&self) -> CredentialCheck {
+        CredentialCheck::Unknown
+    }
 }
 
 /// A started agent.
@@ -232,6 +250,14 @@ pub trait AgentRun: Send {
     /// Every event of the run, across resumes, in order. Each agent process ends with one
     /// [`AgentEvent::Exit`]. The channel stays open for the life of the run.
     fn events(&self) -> &Receiver<AgentEvent>;
+    /// Whether the run looks refused by the model API (a 401, RUN-43). Read once the agent has
+    /// exited. Code in the sandbox can make it so (it chooses its requests, and can write to the
+    /// agent's output), so it is only a suspicion: confirm it with
+    /// [`AgentAdapter::check_credential`] before acting beyond this run. The default never
+    /// suspects.
+    fn credential_suspected(&self) -> bool {
+        false
+    }
     /// Continue the same session with a new message, once the agent has exited. The message is
     /// sent as is: build any message holding text the runner didn't write with
     /// [`contract::resume_message`](crate::contract::resume_message).

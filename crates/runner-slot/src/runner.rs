@@ -8,7 +8,7 @@ use std::time::Duration;
 use savvagent_run_store::Phase;
 use savvagent_runner_config::{MAX_CONFIG_BYTES, RunnerConfig};
 use savvagent_runner_deliver::DeliveryRecord;
-use savvagent_runner_mcp::{ClaimHandle, Dispatcher, FailureKind, recover};
+use savvagent_runner_mcp::{ClaimHandle, DispatchError, Dispatcher, FailureKind, recover};
 use savvagent_runner_supervisor::CommitIdentity;
 use tokio::sync::mpsc::{Sender, UnboundedSender, channel, unbounded_channel};
 use tokio::task::JoinSet;
@@ -53,6 +53,10 @@ pub struct Runner {
     /// Who the runner commits as.
     pub identity: CommitIdentity,
     pub settings: RunnerSettings,
+    /// The one line logged when the model API refuses the credential (RUN-43): which credential
+    /// it was and how to replace it. The runner then claims no more work; every slot stays idle
+    /// until the operator replaces the credential and starts it again. Never holds a secret.
+    pub credential_notice: String,
 }
 
 impl Runner {
@@ -70,7 +74,9 @@ impl Runner {
             slots,
             identity,
             settings,
+            credential_notice,
         } = self;
+        let credential_notice: Arc<str> = Arc::from(credential_notice);
         let registered = dispatcher.identities().len();
         if registered != slots.len() {
             return Err(RunnerError::SlotMismatch {
@@ -142,6 +148,7 @@ impl Runner {
                 tools,
                 identity: identity.clone(),
                 settings,
+                credential_notice: Arc::clone(&credential_notice),
             };
             spawner.envs.insert(slot, env);
             spawner.spawn(&mut slot_tasks, slot, Duration::ZERO);
@@ -262,7 +269,8 @@ fn one_line(text: &str) -> String {
         .collect()
 }
 
-/// One slot: claim a job, run it, repeat.
+/// One slot: claim a job, run it, repeat. Once the dispatcher stops claiming (the model API
+/// refused the credential, RUN-43) the slot stays idle until the runner stops.
 async fn slot_loop(
     env: JobEnv,
     slot: u32,
@@ -293,6 +301,10 @@ async fn slot_loop(
                         fail_after_panic(&env.dispatcher, &job).await;
                     }
                 }
+            }
+            Err(DispatchError::ClaimingStopped) => {
+                tracing::debug!(slot, "claiming has stopped; the slot stays idle");
+                std::future::pending::<()>().await;
             }
             Err(err) => {
                 tracing::warn!(

@@ -449,6 +449,7 @@ impl Inner {
             "claim_jobs" => self.claim_jobs(args),
             "renew_claim" => self.renew_claim(args),
             "complete_job" | "fail_job" => self.finish(tool, args),
+            "repend_job" => self.repend(args),
             "get_job" => {
                 let id = args["job"].as_str().unwrap_or("");
                 let job = self.job_mut(id)?;
@@ -666,6 +667,18 @@ impl Inner {
         job.status = "completed";
         job.claim = None;
         Ok(json!({"issue": {"key": key, "status": "closed"}}))
+    }
+
+    /// `repend_job` by the holder of a live claim: the job is pending again, its attempts kept.
+    /// `refuse_finishes` refuses it too.
+    fn repend(&mut self, args: &Value) -> ToolResult {
+        if let Some(code) = self.refuse_finishes.get(args["job"].as_str().unwrap_or("")) {
+            return Err(refuse(code));
+        }
+        let job = self.held(args, false)?;
+        job.claim = None;
+        job.status = "pending";
+        Ok(json!({ "job": job_json(job) }))
     }
 
     fn finish(&mut self, tool: &str, args: &Value) -> ToolResult {
