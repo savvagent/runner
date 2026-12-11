@@ -309,7 +309,8 @@ impl Pipeline {
             Err(err) => return self.tool_error("prepare", &err),
         };
         cleanup.home = Some(home.clone());
-        // One command for every repository command of the job: bootstrap, gates, evidence.
+        // One command for every repository command of the job: bootstrap, gates, evidence. The
+        // host configuration checked the egress rules at startup, so this fails only on a bug.
         let command = match self.repo.sandbox.command(&home) {
             Ok(command) => command,
             Err(err) => return self.tool_error("prepare", &err),

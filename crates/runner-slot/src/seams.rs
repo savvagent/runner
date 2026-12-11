@@ -21,7 +21,8 @@ use savvagent_sandbox::Executor;
 
 use crate::sandbox::RepoSandbox;
 
-/// What [`Workshop::prepare`] is asked: [`PrepareRequest`], over the workshop's executor.
+/// What [`Workshop::prepare`] is asked: [`PrepareRequest`], with the job's own sandbox command
+/// (the workshop owns only the executor).
 #[derive(Debug, Clone, Copy)]
 pub struct PrepareInputs<'a> {
     /// The runner's clone of the repository.

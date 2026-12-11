@@ -192,7 +192,7 @@ pub struct FakeWorkshop {
     pub full_exits: Arc<Mutex<VecDeque<i32>>>,
     pub discarded: Mutex<Vec<String>>,
     pub homes_released: Mutex<Vec<PathBuf>>,
-    /// `sweep` and `agent_home:<job>`, in the order they happened.
+    /// `sweep`, `agent_home:<job>` and `prepare`, in the order they happened.
     pub events: Mutex<Vec<String>>,
     /// The sandbox command each call was given: `prepare`, `gate` (verify) or `full` (deliver).
     pub commands: Mutex<Vec<(&'static str, SandboxCommand)>>,
@@ -243,6 +243,7 @@ impl Workshop for FakeWorkshop {
             .lock()
             .unwrap()
             .push(("prepare", req.command.clone()));
+        self.events.lock().unwrap().push("prepare".to_owned());
         let _guard = self.git.lock().unwrap();
         try_git(req.repo, &["fetch", "-q", req.remote, req.default_branch]).map_err(git_error)?;
         let base = try_git(

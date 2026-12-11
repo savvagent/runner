@@ -119,8 +119,9 @@ async fn the_repos_egress_and_toolchain_reach_every_sandbox() {
     );
     // The job's home was made before prepare, so the bootstrap can use it.
     let events = host.workshop.events.lock().unwrap().clone();
+    let at = |e: &str| events.iter().position(|x| x == e);
     assert!(
-        events.contains(&"agent_home:job-1".to_owned()),
+        at("agent_home:job-1").expect("home made") < at("prepare").expect("prepared"),
         "{events:?}"
     );
 }
@@ -760,7 +761,7 @@ async fn every_slot_home_is_swept_once_before_any_job_starts() {
     assert!(!stale.exists());
     assert!(!host.workshop.home_root().join("stray-file").exists());
     let events = host.workshop.events.lock().unwrap().clone();
-    assert_eq!(events, ["sweep", "sweep", "agent_home:job-1"]);
+    assert_eq!(events, ["sweep", "sweep", "agent_home:job-1", "prepare"]);
     host.assert_resolved_once("job-1", "RUN-63");
 }
 

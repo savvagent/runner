@@ -172,7 +172,8 @@ pub(crate) fn parse(key: &str, raw: RawSandbox) -> Result<RepoSandbox, String> {
     let mut env = Vec::with_capacity(raw.env.len());
     for (name, value) in raw.env {
         if let Some(reason) = name_refused(&name) {
-            return Err(format!("{key}.env: a variable name {reason}"));
+            // A name is a key, not a secret: naming it is what lets the operator fix it.
+            return Err(format!("{key}.env.{name}: the name {reason}"));
         }
         let value =
             env_value(&value).ok_or_else(|| format!("{key}.env.{name}: {}", value_rule()))?;
@@ -190,7 +191,7 @@ pub(crate) fn parse(key: &str, raw: RawSandbox) -> Result<RepoSandbox, String> {
 fn value_rule() -> String {
     format!(
         "must be at most {MAX_VALUE_BYTES} bytes with no control characters, and either plain \
-         text or `{JOB_HOME}` alone or followed by `/` and a relative path with no `.` or `..`"
+         text without `{JOB_HOME}`, or `{JOB_HOME}` alone or followed by `/` and a relative path with no `.` or `..`"
     )
 }
 
@@ -277,13 +278,13 @@ fn env_value(value: &str) -> Option<EnvValue> {
         return None;
     }
     let Some(rest) = value.strip_prefix(JOB_HOME) else {
-        return (!value.contains(['{', '}'])).then(|| EnvValue::Literal(value.to_owned()));
+        return (!value.contains(JOB_HOME)).then(|| EnvValue::Literal(value.to_owned()));
     };
     if rest.is_empty() {
         return Some(EnvValue::InJobHome(PathBuf::new()));
     }
     let relative = Path::new(rest.strip_prefix('/')?);
-    let plain = !rest.contains(['{', '}'])
+    let plain = !rest.contains(JOB_HOME)
         && relative.components().next().is_some()
         && relative
             .components()
@@ -314,9 +315,24 @@ impl Protected {
     }
 }
 
-/// `path` resolved through symlinks when it exists, as written when it does not.
+/// `path` resolved through symlinks: its longest existing ancestor canonicalized, with the rest
+/// (not made yet) appended as written. A protected directory the runner has not made yet, under
+/// a symlinked parent, is then still compared where it will be.
 fn resolved(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            return rest.iter().rev().fold(real, |p, part| p.join(part));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                at = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
 }
 
 /// Checks every exposed directory of `sandbox` (repository `key`) against the filesystem and
@@ -326,7 +342,17 @@ pub fn check_exposures(
     sandbox: &RepoSandbox,
     protected: &Protected,
 ) -> Result<(), String> {
-    let home = protected.home.as_deref().map(resolved);
+    if sandbox.expose.is_empty() {
+        return Ok(());
+    }
+    // Without a home, the credential directories under it can't be protected: refuse rather
+    // than check less.
+    let Some(home) = protected.home.as_deref().map(resolved) else {
+        return Err(format!(
+            "{key}.expose: HOME must be set to an absolute path to expose directories"
+        ));
+    };
+    let home = Some(home);
     let paths: Vec<PathBuf> = protected.paths.iter().map(|p| resolved(p)).collect();
     for (i, dir) in sandbox.expose.iter().enumerate() {
         let at = format!("{key}.expose[{i}]");
@@ -514,12 +540,8 @@ env = { RUSTUP_HOME = "/home/r/.rustup", CARGO_HOME = "{job_home}/cargo", JOB = 
         ] {
             let err = refusal(&format!("env = {{ {name:?} = \"x\" }}"));
             assert!(
-                err.starts_with("repos[0].sandbox.env: a variable name"),
+                err.starts_with(&format!("repos[0].sandbox.env.{name}: the name")),
                 "{name}: {err}"
-            );
-            assert!(
-                !err.contains(&format!("{name} ")),
-                "the name is not echoed: {err}"
             );
         }
         parse(
@@ -539,7 +561,6 @@ env = { RUSTUP_HOME = "/home/r/.rustup", CARGO_HOME = "{job_home}/cargo", JOB = 
             "{job_home}/",
             "{job_home}/a/",
             "/abs/{job_home}",
-            "{other}",
             "{job_home}/{job_home}",
             "a\nb",
         ] {
@@ -553,6 +574,11 @@ env = { RUSTUP_HOME = "/home/r/.rustup", CARGO_HOME = "{job_home}/cargo", JOB = 
         assert!(err.starts_with("repos[0].sandbox.env.CARGO_HOME:"), "{err}");
         let long = "x".repeat(MAX_VALUE_BYTES + 1);
         assert!(refusal(&format!("env = {{ A = {long:?} }}")).contains("at most"));
+        assert_eq!(
+            env_value("--cfg foo=\"{x}\""),
+            Some(EnvValue::Literal("--cfg foo=\"{x}\"".to_owned())),
+            "other braces are plain text"
+        );
         assert_eq!(
             env_value("{job_home}/a/b"),
             Some(EnvValue::InJobHome(PathBuf::from("a/b")))
@@ -647,6 +673,29 @@ env = { RUSTUP_HOME = "/home/r/.rustup", CARGO_HOME = "{job_home}/cargo", JOB = 
                 .expect_err(&dir.display().to_string());
             assert!(err.contains(why), "{}: {err}", dir.display());
         }
+    }
+
+    #[test]
+    fn exposing_needs_a_home_and_protected_paths_resolve_through_symlinked_parents() {
+        let h = home();
+        let rustup = h.home.join(".rustup");
+        let no_home = Protected {
+            home: None,
+            paths: Vec::new(),
+        };
+        let err =
+            check_exposures("r", &sandbox_exposing(&[&rustup]), &no_home).expect_err("no home");
+        assert!(err.contains("HOME must be set"), "{err}");
+        check_exposures("r", &RepoSandbox::default(), &no_home).expect("nothing exposed");
+
+        // A state directory not made yet, under a symlink to the exposed tree.
+        let link = h.home.join("state-link");
+        std::os::unix::fs::symlink(&rustup, &link).expect("symlink");
+        let protected = Protected::new(Some(h.home.clone()), [link.join("not-yet/state")]);
+        let err = check_exposures("r", &sandbox_exposing(&[&rustup]), &protected)
+            .expect_err("overlap through the link");
+        assert!(err.contains("overlaps"), "{err}");
+        assert_eq!(resolved(&link.join("a/b")), rustup.join("a/b"));
     }
 
     #[test]

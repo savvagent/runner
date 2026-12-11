@@ -198,7 +198,12 @@ When it starts, the runner checks every exposed directory and refuses to run if 
   (the keyring), `~/.local/state`, `~/.cargo/credentials.toml`, `~/.aws`, `~/.docker`, `~/.kube`,
   `~/.password-store`, `~/.pki`, `~/.netrc`, `~/.git-credentials`, `~/.npmrc` or `~/.pypirc`;
 - holds a credentials file at its top (`credentials`, `credentials.toml`, `.netrc`,
-  `.git-credentials`, `.npmrc`, `.pypirc`, `hosts.yml`).
+  `.git-credentials`, `.npmrc`, `.pypirc`, `hosts.yml`); only the top is looked at, so expose
+  the narrowest directory that works.
+
+An exposure needs `HOME` to be an absolute path, so the locations under it can be checked. A
+filesystem mounted inside an exposed directory is not carried along: it shows as an empty
+directory, so expose it as an entry of its own.
 
 So `~/.cargo` itself can never be exposed (it holds the crates.io token); expose `~/.cargo/bin`.
 The sandbox helper opens every exposed path with symlinks refused when it mounts it, so a path
