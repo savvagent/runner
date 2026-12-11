@@ -26,7 +26,7 @@ mod watch;
 pub use deliver::{DeliverContext, DeliverStep, deliver};
 pub use forge::{Forge, ForgeError, GhCli, GhSettings, NewPr, PrRef, PrState, PrStatus};
 pub use gate::{ExecutorFullGate, FullGate, FullGateRun};
-pub use git::{GitPusher, PushError, PushRequest, Pusher};
+pub use git::{GitPusher, PushError, PushRequest, Pusher, bare_git, clone_with_helper, git_output};
 pub use record::DeliveryRecord;
 pub use send::send_delivery;
 pub use watch::{WatchEnd, watch_pr};
