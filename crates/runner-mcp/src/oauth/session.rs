@@ -44,7 +44,16 @@ fn refresh_at(now: Instant, lifetime: Option<Duration>) -> Option<Instant> {
 }
 
 /// The runner's session with Savvagent. A [`Credentials`] for the MCP transport.
+///
+/// A refresh runs in its own task, which the caller only awaits: a caller that is dropped (a
+/// request raced against shutdown) cannot interrupt the exchange, the keyring write or the
+/// switch to the new tokens, so a rotated refresh token is never lost and a spent one never
+/// sent again.
 pub struct Session {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
     http: reqwest::Client,
     meta: ServerMetadata,
     client_id: String,
@@ -52,7 +61,7 @@ pub struct Session {
     sink: SecretSink,
     current: Mutex<Option<Current>>,
     /// The refresh token. Held across a whole refresh, so only one runs at a time.
-    refresh: tokio::sync::Mutex<Secret>,
+    refresh: Arc<tokio::sync::Mutex<Secret>>,
     /// `Some(reason)` once the session has ended.
     ended: watch::Sender<Option<String>>,
 }
@@ -60,7 +69,7 @@ pub struct Session {
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session")
-            .field("issuer", &self.meta.issuer.as_str())
+            .field("issuer", &self.inner.meta.issuer.as_str())
             .finish_non_exhaustive()
     }
 }
@@ -80,14 +89,16 @@ impl Session {
         sink: SecretSink,
     ) -> Result<Self, OAuthError> {
         Ok(Self {
-            http: super::client()?,
-            meta,
-            client_id,
-            store,
-            sink,
-            current: Mutex::new(None),
-            refresh: tokio::sync::Mutex::new(refresh_token),
-            ended: watch::channel(None).0,
+            inner: Arc::new(Inner {
+                http: super::client()?,
+                meta,
+                client_id,
+                store,
+                sink,
+                current: Mutex::new(None),
+                refresh: Arc::new(tokio::sync::Mutex::new(refresh_token)),
+                ended: watch::channel(None).0,
+            }),
         })
     }
 
@@ -98,13 +109,13 @@ impl Session {
 
     /// Why the session ended, once it has.
     pub fn ended(&self) -> Option<String> {
-        self.ended.borrow().clone()
+        self.inner.ended()
     }
 
     /// Completes, with the reason, when the session ends: the refresh token was refused or a
     /// rotated one could not be kept.
     pub fn login_required(&self) -> impl Future<Output = String> + Send + 'static {
-        let mut rx = self.ended.subscribe();
+        let mut rx = self.inner.ended.subscribe();
         async move {
             loop {
                 if let Some(reason) = rx.borrow_and_update().clone() {
@@ -124,26 +135,40 @@ impl Session {
             return Err(OAuthError::LoginRequired(reason));
         }
         let seen = {
-            let current = lock(&self.current);
+            let current = lock(&self.inner.current);
             match current.as_ref() {
                 Some(c) if c.fresh(Instant::now()) => return Ok(c.access.clone()),
                 Some(c) => Some(c.access.clone()),
                 None => None,
             }
         };
-        self.refresh_from(seen.as_ref()).await
+        self.refresh_from(seen).await
     }
 
-    /// Refreshes unless another caller already replaced `seen` (the token this caller has).
-    async fn refresh_from(&self, seen: Option<&Secret>) -> Result<Secret, OAuthError> {
-        let mut refresh_token = self.refresh.lock().await;
+    /// Refreshes unless another caller already replaced `seen` (the token this caller has), in
+    /// a task of its own.
+    async fn refresh_from(&self, seen: Option<Secret>) -> Result<Secret, OAuthError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move { inner.refresh_locked(seen).await })
+            .await
+            .unwrap_or_else(|_| Err(OAuthError::Local("the token refresh task failed".into())))
+    }
+}
+
+impl Inner {
+    fn ended(&self) -> Option<String> {
+        self.ended.borrow().clone()
+    }
+
+    async fn refresh_locked(&self, seen: Option<Secret>) -> Result<Secret, OAuthError> {
+        let mut refresh_token = Arc::clone(&self.refresh).lock_owned().await;
         if let Some(reason) = self.ended() {
             return Err(OAuthError::LoginRequired(reason));
         }
         {
             let current = lock(&self.current);
             if let Some(c) = current.as_ref()
-                && Some(&c.access) != seen
+                && Some(&c.access) != seen.as_ref()
                 && c.fresh(Instant::now())
             {
                 return Ok(c.access.clone());
@@ -176,12 +201,13 @@ impl Session {
             let saved = tokio::task::spawn_blocking(move || store.save(&saving))
                 .await
                 .unwrap_or_else(|_| Err("the keyring writer panicked".into()));
+            // Spent or not, the old token is never sent again.
+            *refresh_token = rotated;
             if let Err(why) = saved {
                 return Err(self.end(format!(
                     "the rotated refresh token could not be kept: {why}"
                 )));
             }
-            *refresh_token = rotated;
         }
         *lock(&self.current) = Some(Current {
             access: access_token.clone(),
@@ -215,7 +241,7 @@ impl Credentials for Session {
     fn rejected<'a>(&'a self, rejected: &'a Secret) -> BoxFuture<'a, Result<bool, TransportError>> {
         Box::pin(async move {
             let token = self
-                .refresh_from(Some(rejected))
+                .refresh_from(Some(rejected.clone()))
                 .await
                 .map_err(transport_error)?;
             Ok(token != *rejected)

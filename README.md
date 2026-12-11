@@ -272,13 +272,17 @@ savvagent-runner login --no-browser  # prints the URL; paste back the redirect U
 `/.well-known/oauth-protected-resource` metadata, then the server's
 `/.well-known/oauth-authorization-server`), registers the runner as a public client with a
 `http://127.0.0.1:<port>/callback` redirect (no client secret), and runs the authorization code
-grant with PKCE (S256), a random `state` and the endpoint as `resource`. In the browser, the
-redirect is caught by a one-shot listener on `127.0.0.1`; the browser is started with
-`/usr/bin/xdg-open` and the URL as its only argument, in an environment reduced to what a desktop
-session needs. With `--no-browser`, or when there is no `DISPLAY` or `WAYLAND_DISPLAY`, it prints
-the URL; after signing in, the browser fails to load the `127.0.0.1` page, and you paste that
-page's whole URL back. A redirect whose `state` is not this login's, or that carries an error, is
-refused, and nothing is stored.
+grant with PKCE (S256), a random `state` and the endpoint as `resource`. In the browser, a
+listener on `127.0.0.1` does both ends: the browser is started with `/usr/bin/xdg-open`, in an
+environment reduced to what a desktop session needs, on a one-time `127.0.0.1` link (never the
+authorization URL, whose `state` every local user could read in a command line), which sends it
+on to Savvagent; the listener then takes the redirect back carrying this login's `state` and
+ignores any other request. A second visit to the one-time link stops the login. With
+`--no-browser`, or when there is no `DISPLAY` or `WAYLAND_DISPLAY`, it prints the authorization
+URL; after signing in, the browser fails to load the `127.0.0.1` page, and you paste that page's
+whole URL back. A redirect whose `state` is not this login's, or that carries an error, is
+refused, and nothing is stored. On a host shared with other users, run `login` in a terminal only
+you can see, and mount `/proc` with `hidepid=2`.
 
 What it keeps:
 

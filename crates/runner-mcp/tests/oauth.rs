@@ -228,12 +228,14 @@ async fn the_code_grant_completes_through_the_loopback_listener() {
     let state = oauth::random_secret().expect("state");
     let pkce = Pkce::generate().expect("pkce");
     let url = oauth::authorize_url(&meta, &client_id, &redirect_uri, &state, &pkce);
-    let wait = tokio::spawn(listener.wait(Duration::from_secs(10)));
+    // The browser opens the start link, which sends it on to the authorization URL.
+    let start = listener.start_url();
+    let wait = tokio::spawn(listener.wait(url, state.clone(), Duration::from_secs(10)));
     let browser = reqwest::Client::new();
-    let page = browser.get(url).send().await.expect("browser");
+    let page = browser.get(start).send().await.expect("browser");
     assert!(page.status().is_success());
     let got = wait.await.expect("joins").expect("redirect");
-    let code = oauth::parse_redirect(&got, &redirect_uri, &state, &meta.issuer).expect("code");
+    let code = oauth::parse_redirect(&got, &redirect_uri, &state, &meta).expect("code");
     let tokens = oauth::exchange_code(
         &http,
         &meta,
@@ -275,14 +277,15 @@ async fn a_denied_authorization_comes_back_as_an_error() {
     let state = oauth::random_secret().expect("state");
     let pkce = Pkce::generate().expect("pkce");
     let url = oauth::authorize_url(&meta, &client_id, &redirect_uri, &state, &pkce);
-    let wait = tokio::spawn(listener.wait(Duration::from_secs(10)));
+    let start = listener.start_url();
+    let wait = tokio::spawn(listener.wait(url, state.clone(), Duration::from_secs(10)));
     reqwest::Client::new()
-        .get(url)
+        .get(start)
         .send()
         .await
         .expect("browser");
     let got = wait.await.expect("joins").expect("redirect");
-    let err = oauth::parse_redirect(&got, &redirect_uri, &state, &meta.issuer).expect_err("denied");
+    let err = oauth::parse_redirect(&got, &redirect_uri, &state, &meta).expect_err("denied");
     assert_eq!(err, OAuthError::Denied("access_denied".into()));
 }
 
@@ -373,6 +376,27 @@ async fn concurrent_callers_share_one_refresh() {
     }
     assert!(tokens.windows(2).all(|w| w[0] == w[1]), "one token for all");
     assert_eq!(auth.grants("refresh_token"), 1, "single-flight");
+    assert!(session.ended().is_none());
+}
+
+#[tokio::test]
+async fn a_caller_dropped_mid_refresh_does_not_lose_the_rotated_token() {
+    let auth = fake().await;
+    auth.rotate_refresh_tokens(true);
+    auth.delay_token_endpoint(Duration::from_millis(200));
+    let registered = Arc::new(Registered::default());
+    let store = Store::new(&auth);
+    let session = session(&auth, Arc::clone(&store), &registered).await;
+    // A request raced against shutdown, say: dropped while the token endpoint is answering.
+    let dropped = tokio::time::timeout(Duration::from_millis(50), session.access_token()).await;
+    assert!(dropped.is_err(), "dropped mid-refresh");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // The refresh finished anyway: its token is kept, and nothing spent is sent again.
+    session.access_token().await.expect("token");
+    assert_eq!(auth.grants("refresh_token"), 1);
+    let saved = store.saved();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert_eq!(auth.valid_refresh_tokens(), [saved[0].0.clone()]);
     assert!(session.ended().is_none());
 }
 

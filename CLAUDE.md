@@ -8,10 +8,9 @@ Savvagent only over the public MCP endpoint.
 ## Layout
 
 - `crates/savvagent-runner/`: the `savvagent-runner` binary crate: `login` (the OAuth sign-in in
-  `login.rs`), `run` (the host config in
-  `host_config.rs`, each repository's egress and read-only toolchain grant in
-  `host_config/sandbox.rs`, the wiring in `run.rs`, the redacted stderr log in `log.rs`) and the
-  run-store readers `status`, `show`, `logs`.
+  `login.rs`), `run` (the host config in `host_config.rs`, each repository's egress and
+  read-only toolchain grant in `host_config/sandbox.rs`, the wiring in `run.rs`, the redacted
+  stderr log in `log.rs`) and the run-store readers `status`, `show`, `logs`.
 - `crates/runner-config/`: `savvagent-runner-config`, the typed and validated
   `.savvagent/runner.toml`.
 - `crates/run-store/`: `savvagent-run-store`, the private per-job run record (0700/0600, phase
@@ -25,9 +24,9 @@ Savvagent only over the public MCP endpoint.
   host setup its tests need.
 - `crates/runner-mcp/`: `savvagent-runner-mcp`, the runner's side of the Savvagent protocol: the
   OAuth client (`oauth/`: discovery, registration, PKCE, the loopback redirect and the refreshing
-  session), the MCP client and HTTP transport, typed Tower and Tracker calls, the dispatcher, the claim keeper
-  (renewals every 10 minutes), the 0600 claims state file and restart recovery. Its `testkit`
-  feature is the fake Tower server (and the fake authorization server) the tests use.
+  session), the MCP client and HTTP transport, typed Tower and Tracker calls, the dispatcher, the
+  claim keeper (renewals every 10 minutes), the 0600 claims state file and restart recovery. Its
+  `testkit` feature is the fake Tower server and fake authorization server the tests use.
 - `crates/runner-agent/`: `savvagent-runner-agent`, the agent boundary: `contract.md` rendering,
   the `AgentAdapter`/`AgentRun`/`AgentEvent` interfaces and the Claude Code print-mode adapter
   (pinned `claude` version range, recorded stream fixtures under `tests/fixtures/`), and

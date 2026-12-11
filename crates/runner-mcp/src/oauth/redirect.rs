@@ -2,11 +2,14 @@
 //! listener that receives the redirect, and the checks the redirect must pass.
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Url;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
 
 use super::discovery::same_resource;
 use super::{OAuthError, Pkce, SCOPES, ServerMetadata};
@@ -54,12 +57,13 @@ fn same_secret(a: &str, b: &str) -> bool {
 
 /// The authorization code from `redirect` (the full redirect URL, as the loopback listener got
 /// it or as pasted). Refused: a URL other than `redirect_uri`; a repeated parameter; a `state`
-/// that is not this login's; an `error`; an `iss` (RFC 9207) other than the issuer; no code.
+/// that is not this login's; an `error`; an `iss` (RFC 9207) other than the issuer, or none when
+/// the server says it sends one; no code.
 pub fn parse_redirect(
     redirect: &str,
     redirect_uri: &Url,
     state: &Secret,
-    issuer: &Url,
+    meta: &ServerMetadata,
 ) -> Result<Secret, OAuthError> {
     let url = Url::parse(redirect.trim())
         .map_err(|_| OAuthError::BadRedirect("it is not a URL".into()))?;
@@ -96,13 +100,20 @@ pub fn parse_redirect(
         let code = super::http::error_code(&serde_json::json!({ "error": error }));
         return Err(OAuthError::Denied(code));
     }
-    if let Some(iss) = iss {
-        let matches = Url::parse(&iss).is_ok_and(|iss| same_resource(&iss, issuer));
-        if !matches {
+    match iss {
+        Some(iss) => {
+            if !Url::parse(&iss).is_ok_and(|iss| same_resource(&iss, &meta.issuer)) {
+                return Err(OAuthError::BadRedirect(
+                    "it names another authorization server (iss)".into(),
+                ));
+            }
+        }
+        None if meta.iss_required => {
             return Err(OAuthError::BadRedirect(
-                "it names another authorization server (iss)".into(),
+                "it does not name its authorization server (iss)".into(),
             ));
         }
+        None => {}
     }
     match code {
         Some(code) if !code.is_empty() && code.len() <= MAX_CODE => Ok(Secret::new(code)),
@@ -113,12 +124,38 @@ pub fn parse_redirect(
     }
 }
 
-/// A listener on `127.0.0.1` for the browser's redirect. Only the first request to
-/// [`CALLBACK_PATH`] is taken; other paths (a browser's favicon) get a 404 and the wait goes on.
+/// A listener on `127.0.0.1` for the browser's side of a login.
+///
+/// The browser is not given the authorization URL (it would be in `xdg-open`'s argv, which
+/// every local user can read, and with it the login's `state`). It is given
+/// [`LoopbackListener::start_url`], `/start/<nonce>`, which answers once with a redirect to the
+/// authorization URL; a second visit ends the login, since someone else may have used the link.
+/// The redirect back is taken only from a `/callback` carrying this login's `state`; any other
+/// request is answered and ignored. Connections are served concurrently (at most
+/// [`MAX_CONNECTIONS`] at once), so one that sends nothing holds up nobody.
 #[derive(Debug)]
 pub struct LoopbackListener {
     listener: TcpListener,
     port: u16,
+    nonce: Secret,
+}
+
+/// The most connections served at once.
+const MAX_CONNECTIONS: usize = 16;
+
+/// What one request told [`LoopbackListener::wait`].
+enum Seen {
+    /// The redirect back, with this login's state: its request target.
+    Callback(String),
+    /// The start link was visited a second time.
+    StartReused,
+}
+
+struct Expect {
+    nonce: Secret,
+    authorize: Url,
+    state: Secret,
+    started: std::sync::atomic::AtomicBool,
 }
 
 impl LoopbackListener {
@@ -133,7 +170,11 @@ impl LoopbackListener {
             .local_addr()
             .map_err(|err| OAuthError::Local(err.to_string()))?
             .port();
-        Ok(Self { listener, port })
+        Ok(Self {
+            listener,
+            port,
+            nonce: super::random_secret()?,
+        })
     }
 
     pub fn port(&self) -> u16 {
@@ -145,23 +186,71 @@ impl LoopbackListener {
         redirect_uri_for(self.port)
     }
 
-    /// Waits up to `overall` for the redirect and returns it as a full URL (for
-    /// [`parse_redirect`]). The browser is told to go back to the terminal either way.
-    pub async fn wait(self, overall: Duration) -> Result<String, OAuthError> {
+    /// The one-time link to open in the browser: `http://127.0.0.1:<port>/start/<nonce>`.
+    pub fn start_url(&self) -> Url {
+        Url::parse(&format!(
+            "http://127.0.0.1:{}{START_PATH}{}",
+            self.port,
+            self.nonce.expose()
+        ))
+        .unwrap_or_else(|_| unreachable!("a loopback URL with a base64url nonce parses"))
+    }
+
+    /// Sends the first visit of [`LoopbackListener::start_url`] on to `authorize`, then waits
+    /// up to `overall` for the redirect back carrying `state`, and returns it as a full URL (for
+    /// [`parse_redirect`]).
+    pub async fn wait(
+        self,
+        authorize: Url,
+        state: Secret,
+        overall: Duration,
+    ) -> Result<String, OAuthError> {
         let port = self.port;
-        tokio::time::timeout(overall, async move {
+        let expect = Arc::new(Expect {
+            nonce: self.nonce,
+            authorize,
+            state,
+            started: std::sync::atomic::AtomicBool::new(false),
+        });
+        let listener = self.listener;
+        let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let (tx, mut rx) = mpsc::channel::<Seen>(MAX_CONNECTIONS);
+        let mut tasks = JoinSet::new();
+        let outcome = tokio::time::timeout(overall, async {
             loop {
-                let Ok((stream, _)) = self.listener.accept().await else {
-                    continue;
-                };
-                if let Ok(Some(target)) = tokio::time::timeout(PER_CONNECTION, serve(stream)).await
-                {
-                    return format!("http://127.0.0.1:{port}{target}");
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else {
+                            // Out of descriptors, say: don't spin.
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        };
+                        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                            continue;
+                        };
+                        let (expect, tx) = (Arc::clone(&expect), tx.clone());
+                        tasks.spawn(async move {
+                            let _permit = permit;
+                            if let Ok(Some(seen)) =
+                                tokio::time::timeout(PER_CONNECTION, serve(stream, &expect)).await
+                            {
+                                let _ = tx.send(seen).await;
+                            }
+                        });
+                    }
+                    Some(seen) = rx.recv() => return seen,
                 }
             }
         })
-        .await
-        .map_err(|_| OAuthError::Timeout(overall.as_secs()))
+        .await;
+        tasks.abort_all();
+        match outcome {
+            Ok(Seen::Callback(target)) => Ok(format!("http://127.0.0.1:{port}{target}")),
+            Ok(Seen::StartReused) => Err(OAuthError::BadRedirect(
+                "the sign-in link was opened twice (someone else may have used it)".into(),
+            )),
+            Err(_) => Err(OAuthError::Timeout(overall.as_secs())),
+        }
     }
 }
 
@@ -172,13 +261,32 @@ pub fn redirect_uri_for(port: u16) -> Url {
         .unwrap_or_else(|_| unreachable!("a loopback URL parses"))
 }
 
+/// The start link's path prefix.
+const START_PATH: &str = "/start/";
+
 const DONE_PAGE: &str = "<!doctype html><title>savvagent-runner</title>\
     <p>The sign-in is back with savvagent-runner. You can close this window and return to the \
     terminal.</p>";
+const OTHER_PAGE: &str = "<!doctype html><title>savvagent-runner</title>\
+    <p>This is not the sign-in savvagent-runner is waiting for.</p>";
+const REUSED_PAGE: &str = "<!doctype html><title>savvagent-runner</title>\
+    <p>This sign-in link was already used, so the sign-in has been stopped. Run \
+    <code>savvagent-runner login</code> again.</p>";
 
-/// Reads one request from `stream`. `Some(target)` for a `GET /callback...`, answered with a
-/// page that repeats nothing from the request; anything else gets a 404 or 400 and `None`.
-async fn serve(mut stream: TcpStream) -> Option<String> {
+/// The `state` parameter of a request target's query, if there is exactly one.
+fn state_of(target: &str) -> Option<String> {
+    let url = Url::parse(&format!("http://127.0.0.1{target}")).ok()?;
+    let mut states = url
+        .query_pairs()
+        .filter(|(k, _)| k == "state")
+        .map(|(_, v)| v.into_owned());
+    let state = states.next()?;
+    states.next().is_none().then_some(state)
+}
+
+/// Reads one request from `stream` and answers it, with a page that repeats nothing from the
+/// request. `Some` for what [`LoopbackListener::wait`] acts on.
+async fn serve(mut stream: TcpStream, expect: &Expect) -> Option<Seen> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     loop {
@@ -191,7 +299,7 @@ async fn serve(mut stream: TcpStream) -> Option<String> {
             break;
         }
         if buf.len() > MAX_REQUEST {
-            let _ = respond(&mut stream, "400 Bad Request", "request too large").await;
+            let _ = respond(&mut stream, "400 Bad Request", "request too large", None).await;
             return None;
         }
     }
@@ -200,19 +308,49 @@ async fn serve(mut stream: TcpStream) -> Option<String> {
     let mut parts = line.split(' ');
     let (method, target) = (parts.next()?, parts.next()?);
     let path = target.split('?').next().unwrap_or("");
-    if method == "GET" && path == CALLBACK_PATH {
-        let _ = respond(&mut stream, "200 OK", DONE_PAGE).await;
-        Some(target.to_owned())
-    } else {
-        let _ = respond(&mut stream, "404 Not Found", "not found").await;
-        None
+    if method != "GET" {
+        let _ = respond(&mut stream, "405 Method Not Allowed", "", None).await;
+        return None;
     }
+    if let Some(nonce) = path.strip_prefix(START_PATH) {
+        if !same_secret(nonce, expect.nonce.expose()) {
+            let _ = respond(&mut stream, "404 Not Found", "not found", None).await;
+            return None;
+        }
+        if expect
+            .started
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let _ = respond(&mut stream, "410 Gone", REUSED_PAGE, None).await;
+            return Some(Seen::StartReused);
+        }
+        let _ = respond(&mut stream, "302 Found", "", Some(&expect.authorize)).await;
+        return None;
+    }
+    if path == CALLBACK_PATH {
+        let ours = state_of(target).is_some_and(|s| same_secret(&s, expect.state.expose()));
+        if ours {
+            let _ = respond(&mut stream, "200 OK", DONE_PAGE, None).await;
+            return Some(Seen::Callback(target.to_owned()));
+        }
+        let _ = respond(&mut stream, "400 Bad Request", OTHER_PAGE, None).await;
+        return None;
+    }
+    let _ = respond(&mut stream, "404 Not Found", "not found", None).await;
+    None
 }
 
-async fn respond(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
+async fn respond(
+    stream: &mut TcpStream,
+    status: &str,
+    body: &str,
+    location: Option<&Url>,
+) -> std::io::Result<()> {
+    let location = location.map_or_else(String::new, |l| format!("Location: {l}\r\n"));
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
-         Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\n{location}Content-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
+         Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes()).await?;
@@ -234,6 +372,7 @@ mod tests {
     fn meta() -> ServerMetadata {
         let u = |s: &str| Url::parse(s).expect("url");
         ServerMetadata {
+            iss_required: false,
             issuer: u("https://savvagent.com"),
             authorization_endpoint: u("https://savvagent.com/oauth/authorize"),
             token_endpoint: u("https://savvagent.com/oauth/token"),
@@ -250,7 +389,7 @@ mod tests {
             redirect,
             &redirect_uri_for(5000),
             &Secret::new(STATE),
-            &meta().issuer,
+            &meta(),
         )
     }
 
@@ -346,6 +485,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_server_that_sends_iss_must_send_it() {
+        let strict = ServerMetadata {
+            iss_required: true,
+            ..meta()
+        };
+        let err = parse_redirect(
+            &format!("http://127.0.0.1:5000/callback?code=c&state={STATE}"),
+            &redirect_uri_for(5000),
+            &Secret::new(STATE),
+            &strict,
+        )
+        .expect_err("no iss");
+        assert!(err.to_string().contains("iss"), "{err}");
+    }
+
     async fn get(port: u16, request: &[u8]) -> String {
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
@@ -356,20 +511,50 @@ mod tests {
         answer
     }
 
+    fn authorize() -> Url {
+        Url::parse("https://savvagent.com/oauth/authorize?state=s").expect("url")
+    }
+
     #[tokio::test]
-    async fn the_listener_takes_the_first_callback_and_ignores_other_paths() {
+    async fn the_listener_starts_once_and_takes_only_its_own_callback() {
         let listener = LoopbackListener::bind(0).await.expect("binds");
         let port = listener.port();
         assert_eq!(listener.redirect_uri(), redirect_uri_for(port));
-        let wait = tokio::spawn(listener.wait(Duration::from_secs(10)));
+        let start = listener.start_url();
+        let start_path = start.path().to_owned();
+        assert!(
+            start_path.starts_with("/start/") && start_path.len() > 40,
+            "{start}"
+        );
+        let wait =
+            tokio::spawn(listener.wait(authorize(), Secret::new(STATE), Duration::from_secs(10)));
+        // A connection that never sends anything holds nobody up.
+        let _idle = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connects");
         let favicon = get(port, b"GET /favicon.ico HTTP/1.1\r\nHost: x\r\n\r\n").await;
         assert!(favicon.starts_with("HTTP/1.1 404"), "{favicon}");
+        let guess = get(port, b"GET /start/guess HTTP/1.1\r\n\r\n").await;
+        assert!(guess.starts_with("HTTP/1.1 404"), "{guess}");
         let huge = format!("GET /{} HTTP/1.1\r\n", "a".repeat(9000));
         let refused = get(port, huge.as_bytes()).await;
         assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+        let started = get(
+            port,
+            format!("GET {start_path} HTTP/1.1\r\n\r\n").as_bytes(),
+        )
+        .await;
+        assert!(started.starts_with("HTTP/1.1 302"), "{started}");
+        assert!(
+            started.contains("Location: https://savvagent.com/oauth/authorize?state=s"),
+            "{started}"
+        );
+        // Another state is answered and ignored: the wait goes on.
+        let other = get(port, b"GET /callback?code=x&state=other HTTP/1.1\r\n\r\n").await;
+        assert!(other.starts_with("HTTP/1.1 400"), "{other}");
         let page = get(
             port,
-            b"GET /callback?code=c&state=s HTTP/1.1\r\nHost: x\r\n\r\n",
+            format!("GET /callback?code=c&state={STATE} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes(),
         )
         .await;
         assert!(page.starts_with("HTTP/1.1 200"), "{page}");
@@ -377,15 +562,37 @@ mod tests {
         let got = wait.await.expect("joins").expect("redirect");
         assert_eq!(
             got,
-            format!("http://127.0.0.1:{port}/callback?code=c&state=s")
+            format!("http://127.0.0.1:{port}/callback?code=c&state={STATE}")
         );
+    }
+
+    #[tokio::test]
+    async fn a_start_link_used_twice_stops_the_login() {
+        let listener = LoopbackListener::bind(0).await.expect("binds");
+        let port = listener.port();
+        let path = listener.start_url().path().to_owned();
+        let wait =
+            tokio::spawn(listener.wait(authorize(), Secret::new(STATE), Duration::from_secs(10)));
+        let request = format!("GET {path} HTTP/1.1\r\n\r\n");
+        assert!(
+            get(port, request.as_bytes())
+                .await
+                .starts_with("HTTP/1.1 302")
+        );
+        assert!(
+            get(port, request.as_bytes())
+                .await
+                .starts_with("HTTP/1.1 410")
+        );
+        let err = wait.await.expect("joins").expect_err("stopped");
+        assert!(err.to_string().contains("opened twice"), "{err}");
     }
 
     #[tokio::test]
     async fn the_listener_gives_up() {
         let listener = LoopbackListener::bind(0).await.expect("binds");
         let err = listener
-            .wait(Duration::from_millis(50))
+            .wait(authorize(), Secret::new(STATE), Duration::from_millis(50))
             .await
             .expect_err("times out");
         assert!(matches!(err, OAuthError::Timeout(_)), "{err:?}");

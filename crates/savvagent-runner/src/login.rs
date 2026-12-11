@@ -164,13 +164,17 @@ pub async fn login(
 
     let redirect = match (mode, listener) {
         (Mode::Loopback { open }, Some(listener)) => {
-            let wait = tokio::spawn(listener.wait(BROWSER_WAIT));
+            // The browser gets a one-time link to the listener, never the authorization URL:
+            // that carries the state, and a command line is readable by every local user.
+            let start = listener.start_url();
+            let wait = tokio::spawn(listener.wait(url, state_value.clone(), BROWSER_WAIT));
             eprintln!(
-                "savvagent-runner: opening the browser to sign in. If it does not open, visit:\n\n  {url}\n"
+                "savvagent-runner: opening the browser to sign in. If it does not open, visit \
+                 this one-time link on this machine:\n\n  {start}\n"
             );
-            if let Err(why) = open(&url) {
+            if let Err(why) = open(&start) {
                 eprintln!(
-                    "savvagent-runner: could not open the browser ({why}); use the URL above"
+                    "savvagent-runner: could not open the browser ({why}); use the link above"
                 );
             }
             wait.await
@@ -185,8 +189,8 @@ pub async fn login(
         }
     };
 
-    let code = oauth::parse_redirect(&redirect, &redirect_uri, &state_value, &meta.issuer)
-        .map_err(oauth_err)?;
+    let code =
+        oauth::parse_redirect(&redirect, &redirect_uri, &state_value, &meta).map_err(oauth_err)?;
     guard(&sink, "authorization code", &code)?;
     let tokens = oauth::exchange_code(
         &http,
@@ -204,18 +208,26 @@ pub async fn login(
         .ok_or_else(|| RunError::new("Savvagent issued no refresh token; nothing was stored"))?;
     guard(&sink, "refresh token", &refresh)?;
 
-    state
-        .put_oauth_client(&OAuthClientRecord {
-            client_id,
-            redirect_uri: redirect_uri.to_string(),
-            issuer: meta.issuer.to_string(),
-            resource: meta.resource.to_string(),
-        })
-        .map_err(ctx("state directory"))?;
+    // The refresh token first: a record naming a client the keyring holds no token for would
+    // leave `run` failing with no clue why. A reused client's record is already right.
     tokio::task::spawn_blocking(move || keyring.save(&refresh))
         .await
         .map_err(|_| RunError::new("the keyring writer panicked"))?
-        .map_err(|why| RunError::new(format!("cannot store the refresh token: {why}")))?;
+        .map_err(|why| {
+            RunError::new(format!(
+                "cannot store the refresh token ({why}); nothing was stored"
+            ))
+        })?;
+    if registered {
+        state
+            .put_oauth_client(&OAuthClientRecord {
+                client_id,
+                redirect_uri: redirect_uri.to_string(),
+                issuer: meta.issuer.to_string(),
+                resource: meta.resource.to_string(),
+            })
+            .map_err(ctx("state directory"))?;
+    }
     Ok(LoggedIn {
         issuer: meta.issuer.to_string(),
         registered,
@@ -354,10 +366,13 @@ mod tests {
 
     /// A keyring in memory.
     #[derive(Default)]
-    struct Memory(Mutex<Vec<String>>);
+    struct Memory(Mutex<Vec<String>>, std::sync::atomic::AtomicBool);
 
     impl RefreshStore for Memory {
         fn save(&self, token: &Secret) -> Result<(), String> {
+            if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("the keyring is locked".into());
+            }
             self.0.lock().expect("lock").push(token.expose().to_owned());
             Ok(())
         }
@@ -366,6 +381,10 @@ mod tests {
     impl Memory {
         fn tokens(&self) -> Vec<String> {
             self.0.lock().expect("lock").clone()
+        }
+
+        fn fail(&self, fail: bool) {
+            self.1.store(fail, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -477,6 +496,32 @@ mod tests {
         assert!(!again.registered);
         assert_eq!(s.auth.clients().len(), 1);
         assert_eq!(s.keyring.tokens().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_taken_port_registers_a_new_client_recorded_only_once_its_token_is_kept() {
+        let s = setup().await;
+        s.login(browser()).await.expect("signs in");
+        let first = s.state.oauth_client().expect("reads").expect("recorded");
+        let port = Url::parse(&first.redirect_uri)
+            .expect("uri")
+            .port()
+            .expect("port");
+        let _taken = std::net::TcpListener::bind(("127.0.0.1", port)).expect("takes the port");
+
+        // A new client, but the keyring refuses its token: the record still names the old one.
+        s.keyring.fail(true);
+        let err = s.login(browser()).await.expect_err("not kept");
+        assert!(err.to_string().contains("nothing was stored"), "{err}");
+        assert_eq!(s.auth.clients().len(), 2);
+        assert_eq!(s.state.oauth_client().expect("reads"), Some(first.clone()));
+
+        s.keyring.fail(false);
+        let again = s.login(browser()).await.expect("signs in");
+        assert!(again.registered);
+        let record = s.state.oauth_client().expect("reads").expect("recorded");
+        assert_ne!(record.client_id, first.client_id);
+        assert_ne!(record.redirect_uri, first.redirect_uri);
     }
 
     #[tokio::test]

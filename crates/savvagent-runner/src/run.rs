@@ -450,14 +450,12 @@ impl Signals {
         }
     }
 
-    /// Completes at the first signal, and from then on exits the process at once with a
-    /// non-zero code at the next one: a stuck shutdown must not need SIGKILL.
-    async fn first_then_exit_on_second(mut self) {
-        self.wait().await;
-        eprintln!("savvagent-runner: stopping; send the signal again to exit at once");
+    /// From now on, a signal exits the process at once with a non-zero code: a stuck shutdown
+    /// must not need SIGKILL.
+    fn exit_on_next(mut self) {
         tokio::spawn(async move {
             self.wait().await;
-            eprintln!("savvagent-runner: second signal; exiting at once");
+            eprintln!("savvagent-runner: signal while stopping; exiting at once");
             std::process::exit(EXIT_SECOND_SIGNAL);
         });
     }
@@ -543,10 +541,12 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>) -> Result<(), Run
         };
         let dispatcher = match started {
             Ok(dispatcher) => Arc::new(dispatcher),
-            Err(_) if session.ended().is_some() => {
-                return Err(session_ended(&session.ended().unwrap_or_default()));
+            Err(err) => {
+                return Err(match session.ended() {
+                    Some(reason) => session_ended(&reason),
+                    None => ctx("cannot start")(err),
+                });
             }
-            Err(err) => return Err(ctx("cannot start")(err)),
         };
         eprintln!(
             "savvagent-runner: running {} slot(s) for {} repository(ies)",
@@ -564,12 +564,19 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>) -> Result<(), Run
             // Stops on a signal, or when the session ends: nothing can reach Savvagent then.
             let ended = session.login_required();
             async move {
+                let mut signals = signals;
                 tokio::select! {
-                    () = signals.first_then_exit_on_second() => {}
+                    () = signals.wait() => {
+                        eprintln!(
+                            "savvagent-runner: stopping; send the signal again to exit at once"
+                        );
+                    }
                     _ = ended => {
                         eprintln!("savvagent-runner: the Savvagent session has ended; stopping");
                     }
                 }
+                // Either way, a signal during the drain exits at once.
+                signals.exit_on_next();
             }
         })
         .await

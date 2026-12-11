@@ -19,6 +19,8 @@ pub struct ServerMetadata {
     pub resource: Url,
     /// The resource's `scopes_supported`, when it lists them.
     pub scopes_supported: Option<Vec<String>>,
+    /// The server says its redirects carry `iss` (RFC 9207): one without it is refused.
+    pub iss_required: bool,
 }
 
 /// Whether two URLs name the same resource: equal once parsed (scheme and host case, default
@@ -111,7 +113,10 @@ pub async fn discover(
     client: &reqwest::Client,
     endpoint: &str,
 ) -> Result<ServerMetadata, OAuthError> {
-    let resource = check_url(endpoint, "the endpoint")?;
+    let resource = crate::transport::check_endpoint(endpoint)
+        .map_err(|_| OAuthError::Discovery("the endpoint is not an https URL".into()))?;
+    // Plain http (to loopback) is for tests: then the server may be plain http too.
+    let local = resource.scheme() == "http";
     let prm = fetch_first(
         client,
         &well_known(&resource, "oauth-protected-resource"),
@@ -134,7 +139,7 @@ pub async fn discover(
         .ok_or_else(|| {
             OAuthError::Discovery("the resource metadata names no authorization server".into())
         })?;
-    let issuer = check_url(issuer_text, "the authorization server")?;
+    let issuer = check_url(issuer_text, "the authorization server", local)?;
     if issuer.query().is_some() {
         return Err(OAuthError::Discovery(
             "the authorization server's issuer has a query".into(),
@@ -159,7 +164,7 @@ pub async fn discover(
     let endpoint_of = |field: &str| -> Result<Url, OAuthError> {
         let text = string_field(&asm, field)
             .ok_or_else(|| OAuthError::Discovery(format!("the server metadata has no {field}")))?;
-        check_url(text, field)
+        check_url(text, field, local)
     };
     // PKCE S256 is required: an absent list means no PKCE (RFC 8414 §2).
     let methods = strings(&asm, "code_challenge_methods_supported").unwrap_or_default();
@@ -184,6 +189,10 @@ pub async fn discover(
         issuer,
         resource,
         scopes_supported: strings(&prm, "scopes_supported"),
+        iss_required: asm
+            .get("authorization_response_iss_parameter_supported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 

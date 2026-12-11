@@ -169,7 +169,7 @@ pub fn github_token() -> Result<Secret, AuthError> {
     secret("GitHub token", GITHUB_TOKEN_ENV, GITHUB_TOKEN_KIND)
 }
 
-/// The rule behind [`api_token`], with its two sources passed in.
+/// The rule behind [`legacy_token`], with its two sources passed in.
 pub fn token_from(
     env: Option<String>,
     keyring: impl FnOnce() -> Result<Option<String>, AuthError>,

@@ -22,10 +22,13 @@ pub fn client() -> Result<reqwest::Client, OAuthError> {
         .map_err(|err| OAuthError::Local(format!("http client: {err}")))
 }
 
-/// `url` when it is `https`, or `http` to a loopback host (tests): the endpoint rule.
-pub(super) fn check_url(url: &str, what: &str) -> Result<Url, OAuthError> {
+/// `url` when it is `https`, or, with `loopback_http` (the configured endpoint is itself plain
+/// http to loopback: tests), `http` to a loopback host.
+pub(super) fn check_url(url: &str, what: &str, loopback_http: bool) -> Result<Url, OAuthError> {
     let parsed = crate::transport::check_endpoint(url)
-        .map_err(|_| OAuthError::Discovery(format!("{what} is not an https URL")))?;
+        .ok()
+        .filter(|u| loopback_http || u.scheme() == "https")
+        .ok_or_else(|| OAuthError::Discovery(format!("{what} is not an https URL")))?;
     if parsed.fragment().is_some() || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(OAuthError::Discovery(format!(
             "{what} carries a fragment or credentials"
@@ -101,12 +104,14 @@ mod tests {
 
     #[test]
     fn urls_must_be_https_or_loopback_and_carry_nothing_extra() {
-        assert!(check_url("https://savvagent.com/oauth/token", "t").is_ok());
-        assert!(check_url("http://127.0.0.1:9/oauth/token", "t").is_ok());
-        assert!(check_url("http://savvagent.com/oauth/token", "t").is_err());
-        assert!(check_url("https://u:p@savvagent.com/oauth/token", "t").is_err());
-        assert!(check_url("https://savvagent.com/oauth/token#x", "t").is_err());
-        assert!(check_url("javascript:alert(1)", "t").is_err());
+        assert!(check_url("https://savvagent.com/oauth/token", "t", false).is_ok());
+        assert!(check_url("http://127.0.0.1:9/oauth/token", "t", true).is_ok());
+        // Plain http to loopback only when the endpoint itself is: never next to an https one.
+        assert!(check_url("http://127.0.0.1:9/oauth/token", "t", false).is_err());
+        assert!(check_url("http://savvagent.com/oauth/token", "t", true).is_err());
+        assert!(check_url("https://u:p@savvagent.com/oauth/token", "t", false).is_err());
+        assert!(check_url("https://savvagent.com/oauth/token#x", "t", false).is_err());
+        assert!(check_url("javascript:alert(1)", "t", true).is_err());
     }
 
     #[test]
