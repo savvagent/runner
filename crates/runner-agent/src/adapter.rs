@@ -49,17 +49,22 @@ pub enum AgentError {
 #[derive(Clone)]
 pub struct ApiKey(String);
 
+/// Refuses an empty or whitespace-only credential, and one with a control character (it could
+/// not travel in an environment variable or a header intact). `what` names it in the error.
+fn checked(what: &str, value: String) -> Result<String, AgentError> {
+    if value.trim().is_empty() || value.chars().any(char::is_control) {
+        return Err(AgentError::Invalid(format!(
+            "the {what} is empty or contains control characters"
+        )));
+    }
+    Ok(value)
+}
+
 impl ApiKey {
     /// Refuses an empty or whitespace-only key, and one with a control character (it could not
     /// travel in an environment variable intact).
     pub fn new(key: impl Into<String>) -> Result<Self, AgentError> {
-        let key = key.into();
-        if key.trim().is_empty() || key.chars().any(char::is_control) {
-            return Err(AgentError::Invalid(
-                "the API key is empty or contains control characters".into(),
-            ));
-        }
-        Ok(Self(key))
+        checked("API key", key.into()).map(Self)
     }
 
     /// The key itself, for the runner-side model endpoint to send upstream.
@@ -71,6 +76,70 @@ impl ApiKey {
 impl std::fmt::Debug for ApiKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ApiKey([REDACTED])")
+    }
+}
+
+/// A Claude subscription's long-lived OAuth token, from `claude setup-token` (RUN-35). It is
+/// kept exactly like an [`ApiKey`]: the model endpoint sends it upstream as a bearer token, and
+/// the sandbox only ever sees the run's own token. `Debug` never prints it.
+#[derive(Clone)]
+pub struct OAuthToken(String);
+
+impl OAuthToken {
+    /// Refuses an empty or whitespace-only token, and one with a control character.
+    pub fn new(token: impl Into<String>) -> Result<Self, AgentError> {
+        checked("OAuth token", token.into()).map(Self)
+    }
+
+    /// The token itself, for the runner-side model endpoint to send upstream.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for OAuthToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OAuthToken([REDACTED])")
+    }
+}
+
+/// What the runner's model endpoint authenticates to the model API with. An API key is
+/// preferred when the operator has both: it carries a spend cap, and a subscription does not.
+#[derive(Clone, Debug)]
+pub enum ModelCredential {
+    /// Sent as `x-api-key`.
+    ApiKey(ApiKey),
+    /// Sent as `authorization: Bearer`, with the OAuth `anthropic-beta` flag.
+    OAuthToken(OAuthToken),
+}
+
+impl ModelCredential {
+    /// The secret itself, for redaction and the runner-side model endpoint.
+    pub fn expose(&self) -> &str {
+        match self {
+            Self::ApiKey(key) => key.expose(),
+            Self::OAuthToken(token) => token.expose(),
+        }
+    }
+
+    /// What kind of credential it is, for messages: never the value.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::ApiKey(_) => "Anthropic API key",
+            Self::OAuthToken(_) => "Claude subscription OAuth token",
+        }
+    }
+}
+
+impl From<ApiKey> for ModelCredential {
+    fn from(key: ApiKey) -> Self {
+        Self::ApiKey(key)
+    }
+}
+
+impl From<OAuthToken> for ModelCredential {
+    fn from(token: OAuthToken) -> Self {
+        Self::OAuthToken(token)
     }
 }
 
