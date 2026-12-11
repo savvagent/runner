@@ -382,3 +382,65 @@ fn run_installs_the_log_before_reading_the_config() {
     );
     assert!(!err.contains("cannot read"), "{err}");
 }
+
+/// RUN-34 AC-6: `run` outside a configured repository refuses, naming `--all` and `init`,
+/// before it sets anything up.
+#[test]
+fn run_outside_a_configured_repo_refuses_naming_all_and_init() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = dir.path().join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "slots = 1\nclaude = \"/bin/true\"\ngh = \"/usr/bin/gh\"\nhelper = \"/bin/true\"\n\
+             [commit]\nname = \"n\"\nemail = \"e@example.com\"\n[[repos]]\nslug = \"runner\"\n\
+             github = \"savvagent/runner\"\nclone = {:?}\n",
+            dir.path().join("clone").display().to_string()
+        ),
+    )
+    .expect("write");
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("dir");
+    let output = Command::new(env!("CARGO_BIN_EXE_savvagent-runner"))
+        .current_dir(&elsewhere)
+        .args(["run", "--config", config.to_str().expect("utf-8")])
+        .args([
+            "--runs-dir",
+            dir.path().join("runs").to_str().expect("utf-8"),
+        ])
+        .env_remove("SAVVAGENT_TOKEN")
+        .env("DBUS_SESSION_BUS_ADDRESS", NO_KEYRING)
+        .env("ANTHROPIC_API_KEY", "fake-anthropic-key-0002")
+        .env("GH_TOKEN", "fake-github-token-0003")
+        .output()
+        .expect("the savvagent-runner binary runs");
+    assert!(!output.status.success());
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("run --all"), "{err}");
+    assert!(err.contains("savvagent-runner init"), "{err}");
+    assert!(
+        !err.contains("XDG_RUNTIME_DIR"),
+        "refused before the setup: {err}"
+    );
+}
+
+/// RUN-34: `init` outside a git checkout says so and writes nothing.
+#[test]
+fn init_outside_a_checkout_refuses_and_writes_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = dir.path().join("cfg/config.toml");
+    let output = Command::new(env!("CARGO_BIN_EXE_savvagent-runner"))
+        .current_dir(dir.path())
+        .args(["init", "--config", config.to_str().expect("utf-8")])
+        .args([
+            "--runs-dir",
+            dir.path().join("runs").to_str().expect("utf-8"),
+        ])
+        .env("DBUS_SESSION_BUS_ADDRESS", NO_KEYRING)
+        .output()
+        .expect("the savvagent-runner binary runs");
+    assert!(!output.status.success());
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("not inside a git checkout"), "{err}");
+    assert!(!config.exists());
+}

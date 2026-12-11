@@ -1,12 +1,15 @@
 //! `savvagent-runner`: takes Savvagent Tracker jobs and runs a headless coding agent on each one
 //! in a sandbox, with the protocol, verification and done decision owned by code.
 //!
-//! `login` signs the runner in to Savvagent with OAuth, once per host; `run` takes jobs from
-//! Savvagent until SIGINT or SIGTERM (see the README's "Running the runner"); `status`, `show <job>` and `logs <job>` read the run store, so they work while it
-//! runs.
+//! `init` sets a host up from inside a repository's checkout (RUN-34); `login` signs the runner
+//! in to Savvagent with OAuth, once per host; `run` takes jobs from Savvagent until SIGINT or
+//! SIGTERM (see the README's "Running the runner"); `status`, `show <job>` and `logs <job>` read
+//! the run store, so they work while it runs.
 
+mod checkout;
 mod commands;
 mod host_config;
+mod init;
 mod log;
 mod login;
 mod run;
@@ -48,6 +51,16 @@ enum Command {
         /// The job id, for example job-42.
         job: String,
     },
+    /// Set this host up for the repository whose checkout this is run in: tools, commit identity,
+    /// secrets, Savvagent sign-in, the runner's clone and the configuration, then check them.
+    Init {
+        /// The host configuration to write or add to. Default as for `run`.
+        #[arg(long, value_name = "FILE")]
+        config: Option<PathBuf>,
+        /// Sign in to Savvagent (when needed) by pasting the redirect URL, as `login --no-browser`.
+        #[arg(long)]
+        no_browser: bool,
+    },
     /// Sign the runner in to Savvagent (OAuth, in the browser): once per host.
     Login {
         /// The host configuration (its `endpoint` is signed in to). Default as for `run`.
@@ -64,6 +77,10 @@ enum Command {
         /// ~/.config/savvagent-runner/config.toml.
         #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
+        /// Take jobs from every configured repository. Without it, `run` takes jobs only from the
+        /// repository whose checkout (or runner clone) it is started in.
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -79,6 +96,18 @@ fn main() -> ExitCode {
             }
         };
     };
+    if let Command::Init { config, no_browser } = command {
+        return match init::run(config, cli.runs_dir, no_browser) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!(
+                    "savvagent-runner: {}",
+                    commands::printable(&err.to_string())
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Command::Login { config, no_browser } = command {
         return match login::run(config, cli.runs_dir, no_browser) {
             Ok(()) => ExitCode::SUCCESS,
@@ -91,8 +120,8 @@ fn main() -> ExitCode {
             }
         };
     }
-    if let Command::Run { config } = command {
-        return match run::run(config, cli.runs_dir) {
+    if let Command::Run { config, all } = command {
+        return match run::run(config, cli.runs_dir, all) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!(
@@ -132,8 +161,8 @@ fn run(runs_dir: Option<PathBuf>, command: Command) -> Result<(), CommandError> 
         Command::Show { job } => commands::show(&store, &job, now, &mut out)?,
         Command::Logs { job } => commands::logs(&store, &job, to_terminal, &mut out)?,
         // `main` handles `run` before this: it needs no store opened here and an async runtime.
-        Command::Run { .. } | Command::Login { .. } => {
-            unreachable!("run and login are dispatched in main")
+        Command::Run { .. } | Command::Login { .. } | Command::Init { .. } => {
+            unreachable!("run, login and init are dispatched in main")
         }
     }
     out.flush()?;

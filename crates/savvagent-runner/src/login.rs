@@ -298,6 +298,20 @@ fn paste_from_stdin(url: &Url) -> BoxFuture<'static, io::Result<String>> {
     })
 }
 
+/// How the redirect comes back on this machine: pasted with `no_browser` or without a display,
+/// else caught in the browser. `init` signs in the same way (RUN-34).
+pub(crate) fn mode(no_browser: bool) -> Mode {
+    if no_browser || !has_display() {
+        Mode::Paste {
+            read: Box::new(paste_from_stdin),
+        }
+    } else {
+        Mode::Loopback {
+            open: Box::new(open_browser),
+        }
+    }
+}
+
 /// `savvagent-runner login`.
 pub fn run(
     config: Option<PathBuf>,
@@ -322,15 +336,7 @@ pub fn run(
         let store = store.clone();
         Arc::new(move |secret: &str| store.register_secret(secret))
     };
-    let mode = if no_browser || !has_display() {
-        Mode::Paste {
-            read: Box::new(paste_from_stdin),
-        }
-    } else {
-        Mode::Loopback {
-            open: Box::new(open_browser),
-        }
-    };
+    let mode = mode(no_browser);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

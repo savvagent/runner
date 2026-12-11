@@ -98,6 +98,12 @@ pub fn legacy_token_from(
     Ok(set(keyring()?).then_some("the keyring entry `service savvagent-runner kind api-token`"))
 }
 
+/// Whether the keyring holds a non-blank entry `kind` (`init` asks before storing one, RUN-34).
+/// No `secret-tool` installed is `false`. The value is read and dropped, never returned.
+pub fn keyring_has(kind: &str) -> Result<bool, AuthError> {
+    Ok(keyring_lookup(kind)?.is_some_and(|value| !value.trim().is_empty()))
+}
+
 /// Stores `secret` as the keyring entry `kind`, replacing any: `secret-tool store` with the value
 /// on its stdin, never its argv.
 pub fn keyring_store(kind: &str, secret: &Secret) -> Result<(), AuthError> {

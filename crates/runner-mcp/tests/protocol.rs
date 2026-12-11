@@ -477,3 +477,35 @@ async fn resolve_waits_out_an_outage_and_a_refusal_forgets_the_claim() {
     assert!(d.state().record("job-2").is_none());
     assert!(d.keeper().held().is_empty());
 }
+
+/// RUN-34: `init` reads the token's scopes and resolves the checkout's remote.
+#[tokio::test]
+async fn whoami_and_resolve_repo_answer_through_the_api() {
+    use savvagent_runner_mcp::{McpClient, TowerApi};
+    let fake = FakeTower::new();
+    let api = TowerApi::new(McpClient::new(fake.transport()));
+    let info = api.whoami().await.expect("whoami");
+    assert!(
+        info.missing(&savvagent_runner_mcp::oauth::SCOPES)
+            .is_empty()
+    );
+    fake.set_scopes(&["jobs:read", "messages"]);
+    let info = api.whoami().await.expect("whoami");
+    assert_eq!(
+        info.missing(&savvagent_runner_mcp::oauth::SCOPES),
+        ["jobs:write", "repos:read", "tracker:read", "tracker:write"]
+    );
+
+    fake.register_repo("https://github.com/savvagent/runner.git", "runner", "main");
+    let repo = api
+        .resolve_repo("https://github.com/savvagent/runner.git")
+        .await
+        .expect("resolves");
+    assert_eq!(repo.slug, "runner");
+    assert_eq!(repo.default_branch, "main");
+    let err = api
+        .resolve_repo("https://github.com/savvagent/other.git")
+        .await
+        .expect_err("unregistered");
+    assert_eq!(err.kind(), Some("repo_not_found"), "{err}");
+}
