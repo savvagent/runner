@@ -7,6 +7,10 @@
 //! (a temporary file renamed over it). `claims.lock` beside it is held with an exclusive `flock`
 //! for as long as the [`StateDir`] lives, so two runners can never share one state directory,
 //! and so the identities they register.
+//!
+//! `oauth-client.json` beside it (0600 too) records the OAuth client `savvagent-runner login`
+//! registered (RUN-36): its id, redirect URI, issuer and resource. None of it is a secret; the
+//! refresh token is in the keyring.
 
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
@@ -26,6 +30,7 @@ use crate::Secret;
 pub const STATE_SCHEMA: u32 = 1;
 const STATE_FILE: &str = "claims.json";
 const LOCK_FILE: &str = "claims.lock";
+const OAUTH_CLIENT_FILE: &str = "oauth-client.json";
 const DIR_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
 /// A state file larger than this is not one the runner wrote.
@@ -77,6 +82,19 @@ pub struct ClaimRecord {
     pub claim_token: Secret,
     #[serde(with = "time::serde::rfc3339")]
     pub claimed_at: OffsetDateTime,
+}
+
+/// The OAuth client `savvagent-runner login` registered. Tower ties the runner's claims to this
+/// client (`client:<client_id>`), so it is kept across logins while it can be.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthClientRecord {
+    pub client_id: String,
+    /// The loopback redirect URI it was registered with.
+    pub redirect_uri: String,
+    /// The authorization server it was registered with.
+    pub issuer: String,
+    /// The MCP endpoint it is for.
+    pub resource: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -204,6 +222,30 @@ impl StateDir {
         Ok(())
     }
 
+    /// The OAuth client record, if `login` wrote one.
+    pub fn oauth_client(&self) -> Result<Option<OAuthClientRecord>, StateError> {
+        let path = self.dir.join(OAUTH_CLIENT_FILE);
+        let Some(body) = read_private(&path)? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&body)
+            .map(Some)
+            .map_err(|err| StateError::Corrupt {
+                path,
+                reason: err.classify_name().to_owned(),
+            })
+    }
+
+    /// Writes the OAuth client record (0600, atomically).
+    pub fn put_oauth_client(&self, record: &OAuthClientRecord) -> Result<(), StateError> {
+        let path = self.dir.join(OAUTH_CLIENT_FILE);
+        let body = serde_json::to_vec_pretty(record).map_err(|err| StateError::Corrupt {
+            path: path.clone(),
+            reason: format!("serializing: {}", err.classify_name()),
+        })?;
+        write_atomic(&path, &body)
+    }
+
     fn write(&self, claims: &[ClaimRecord]) -> Result<(), StateError> {
         let path = self.file();
         let body = serde_json::to_vec_pretty(&StateFile {
@@ -244,36 +286,13 @@ fn check_owner(path: &Path, meta: &fs::Metadata) -> Result<(), StateError> {
 
 /// The claims in `path`; none when it doesn't exist. A looser mode is tightened to 0600.
 fn read_claims(path: &Path) -> Result<Vec<ClaimRecord>, StateError> {
-    let mut file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) if err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
-            return Err(StateError::NotRegular(path.to_owned()));
-        }
-        Err(err) => return Err(io_err(path)(err)),
+    let Some(body) = read_private(path)? else {
+        return Ok(Vec::new());
     };
-    let meta = file.metadata().map_err(io_err(path))?;
-    if !meta.is_file() {
-        return Err(StateError::NotRegular(path.to_owned()));
-    }
-    check_owner(path, &meta)?;
-    if meta.mode() & 0o077 != 0 {
-        file.set_permissions(Permissions::from_mode(FILE_MODE))
-            .map_err(io_err(path))?;
-    }
     let corrupt = |reason: String| StateError::Corrupt {
         path: path.to_owned(),
         reason,
     };
-    if meta.len() > MAX_STATE_BYTES {
-        return Err(corrupt(format!("larger than {MAX_STATE_BYTES} bytes")));
-    }
-    let mut body = Vec::new();
-    file.read_to_end(&mut body).map_err(io_err(path))?;
     let schema = serde_json::from_slice::<serde_json::Value>(&body)
         .map_err(|err| corrupt(err.classify_name().to_owned()))?
         .get("schema")
@@ -289,12 +308,51 @@ fn read_claims(path: &Path) -> Result<Vec<ClaimRecord>, StateError> {
     Ok(state.claims)
 }
 
+/// The bytes of the private file `path`; `None` when it doesn't exist. Refuses a symlink, a
+/// non-file, another user's file or one over [`MAX_STATE_BYTES`]; a looser mode is tightened to
+/// 0600.
+fn read_private(path: &Path) -> Result<Option<Vec<u8>>, StateError> {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+            return Err(StateError::NotRegular(path.to_owned()));
+        }
+        Err(err) => return Err(io_err(path)(err)),
+    };
+    let meta = file.metadata().map_err(io_err(path))?;
+    if !meta.is_file() {
+        return Err(StateError::NotRegular(path.to_owned()));
+    }
+    check_owner(path, &meta)?;
+    if meta.mode() & 0o077 != 0 {
+        file.set_permissions(Permissions::from_mode(FILE_MODE))
+            .map_err(io_err(path))?;
+    }
+    if meta.len() > MAX_STATE_BYTES {
+        return Err(StateError::Corrupt {
+            path: path.to_owned(),
+            reason: format!("larger than {MAX_STATE_BYTES} bytes"),
+        });
+    }
+    let mut body = Vec::new();
+    file.read_to_end(&mut body).map_err(io_err(path))?;
+    Ok(Some(body))
+}
+
 /// Replaces `path` atomically with a 0600 file holding `bytes`.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
     if fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_file()) {
         return Err(StateError::NotRegular(path.to_owned()));
     }
-    let tmp = path.with_file_name(format!(".{STATE_FILE}.tmp-{}", std::process::id()));
+    let name = path
+        .file_name()
+        .map_or_else(|| STATE_FILE.into(), |n| n.to_string_lossy());
+    let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
     // A stale temporary file from a crashed write of this pid is ours to replace.
     let _ = fs::remove_file(&tmp);
     let result = (|| {
@@ -444,5 +502,28 @@ mod tests {
     #[test]
     fn records_hide_the_token_in_debug() {
         assert!(!format!("{:?}", record("job-1")).contains(TOKEN));
+    }
+
+    #[test]
+    fn the_oauth_client_record_round_trips_privately() {
+        use super::OAuthClientRecord;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::open(tmp.path().join("state")).expect("opens");
+        assert_eq!(state.oauth_client().expect("reads"), None);
+        let record = OAuthClientRecord {
+            client_id: "client-1".into(),
+            redirect_uri: "http://127.0.0.1:5000/callback".into(),
+            issuer: "https://savvagent.com".into(),
+            resource: "https://mcp.savvagent.com/mcp".into(),
+        };
+        state.put_oauth_client(&record).expect("writes");
+        assert_eq!(state.oauth_client().expect("reads"), Some(record));
+        let file = state.dir().join("oauth-client.json");
+        assert_eq!(mode(&file), 0o600);
+        std::fs::write(&file, b"not json").expect("garbles");
+        assert!(matches!(
+            state.oauth_client(),
+            Err(StateError::Corrupt { .. })
+        ));
     }
 }

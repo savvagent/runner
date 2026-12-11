@@ -80,6 +80,8 @@ impl From<TransportError> for McpError {
         match err {
             TransportError::Unreachable(_) => Self::Unreachable(err.to_string()),
             TransportError::Unauthorized(status) => Self::Unauthorized(status),
+            // The session's own signal carries the reason to `run`; to a caller it is a refusal.
+            TransportError::LoginRequired(_) => Self::Unauthorized(401),
             TransportError::Status(_) | TransportError::Protocol(_) => {
                 Self::Protocol(err.to_string())
             }

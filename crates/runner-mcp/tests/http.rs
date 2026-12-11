@@ -4,7 +4,10 @@
 use std::sync::Arc;
 
 use savvagent_runner_mcp::testkit::FakeTower;
-use savvagent_runner_mcp::{HttpTransport, McpClient, McpError, Secret, TowerApi};
+use savvagent_runner_mcp::transport::BoxFuture;
+use savvagent_runner_mcp::{
+    Credentials, HttpTransport, McpClient, McpError, Secret, TowerApi, TransportError,
+};
 
 const TOKEN: &str = "sav_api_test-token-0123456789";
 
@@ -101,4 +104,78 @@ fn plain_http_off_loopback_is_refused() {
     let err =
         HttpTransport::new("http://mcp.example.com/mcp", Secret::new(TOKEN)).expect_err("refused");
     assert!(!err.to_string().contains(TOKEN));
+}
+
+/// Credentials that start with `first` and move to `then` when told it was refused, counting
+/// the refusals.
+struct Rotating {
+    current: std::sync::Mutex<String>,
+    then: String,
+    refusals: std::sync::atomic::AtomicUsize,
+}
+
+impl Rotating {
+    fn new(first: &str, then: &str) -> Arc<Self> {
+        Arc::new(Self {
+            current: std::sync::Mutex::new(first.to_owned()),
+            then: then.to_owned(),
+            refusals: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn refusals(&self) -> usize {
+        self.refusals.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Credentials for Rotating {
+    fn bearer(&self) -> BoxFuture<'_, Result<Secret, TransportError>> {
+        let token = Secret::new(self.current.lock().expect("lock").clone());
+        Box::pin(async move { Ok(token) })
+    }
+
+    fn rejected<'a>(&'a self, _: &'a Secret) -> BoxFuture<'a, Result<bool, TransportError>> {
+        self.refusals
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.current.lock().expect("lock") = self.then.clone();
+        Box::pin(async { Ok(true) })
+    }
+}
+
+#[tokio::test]
+async fn a_401_is_retried_once_with_the_new_token() {
+    let fake = FakeTower::new();
+    let (addr, _server) = fake.serve_http(TOKEN).await.expect("serves");
+    let creds = Rotating::new("sav_api_stale-token-0000000000", TOKEN);
+    let transport = HttpTransport::with_credentials(&format!("http://{addr}/mcp"), creds.clone())
+        .expect("endpoint");
+    let api = TowerApi::new(McpClient::new(Arc::new(transport)));
+    let agent = api
+        .register_agent("runner@host.1", "host", false)
+        .await
+        .expect("registers after one refresh");
+    assert_eq!(agent.name, "runner@host.1");
+    assert_eq!(
+        creds.refusals(),
+        1,
+        "refreshed once, then every call succeeds"
+    );
+}
+
+#[tokio::test]
+async fn a_second_401_is_unauthorized_without_another_retry() {
+    let fake = FakeTower::new();
+    let (addr, _server) = fake.serve_http(TOKEN).await.expect("serves");
+    let creds = Rotating::new(
+        "sav_api_stale-token-0000000000",
+        "sav_api_also-wrong-0000000000",
+    );
+    let transport = HttpTransport::with_credentials(&format!("http://{addr}/mcp"), creds.clone())
+        .expect("endpoint");
+    let err = TowerApi::new(McpClient::new(Arc::new(transport)))
+        .register_agent("runner@host.1", "host", false)
+        .await
+        .expect_err("refused");
+    assert_eq!(err, McpError::Unauthorized(401));
+    assert_eq!(creds.refusals(), 1, "one retry only");
 }

@@ -1,6 +1,11 @@
-//! Where the runner's Savvagent API token comes from: the environment, else the desktop keyring.
-//! Never argv (repo invariant): `secret-tool` is given only the lookup attributes, and the token
-//! comes back on its stdout.
+//! The runner's secrets in the desktop keyring (and, for the model API key and the GitHub token,
+//! the environment). Never argv (repo invariant): `secret-tool` is given only the attributes; a
+//! secret comes back on its stdout, or goes in on its stdin.
+//!
+//! Savvagent is reached only through the OAuth session `savvagent-runner login` set up (RUN-36):
+//! its refresh token is the keyring entry `kind oauth-refresh-token`. A personal API token
+//! (`SAVVAGENT_TOKEN`, or the old `kind api-token` entry) is no longer used, and `run` refuses
+//! to start while one is set ([`legacy_token`]).
 
 use std::io::Read as _;
 use std::path::Path;
@@ -9,12 +14,18 @@ use std::time::{Duration, Instant};
 
 use crate::Secret;
 
-/// The environment variable holding the token.
+/// The environment variable that held a personal API token before RUN-36.
 pub const TOKEN_ENV: &str = "SAVVAGENT_TOKEN";
+/// The keyring `kind` that held a personal API token before RUN-36.
+pub const LEGACY_TOKEN_KIND: &str = "api-token";
+/// The keyring `kind` of the OAuth refresh token `savvagent-runner login` stores.
+pub const REFRESH_TOKEN_KIND: &str = "oauth-refresh-token";
 
-/// The keyring attributes the token is stored under, for
-/// `secret-tool store --label='savvagent-runner' service savvagent-runner kind api-token`.
-pub const KEYRING_ATTRIBUTES: [&str; 4] = ["service", "savvagent-runner", "kind", "api-token"];
+/// The keyring attributes every entry is stored under, followed by its `kind`:
+/// `secret-tool store --label=savvagent-runner service savvagent-runner kind <kind>`.
+pub const KEYRING_ATTRIBUTES: [&str; 3] = ["service", "savvagent-runner", "kind"];
+/// The label `login` stores the refresh token with.
+const KEYRING_LABEL: &str = "--label=savvagent-runner";
 
 /// The model API key's environment variable and keyring `kind`.
 pub const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
@@ -36,10 +47,8 @@ const MAX_KEYRING_OUTPUT: u64 = 64 * 1024;
 /// Why no token could be read. Never carries the token or the keyring's output.
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
-    #[error(
-        "no Savvagent API token: set {TOKEN_ENV}, or store one in the keyring with \
-         `secret-tool store --label=savvagent-runner service savvagent-runner kind api-token`"
-    )]
+    /// Neither source had a value (reported as [`AuthError::MissingSecret`] by [`secret`]).
+    #[error("no value in the environment or the keyring")]
     Missing,
     #[error(
         "no {what}: set {env}, or store one in the keyring with \
@@ -54,11 +63,73 @@ pub enum AuthError {
     Keyring(String),
 }
 
-/// The API token: `SAVVAGENT_TOKEN`, else the keyring entry. Blank values count as unset.
-pub fn api_token() -> Result<Secret, AuthError> {
-    token_from(std::env::var(TOKEN_ENV).ok(), || {
-        keyring_lookup("api-token")
+/// The OAuth refresh token `savvagent-runner login` stored, from the keyring only. `None` when
+/// there is none (or it is blank).
+pub fn refresh_token() -> Result<Option<Secret>, AuthError> {
+    Ok(keyring_lookup(REFRESH_TOKEN_KIND)?
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .map(Secret::new))
+}
+
+/// Where a personal API token is still set, if anywhere: `SAVVAGENT_TOKEN`, else the keyring's
+/// `api-token` entry. `run` refuses to start while one is.
+pub fn legacy_token() -> Result<Option<&'static str>, AuthError> {
+    legacy_token_from(std::env::var(TOKEN_ENV).ok(), || {
+        keyring_lookup(LEGACY_TOKEN_KIND)
     })
+}
+
+/// The rule behind [`legacy_token`], with its two sources passed in. Blank values count as
+/// unset.
+pub fn legacy_token_from(
+    env: Option<String>,
+    keyring: impl FnOnce() -> Result<Option<String>, AuthError>,
+) -> Result<Option<&'static str>, AuthError> {
+    let set = |v: Option<String>| v.is_some_and(|v| !v.trim().is_empty());
+    if set(env) {
+        return Ok(Some("the SAVVAGENT_TOKEN environment variable"));
+    }
+    Ok(set(keyring()?).then_some("the keyring entry `service savvagent-runner kind api-token`"))
+}
+
+/// Stores `secret` as the keyring entry `kind`, replacing any: `secret-tool store` with the value
+/// on its stdin, never its argv.
+pub fn keyring_store(kind: &str, secret: &Secret) -> Result<(), AuthError> {
+    let Some(program) = SECRET_TOOL_PATHS.iter().find(|p| Path::new(p).is_file()) else {
+        return Err(AuthError::Keyring(format!(
+            "secret-tool is not installed (looked for {})",
+            SECRET_TOOL_PATHS.join(" and ")
+        )));
+    };
+    keyring_store_with(program, kind, secret)
+}
+
+/// [`keyring_store`] with `program` as `secret-tool`.
+fn keyring_store_with(program: &str, kind: &str, secret: &Secret) -> Result<(), AuthError> {
+    let mut args = vec!["store", KEYRING_LABEL];
+    args.extend(KEYRING_ATTRIBUTES);
+    args.push(kind);
+    // No trailing newline: secret-tool keeps whatever stdin holds.
+    let (status, _) = run_secret_tool(program, &args, Some(secret.expose().as_bytes()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(AuthError::Keyring(format!(
+            "secret-tool store failed ({status}); is the keyring unlocked?"
+        )))
+    }
+}
+
+/// The keyring as the session's [`RefreshStore`](crate::oauth::RefreshStore): a rotated refresh
+/// token replaces the stored one.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KeyringRefreshStore;
+
+impl crate::oauth::RefreshStore for KeyringRefreshStore {
+    fn save(&self, token: &Secret) -> Result<(), String> {
+        keyring_store(REFRESH_TOKEN_KIND, token).map_err(|err| err.to_string())
+    }
 }
 
 /// Another of the runner's secrets (the model API key, the GitHub token): the environment
@@ -98,7 +169,7 @@ pub fn github_token() -> Result<Secret, AuthError> {
     secret("GitHub token", GITHUB_TOKEN_ENV, GITHUB_TOKEN_KIND)
 }
 
-/// The rule behind [`api_token`], with its two sources passed in.
+/// The rule behind [`legacy_token`], with its two sources passed in.
 pub fn token_from(
     env: Option<String>,
     keyring: impl FnOnce() -> Result<Option<String>, AuthError>,
@@ -143,20 +214,43 @@ fn keyring_lookup(kind: &str) -> Result<Option<String>, AuthError> {
     let Some(program) = SECRET_TOOL_PATHS.iter().find(|p| Path::new(p).is_file()) else {
         return Ok(None);
     };
+    let mut args = vec!["lookup"];
+    args.extend(KEYRING_ATTRIBUTES);
+    args.push(kind);
+    let (status, out) = run_secret_tool(program, &args, None)?;
+    Ok(status.success().then_some(out))
+}
+
+/// Runs `program args`, writing `stdin` (then closing it) when given, and returns its exit
+/// status and up to [`MAX_KEYRING_OUTPUT`] of its stdout. Killed after [`KEYRING_TIMEOUT`].
+fn run_secret_tool(
+    program: &str,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+) -> Result<(std::process::ExitStatus, String), AuthError> {
     let mut command = keyring_command(program);
     let mut child = command
-        .arg("lookup")
-        .args([
-            KEYRING_ATTRIBUTES[0],
-            KEYRING_ATTRIBUTES[1],
-            KEYRING_ATTRIBUTES[2],
-            kind,
-        ])
-        .stdin(Stdio::null())
+        .args(args)
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|err| AuthError::Keyring(err.to_string()))?;
+    if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        // Written before the wait: a secret is far smaller than a pipe's buffer. Dropping the
+        // pipe closes it, which is the end of the value.
+        if let Err(err) = std::io::Write::write_all(&mut pipe, bytes) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AuthError::Keyring(format!(
+                "cannot write to secret-tool: {err}"
+            )));
+        }
+    }
     // Read on a thread so the wait below can time out. The thread drops the pipe after the cap,
     // so a child writing more than that gets EPIPE instead of blocking.
     let reader = child.stdout.take().map(|stdout| {
@@ -188,12 +282,13 @@ fn keyring_lookup(kind: &str) -> Result<Option<String>, AuthError> {
         Some(Err(_)) => return Err(AuthError::Keyring("the keyring reader panicked".into())),
         None => String::new(),
     };
-    Ok(status.success().then_some(out))
+    Ok((status, out))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AuthError, KEYRING_ENV_PASSED, keyring_command, token_from};
+    use super::{AuthError, KEYRING_ENV_PASSED, keyring_command, legacy_token_from, token_from};
+    use crate::Secret;
 
     #[test]
     fn the_keyring_helper_gets_a_bare_environment() {
@@ -260,14 +355,75 @@ mod tests {
     }
 
     #[test]
-    fn missing_everywhere_names_both_sources() {
-        let err = token_from(None, || Ok(None)).expect_err("no token");
-        let message = err.to_string();
-        assert!(message.contains("SAVVAGENT_TOKEN"), "{message}");
-        assert!(message.contains("secret-tool"), "{message}");
+    fn missing_everywhere_is_missing() {
+        assert!(matches!(
+            token_from(None, || Ok(None)),
+            Err(AuthError::Missing)
+        ));
         assert!(matches!(
             token_from(None, || Ok(Some("\n".into()))),
             Err(AuthError::Missing)
         ));
+    }
+
+    #[test]
+    fn a_personal_token_in_either_place_is_found() {
+        let none = legacy_token_from(None, || Ok(None)).expect("ok");
+        assert_eq!(none, None);
+        let blank = legacy_token_from(Some(" ".into()), || Ok(Some("\n".into()))).expect("ok");
+        assert_eq!(blank, None);
+        let env = legacy_token_from(Some("sav_api_x".into()), || {
+            Err(AuthError::Keyring("not consulted".into()))
+        })
+        .expect("ok");
+        assert!(env.expect("found").contains("SAVVAGENT_TOKEN"));
+        let keyring = legacy_token_from(None, || Ok(Some("sav_api_y".into()))).expect("ok");
+        assert!(keyring.expect("found").contains("kind api-token"));
+    }
+
+    /// The value reaches `secret-tool store` on stdin, exactly, and its argv holds only the
+    /// label and the attributes.
+    #[test]
+    fn a_stored_secret_goes_on_stdin_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let script = tmp.path().join("secret-tool");
+        let args = tmp.path().join("args");
+        let stdin = tmp.path().join("stdin");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\n",
+                args.display(),
+                stdin.display()
+            ),
+        )
+        .expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let secret = Secret::new("refresh-token-0123456789");
+        super::keyring_store_with(
+            script.to_str().expect("utf-8"),
+            super::REFRESH_TOKEN_KIND,
+            &secret,
+        )
+        .expect("stores");
+        assert_eq!(
+            std::fs::read_to_string(&stdin).expect("stdin"),
+            "refresh-token-0123456789"
+        );
+        let argv = std::fs::read_to_string(&args).expect("args");
+        assert_eq!(
+            argv,
+            "store\n--label=savvagent-runner\nservice\nsavvagent-runner\nkind\noauth-refresh-token\n"
+        );
+        assert!(!argv.contains(secret.expose()));
+    }
+
+    #[test]
+    fn a_failing_store_is_an_error_without_the_secret() {
+        let secret = Secret::new("refresh-token-0123456789");
+        let err = super::keyring_store_with("/bin/false", "oauth-refresh-token", &secret)
+            .expect_err("fails");
+        assert!(!err.to_string().contains(secret.expose()), "{err}");
     }
 }

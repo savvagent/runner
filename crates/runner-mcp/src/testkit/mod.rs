@@ -20,6 +20,9 @@ use tokio::time::Instant;
 
 use crate::transport::{BoxFuture, Transport, TransportError};
 
+mod auth;
+pub use auth::FakeAuthServer;
+
 /// The failure kinds `fail_job` accepts.
 const FAILURE_KINDS: [&str; 8] = [
     "CONTEXT_MISSING",
@@ -256,7 +259,7 @@ impl FakeTower {
     ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
         use axum::body::Bytes;
         use axum::http::{HeaderMap, StatusCode, header};
-        use axum::response::{IntoResponse, Response};
+        use axum::response::IntoResponse;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -273,28 +276,7 @@ impl FakeTower {
                 if !authorized {
                     return StatusCode::UNAUTHORIZED.into_response();
                 }
-                let Ok(message) = serde_json::from_slice::<Value>(&body) else {
-                    return StatusCode::BAD_REQUEST.into_response();
-                };
-                match fake.deliver(message) {
-                    Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                    Ok(None) => StatusCode::ACCEPTED.into_response(),
-                    Ok(Some(answer)) => {
-                        let sse = fake.lock().sse;
-                        let (kind, body) = if sse {
-                            (
-                                "text/event-stream",
-                                format!("event: message\ndata: {answer}\n\n"),
-                            )
-                        } else {
-                            ("application/json", answer.to_string())
-                        };
-                        Response::builder()
-                            .header(header::CONTENT_TYPE, kind)
-                            .body(axum::body::Body::from(body))
-                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-                    }
-                }
+                fake.answer_http(&body)
             }
         };
         let app = axum::Router::new().route("/mcp", axum::routing::post(handler));
@@ -303,6 +285,35 @@ impl FakeTower {
             let _ = axum::serve(listener, app).await;
         });
         Ok((addr, task))
+    }
+
+    /// The HTTP answer to one authorized POST of `body` to `/mcp`.
+    pub(crate) fn answer_http(&self, body: &[u8]) -> axum::response::Response {
+        use axum::http::{StatusCode, header};
+        use axum::response::{IntoResponse, Response};
+
+        let Ok(message) = serde_json::from_slice::<Value>(body) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        match self.deliver(message) {
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            Ok(None) => StatusCode::ACCEPTED.into_response(),
+            Ok(Some(answer)) => {
+                let sse = self.lock().sse;
+                let (kind, body) = if sse {
+                    (
+                        "text/event-stream",
+                        format!("event: message\ndata: {answer}\n\n"),
+                    )
+                } else {
+                    ("application/json", answer.to_string())
+                };
+                Response::builder()
+                    .header(header::CONTENT_TYPE, kind)
+                    .body(axum::body::Body::from(body))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            }
+        }
     }
 
     /// One JSON-RPC message in, its answer out (`Ok(None)` for a notification).

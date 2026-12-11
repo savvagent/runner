@@ -60,10 +60,13 @@ On a signal it stops claiming, stops its agents and exits; jobs it was working a
 An operator needs the following. None of it is a file in this repository, and no secret ever goes
 on a command line.
 
-1. **A Savvagent API token** created at `https://savvagent.com/o/<org>/tokens`, with the scopes
+1. **A Savvagent sign-in.** Tracker refuses personal API tokens, so the runner signs in with
+   Savvagent's OAuth, once per host: `savvagent-runner login` (see
+   [Savvagent sign-in and claims](#savvagent-sign-in-and-claims)). It asks for the scopes
    `jobs:read`, `jobs:write`, `repos:read`, `messages` (each slot registers its own agent
-   identity), `tracker:read` and `tracker:write`. Keep the same token across restarts: Tower ties
-   claims to the token's session.
+   identity), `tracker:read` and `tracker:write`, and keeps the refresh token in the keyring.
+   `run` no longer accepts a personal token: while `SAVVAGENT_TOKEN` or the keyring's `api-token`
+   entry is set it refuses to start, naming `login`.
 2. **An Anthropic API key with a spend cap**, dedicated to the runner (the per-job budget binds
    Claude Code, not every process in the sandbox). The key stays in the runner; the sandbox only
    ever sees a per-run token for the runner's loopback model endpoint.
@@ -72,25 +75,27 @@ on a command line.
    **Contents: read and write** if `handoff.merge = "auto"`). gh gets it only as `GH_TOKEN` in an
    environment built from nothing.
 
-   Each secret is read from its environment variable, else from the desktop keyring through
-   `/usr/bin/secret-tool` (or `/bin/secret-tool`), which must answer within 10 seconds (unlock the
-   keyring first). Store them once; `secret-tool store` prompts for the value (or reads it from
-   stdin), so it lands in neither argv nor shell history:
+   The Anthropic key and the GitHub token are read from their environment variable, else from the
+   desktop keyring; the Savvagent refresh token only from the keyring, where `login` put it. The
+   keyring is read through `/usr/bin/secret-tool` (or `/bin/secret-tool`), which must answer
+   within 10 seconds (unlock the keyring first). Store the two keys once; `secret-tool store`
+   prompts for the value (or reads it from stdin), so it lands in neither argv nor shell history:
 
    ```sh
-   secret-tool store --label=savvagent-runner service savvagent-runner kind api-token
+   savvagent-runner login
    secret-tool store --label=savvagent-runner service savvagent-runner kind anthropic-api-key
    secret-tool store --label=savvagent-runner service savvagent-runner kind github-token
    ```
 
    | Secret | Environment variable | Keyring `kind` |
    |---|---|---|
-   | Savvagent API token | `SAVVAGENT_TOKEN` | `api-token` |
+   | Savvagent refresh token (from `login`) | none | `oauth-refresh-token` |
    | Anthropic API key | `ANTHROPIC_API_KEY` | `anthropic-api-key` |
    | GitHub token | `GH_TOKEN` | `github-token` |
 
-   A set, non-blank variable wins over the keyring. The runner registers all three with the run
-   store's redactor at startup, so none of them is written to a run record or a log.
+   A set, non-blank variable wins over the keyring. The runner registers every secret with the
+   run store's redactor as soon as it has it (and each access token Savvagent issues), so none of
+   them is written to a run record or a log.
 
    **Prefer the keyring (or a systemd credential) to environment variables.** A variable lives in
    the runner's process environment, where `/proc/<pid>/environ` shows it to anything running as
@@ -101,7 +106,7 @@ on a command line.
    in `systemctl show`. `LoadCredential=` keeps them out of both, but the runner reads only the
    environment and the keyring, so a wrapper that exports a credential from
    `$CREDENTIALS_DIRECTORY` puts it back in the process environment. The keyring is the better
-   home for all three.
+   home for both keys.
 4. **A clone per repository** that the runner owns, with push access set up in the clone's own
    configuration: an SSH remote whose key is in the runner's `ssh-agent` (`SSH_AUTH_SOCK` is
    passed to git; a deploy key with write access is enough), or a `credential.helper` in the
@@ -149,12 +154,13 @@ The runner logs to stderr, one line per event (under systemd, the journal picks 
 claim was released, a renewal refused, a job failed. `SAVVAGENT_RUNNER_LOG` sets the level, in
 the `tracing` targets syntax (`warn`, or `warn,savvagent_runner_mcp=debug`); the default is
 `info`. Every log line and panic message goes through the run store's redactor after it is
-formatted, so none of the three secrets (or any other registered token or known token shape)
+formatted, so none of the secrets (or any other registered token or known token shape)
 reaches them, and control characters are escaped, so text from a job cannot break a line. The
 runner's own startup and shutdown messages (`savvagent-runner: ...`) never carry a secret.
 
-The runner reads the three secrets first and registers them with the run store's redactor, then
-builds every slot's sandbox and checks the `claude` version, and only then registers its agent
+The runner refuses a personal Savvagent token, reads the model key and the GitHub token and
+registers them with the run store's redactor, then builds every slot's sandbox and checks the
+`claude` version, then reads the refresh token, signs in and only then registers its agent
 identities with Savvagent, so a bad host fails before it claims anything. It needs
 `XDG_RUNTIME_DIR` (an absolute path, at most 64 bytes with the runner's own part, so the
 sandbox's socket paths fit) and keeps these under the runner's user:
@@ -251,22 +257,57 @@ path = ["/home/runner/.cargo/bin"]
 env = { RUSTUP_HOME = "/home/runner/.rustup", CARGO_HOME = "{job_cache}/cargo" }
 ```
 
-## Savvagent token and claims
+## Savvagent sign-in and claims
 
 The runner talks to Savvagent's unified MCP endpoint (`https://mcp.savvagent.com/mcp`) through
-`crates/runner-mcp`. It authenticates with a Savvagent API token, read from the
-`SAVVAGENT_TOKEN` environment variable or, when that is unset, from the desktop keyring (see
-[Running the runner](#running-the-runner) for all three secrets):
+`crates/runner-mcp`, as an OAuth public client. Sign it in once per host, with the runner stopped
+(`login` takes the state directory's lock, so it refuses while a runner is running):
 
 ```sh
-secret-tool store --label=savvagent-runner service savvagent-runner kind api-token
+savvagent-runner login               # opens the browser
+savvagent-runner login --no-browser  # prints the URL; paste back the redirect URL
 ```
 
-The keyring is read with `/usr/bin/secret-tool` (or `/bin/secret-tool`), which must answer within
-10 seconds: unlock the keyring before starting the runner. The token is never passed on a command
-line or logged. Tower ties a claim to the token's session,
-so keep using the same token across restarts: a rotated token can no longer renew or resolve
-claims taken with the old one (they lapse within an hour).
+`login` discovers the authorization server from the configured `endpoint` (its
+`/.well-known/oauth-protected-resource` metadata, then the server's
+`/.well-known/oauth-authorization-server`), registers the runner as a public client with a
+`http://127.0.0.1:<port>/callback` redirect (no client secret), and runs the authorization code
+grant with PKCE (S256), a random `state` and the endpoint as `resource`. In the browser, a
+listener on `127.0.0.1` does both ends: the browser is started with `/usr/bin/xdg-open`, in an
+environment reduced to what a desktop session needs, on a one-time `127.0.0.1` link (never the
+authorization URL, whose `state` every local user could read in a command line), which sends it
+on to Savvagent; the listener then takes the redirect back carrying this login's `state` and
+ignores any other request. A second visit to the one-time link stops the login. With
+`--no-browser`, or when there is no `DISPLAY` or `WAYLAND_DISPLAY`, it prints the authorization
+URL; after signing in, the browser fails to load the `127.0.0.1` page, and you paste that page's
+whole URL back. A redirect whose `state` is not this login's, or that carries an error, is
+refused, and nothing is stored. On a host shared with other users, run `login` in a terminal only
+you can see, and mount `/proc` with `hidepid=2`.
+
+What it keeps:
+
+| What | Where |
+|---|---|
+| The refresh token | the keyring, `service savvagent-runner kind oauth-refresh-token` (written through `secret-tool store`'s stdin) |
+| The client id, redirect URI, issuer and endpoint (no secret) | `$XDG_STATE_HOME/savvagent-runner/oauth-client.json`, 0600 |
+| The access token | `run`'s memory only |
+
+A later `login` reuses the client when its loopback port is free (so the runner's Tower session
+stays the same), and registers a new one otherwise.
+
+`run` gets an access token from the refresh token before it registers anything, refreshes it a
+minute before it expires (or after a 401, once), and, when Savvagent rotates the refresh token,
+stores the new one in the keyring before using the new access token. A refresh token Savvagent
+refuses (or a rotated one the keyring would not take) stops the runner with a message naming
+`savvagent-runner login`. The access token, refresh token, authorization code and PKCE verifier
+are registered with the run store's redactor as soon as they exist; none is ever on a command
+line.
+
+Tower ties a claim to the OAuth client's session (`client:<client id>`), which stays the same
+across refreshes and restarts. Moving from a personal token to `login` starts a new session:
+stop the runner while it holds no claims (claims held under the old token can no longer be
+renewed and lapse within an hour), remove the old token (`unset SAVVAGENT_TOKEN`, `secret-tool
+clear service savvagent-runner kind api-token`), run `login`, then start `run`.
 
 Each slot registers its own agent identity, `runner@<host>.<slot>`. The claims the runner holds,
 with their tokens, are kept in `$XDG_STATE_HOME/savvagent-runner/claims.json` (by default

@@ -1,4 +1,4 @@
-//! `savvagent-runner run`: reads the host configuration and the three secrets, builds every slot's
+//! `savvagent-runner run`: reads the host configuration and the secrets, builds every slot's
 //! sandbox and agent and every repository's pusher and forge, and runs the
 //! [`Runner`](savvagent_runner_slot::Runner) until SIGINT or SIGTERM.
 //!
@@ -20,8 +20,9 @@ use savvagent_runner_agent::claude::{ClaudeCodeAdapter, ClaudeConfig};
 use savvagent_runner_agent::{AgentAdapter as _, ApiKey};
 use savvagent_runner_deliver::{GhCli, GhSettings, GitPusher};
 use savvagent_runner_mcp::McpClient;
-use savvagent_runner_mcp::auth;
-use savvagent_runner_mcp::state::StateDir;
+use savvagent_runner_mcp::auth::{self, KeyringRefreshStore};
+use savvagent_runner_mcp::oauth::{self, OAuthError, RefreshStore, SecretSink, Session};
+use savvagent_runner_mcp::state::{OAuthClientRecord, StateDir};
 use savvagent_runner_mcp::{
     DispatchConfig, Dispatcher, HttpTransport, Secret, TowerApi, Transport,
 };
@@ -58,23 +59,66 @@ impl Display for RunError {
 
 impl std::error::Error for RunError {}
 
+impl RunError {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
 /// An error mapper that says what was being done.
 pub(crate) fn ctx<E: Display>(what: impl Display) -> impl FnOnce(E) -> RunError {
     move |err| RunError(format!("{what}: {err}"))
 }
 
-/// The three secrets, in the order they are read.
+/// The model API key and the GitHub token, read first. The Savvagent refresh token is read later
+/// ([`refresh_token`]), once the configuration says which endpoint it is for.
 pub struct Secrets {
-    pub savvagent: Secret,
     pub anthropic: Secret,
     pub github: Secret,
 }
 
+/// Refuses a personal Savvagent token still set at `found` (RUN-36): Tracker refuses them, and
+/// the runner signs in with OAuth only.
+pub fn refuse_legacy_token(found: Option<&str>) -> Result<(), RunError> {
+    match found {
+        None => Ok(()),
+        Some(found) => Err(RunError(format!(
+            "{found} is set, but the runner no longer uses a personal Savvagent token: remove it \
+             (`secret-tool clear service savvagent-runner kind api-token`, or unset \
+             SAVVAGENT_TOKEN) and sign in with `savvagent-runner login`"
+        ))),
+    }
+}
+
+/// The stored refresh token, or the error that says to sign in.
+pub fn signed_in(refresh: Option<Secret>) -> Result<Secret, RunError> {
+    refresh.ok_or_else(|| {
+        RunError(
+            "the runner is not signed in to Savvagent: run `savvagent-runner login`".to_owned(),
+        )
+    })
+}
+
+/// The refresh token `savvagent-runner login` stored, registered with `store`'s redactor.
+pub fn refresh_token(store: &RunStore) -> Result<Secret, RunError> {
+    let refresh = signed_in(auth::refresh_token().map_err(|e| RunError(e.to_string()))?)?;
+    if store.register_secret(refresh.expose()) {
+        Ok(refresh)
+    } else {
+        Err(RunError(
+            "the stored Savvagent refresh token is too short to be a real one: run \
+             `savvagent-runner login`"
+                .to_owned(),
+        ))
+    }
+}
+
 impl Secrets {
-    /// From the environment, else the keyring. The errors say where to put a missing one.
+    /// From the environment, else the keyring, after refusing to go on while a personal
+    /// Savvagent token is set (RUN-36). The errors say what to do.
     pub fn read() -> Result<Self, RunError> {
+        refuse_legacy_token(auth::legacy_token().map_err(|e| RunError(e.to_string()))?)?;
         Ok(Self {
-            savvagent: auth::api_token().map_err(|e| RunError(e.to_string()))?,
             anthropic: auth::anthropic_api_key().map_err(|e| RunError(e.to_string()))?,
             github: auth::github_token().map_err(|e| RunError(e.to_string()))?,
         })
@@ -84,7 +128,6 @@ impl Secrets {
     /// refused: it could not be kept out of a run record.
     pub fn register(&self, store: &RunStore) -> Result<(), RunError> {
         for (what, secret) in [
-            ("Savvagent API token", &self.savvagent),
             ("Anthropic API key", &self.anthropic),
             ("GitHub token", &self.github),
         ] {
@@ -319,6 +362,73 @@ pub fn build_slot(
     })
 }
 
+/// The message `run` ends with when its Savvagent session ends.
+fn session_ended(reason: &str) -> RunError {
+    RunError(format!(
+        "the Savvagent session has ended ({reason}): run `savvagent-runner login` again"
+    ))
+}
+
+/// The client `login` recorded, when it is for `endpoint`.
+pub fn client_for(
+    record: Option<OAuthClientRecord>,
+    endpoint: &str,
+) -> Result<OAuthClientRecord, RunError> {
+    let record = record.ok_or_else(|| {
+        RunError(
+            "the runner is not signed in to Savvagent: run `savvagent-runner login`".to_owned(),
+        )
+    })?;
+    let same = match (
+        reqwest::Url::parse(&record.resource),
+        reqwest::Url::parse(endpoint),
+    ) {
+        (Ok(a), Ok(b)) => oauth::same_resource(&a, &b),
+        _ => false,
+    };
+    if same {
+        Ok(record)
+    } else {
+        Err(RunError(
+            "the runner signed in for another endpoint than the configured one: run \
+             `savvagent-runner login`"
+                .to_owned(),
+        ))
+    }
+}
+
+/// Discovers `client`'s authorization server and gets the first access token from `refresh`.
+/// A refused refresh token is the error that names `login`.
+pub async fn start_session(
+    client: &OAuthClientRecord,
+    refresh: Secret,
+    keyring: Arc<dyn RefreshStore>,
+    sink: SecretSink,
+) -> Result<Arc<Session>, RunError> {
+    let http = oauth::client().map_err(ctx("Savvagent sign-in"))?;
+    let meta = oauth::discover(&http, &client.resource)
+        .await
+        .map_err(ctx("Savvagent sign-in"))?;
+    let issuer_matches = reqwest::Url::parse(&client.issuer)
+        .is_ok_and(|issuer| oauth::same_resource(&issuer, &meta.issuer));
+    if !issuer_matches {
+        return Err(RunError(
+            "Savvagent's authorization server is not the one the runner signed in with: run \
+             `savvagent-runner login`"
+                .to_owned(),
+        ));
+    }
+    let session = Arc::new(
+        Session::new(meta, client.client_id.clone(), refresh, keyring, sink)
+            .map_err(ctx("Savvagent sign-in"))?,
+    );
+    match session.start().await {
+        Ok(()) => Ok(session),
+        Err(OAuthError::LoginRequired(reason)) => Err(session_ended(&reason)),
+        Err(err) => Err(RunError(format!("Savvagent sign-in: {err}"))),
+    }
+}
+
 /// SIGINT and SIGTERM, registered up front so none is missed while the runner starts.
 struct Signals {
     int: Signal,
@@ -340,14 +450,12 @@ impl Signals {
         }
     }
 
-    /// Completes at the first signal, and from then on exits the process at once with a
-    /// non-zero code at the next one: a stuck shutdown must not need SIGKILL.
-    async fn first_then_exit_on_second(mut self) {
-        self.wait().await;
-        eprintln!("savvagent-runner: stopping; send the signal again to exit at once");
+    /// From now on, a signal exits the process at once with a non-zero code: a stuck shutdown
+    /// must not need SIGKILL.
+    fn exit_on_next(mut self) {
         tokio::spawn(async move {
             self.wait().await;
-            eprintln!("savvagent-runner: second signal; exiting at once");
+            eprintln!("savvagent-runner: signal while stopping; exiting at once");
             std::process::exit(EXIT_SECOND_SIGNAL);
         });
     }
@@ -382,6 +490,11 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>) -> Result<(), Run
         .check_exposures(&protected)
         .map_err(|e| RunError(e.to_string()))?;
     let state = StateDir::open(layout.state()).map_err(ctx("state directory"))?;
+    let client = client_for(
+        state.oauth_client().map_err(ctx("state directory"))?,
+        &config.endpoint,
+    )?;
+    let refresh = refresh_token(&store)?;
     let repos = build_repos(&config, &layout, &secrets.github, &store)?;
     let key = ApiKey::new(secrets.anthropic.expose()).map_err(ctx("Anthropic API key"))?;
     let ids = SubordinateIds::for_current_user().map_err(ctx("subordinate ids"))?;
@@ -390,10 +503,10 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>) -> Result<(), Run
         .collect::<Result<Vec<_>, _>>()?;
     let identity =
         CommitIdentity::new(&config.commit_name, &config.commit_email).map_err(ctx("[commit]"))?;
-    let transport: Arc<dyn Transport> = Arc::new(
-        HttpTransport::new(&config.endpoint, secrets.savvagent.clone()).map_err(ctx("endpoint"))?,
-    );
-    let api = Arc::new(TowerApi::new(McpClient::new(transport)));
+    let sink: SecretSink = {
+        let store = store.clone();
+        Arc::new(move |secret: &str| store.register_secret(secret))
+    };
     let dispatch = DispatchConfig {
         repos: config.repos.iter().map(|r| r.slug.clone()).collect(),
         slots: config.slots,
@@ -407,11 +520,34 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>) -> Result<(), Run
         .map_err(ctx("async runtime"))?;
     let result = runtime.block_on(async move {
         let mut signals = Signals::new()?;
+        let session = tokio::select! {
+            session = start_session(
+                &client,
+                refresh,
+                Arc::new(KeyringRefreshStore),
+                sink,
+            ) => session?,
+            () = signals.wait() => return Ok(()),
+        };
+        let transport: Arc<dyn Transport> = Arc::new(
+            HttpTransport::with_credentials(&config.endpoint, Arc::clone(&session) as _)
+                .map_err(ctx("endpoint"))?,
+        );
+        let api = Arc::new(TowerApi::new(McpClient::new(transport)));
         let started = tokio::select! {
             started = Dispatcher::start(api, dispatch, state, store) => started,
             () = signals.wait() => return Ok(()),
+            reason = session.login_required() => return Err(session_ended(&reason)),
         };
-        let dispatcher = Arc::new(started.map_err(ctx("cannot start"))?);
+        let dispatcher = match started {
+            Ok(dispatcher) => Arc::new(dispatcher),
+            Err(err) => {
+                return Err(match session.ended() {
+                    Some(reason) => session_ended(&reason),
+                    None => ctx("cannot start")(err),
+                });
+            }
+        };
         eprintln!(
             "savvagent-runner: running {} slot(s) for {} repository(ies)",
             config.slots,
@@ -424,9 +560,31 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>) -> Result<(), Run
             identity,
             settings: RunnerSettings::default(),
         }
-        .run(signals.first_then_exit_on_second())
+        .run({
+            // Stops on a signal, or when the session ends: nothing can reach Savvagent then.
+            let ended = session.login_required();
+            async move {
+                let mut signals = signals;
+                tokio::select! {
+                    () = signals.wait() => {
+                        eprintln!(
+                            "savvagent-runner: stopping; send the signal again to exit at once"
+                        );
+                    }
+                    _ = ended => {
+                        eprintln!("savvagent-runner: the Savvagent session has ended; stopping");
+                    }
+                }
+                // Either way, a signal during the drain exits at once.
+                signals.exit_on_next();
+            }
+        })
         .await
-        .map_err(ctx("runner"))
+        .map_err(ctx("runner"))?;
+        match session.ended() {
+            Some(reason) => Err(session_ended(&reason)),
+            None => Ok(()),
+        }
     });
     // A plain drop would wait for every blocking thread for ever. A job's thread ends within the
     // agent's drain timeout once its job is dropped; give it that and a margin, then go.
@@ -514,16 +672,11 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = RunStore::open(tmp.path().join("runs"));
         let secrets = Secrets {
-            savvagent: Secret::new("fake-savvagent-token-0001"),
             anthropic: Secret::new("fake-anthropic-key-0002"),
             github: Secret::new("fake-github-token-0003"),
         };
         secrets.register(&store).expect("registers");
-        for s in [
-            "fake-savvagent-token-0001",
-            "fake-anthropic-key-0002",
-            "fake-github-token-0003",
-        ] {
+        for s in ["fake-anthropic-key-0002", "fake-github-token-0003"] {
             assert!(!redacted(&store, s).contains(s), "{s} not redacted");
         }
         let short = Secrets {
@@ -536,6 +689,112 @@ mod tests {
             "{err}"
         );
         assert!(!err.to_string().contains("short\""), "{err}");
+    }
+
+    #[test]
+    fn a_personal_token_is_refused_naming_login() {
+        refuse_legacy_token(None).expect("none set");
+        for found in [
+            "the SAVVAGENT_TOKEN environment variable",
+            "the keyring entry `service savvagent-runner kind api-token`",
+        ] {
+            let err = refuse_legacy_token(Some(found)).expect_err("refused");
+            let message = err.to_string();
+            assert!(message.contains(found), "{message}");
+            assert!(message.contains("savvagent-runner login"), "{message}");
+        }
+        let err = signed_in(None).expect_err("not signed in");
+        assert!(err.to_string().contains("savvagent-runner login"), "{err}");
+    }
+
+    fn record(endpoint: &str, issuer: &str) -> OAuthClientRecord {
+        OAuthClientRecord {
+            client_id: "client-a".into(),
+            redirect_uri: "http://127.0.0.1:5000/callback".into(),
+            issuer: issuer.into(),
+            resource: endpoint.into(),
+        }
+    }
+
+    #[test]
+    fn the_recorded_client_must_be_for_the_endpoint() {
+        let err = client_for(None, "https://mcp.savvagent.com/mcp").expect_err("none");
+        assert!(err.to_string().contains("savvagent-runner login"), "{err}");
+        client_for(
+            Some(record(
+                "https://mcp.savvagent.com/mcp/",
+                "https://savvagent.com",
+            )),
+            "https://mcp.savvagent.com/mcp",
+        )
+        .expect("same endpoint");
+        let err = client_for(
+            Some(record("https://other.example/mcp", "https://savvagent.com")),
+            "https://mcp.savvagent.com/mcp",
+        )
+        .expect_err("another endpoint");
+        assert!(err.to_string().contains("another endpoint"), "{err}");
+    }
+
+    /// A refresh store that keeps nothing (the fake does not rotate here).
+    struct Nowhere;
+
+    impl RefreshStore for Nowhere {
+        fn save(&self, _: &Secret) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_starts_and_a_refused_refresh_token_names_login() {
+        use savvagent_runner_mcp::testkit::{FakeAuthServer, FakeTower};
+        let (auth, _task) = FakeAuthServer::serve(FakeTower::new())
+            .await
+            .expect("serves");
+        let client = record(&auth.endpoint(), &auth.issuer());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = RunStore::open(tmp.path().join("runs"));
+        let sink: SecretSink = {
+            let store = store.clone();
+            Arc::new(move |s: &str| store.register_secret(s))
+        };
+        let refresh = auth.issue_refresh_token("client-a");
+        let session = start_session(
+            &client,
+            Secret::new(refresh),
+            Arc::new(Nowhere),
+            Arc::clone(&sink),
+        )
+        .await
+        .expect("starts");
+        let access = session.access_token().await.expect("token");
+        assert!(
+            !redacted(&store, access.expose()).contains(access.expose()),
+            "the access token is redacted from run records"
+        );
+
+        auth.revoke_refresh_tokens();
+        let err = start_session(
+            &client,
+            Secret::new("fake-refresh-token-gone01"),
+            Arc::new(Nowhere),
+            sink.clone(),
+        )
+        .await
+        .expect_err("refused");
+        let message = err.to_string();
+        assert!(message.contains("savvagent-runner login"), "{message}");
+        assert!(message.contains("invalid_grant"), "{message}");
+
+        let err = start_session(
+            &record(&auth.endpoint(), "http://127.0.0.1:1"),
+            Secret::new("fake-refresh-token-gone01"),
+            Arc::new(Nowhere),
+            sink,
+        )
+        .await
+        .expect_err("another issuer");
+        assert!(err.to_string().contains("not the one"), "{err}");
     }
 
     fn host_config(root: &Path) -> HostConfig {
