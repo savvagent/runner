@@ -10,14 +10,15 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use savvagent_run_store::{Phase, Run, RunStore};
 use savvagent_runner_agent::{
-    AdapterInfo, AgentAdapter, AgentError, AgentEvent, AgentRun, ExecStatus, RunRequest,
+    AdapterInfo, AgentAdapter, AgentError, AgentEvent, AgentRun, CredentialCheck, ExecStatus,
+    RunRequest,
 };
 use savvagent_runner_config::RunnerConfig;
 use savvagent_runner_deliver::{
@@ -471,9 +472,12 @@ pub struct Script {
     pub panic_on_start: bool,
     /// `stop` (SIGKILL) fails: the process may still be running.
     pub stop_fails: bool,
-    /// The model API refused the credential: the agent exits 1 at once with no report, as
-    /// claude did while the host's subscription token was invalid (RUN-43).
+    /// The model API refused the credential (or the agent says so): the agent exits 1 at once
+    /// with no report, as claude did while the host's subscription token was invalid (RUN-43).
+    /// Whether the runner believes it is [`FakeAdapter::credential`].
     pub credential_rejected: bool,
+    /// The agent does nothing until this job has been claimed.
+    pub after_claim_of: Option<String>,
 }
 
 impl Script {
@@ -488,6 +492,7 @@ impl Script {
             panic_on_start: false,
             stop_fails: false,
             credential_rejected: false,
+            after_claim_of: None,
         }
     }
 
@@ -501,6 +506,7 @@ impl Script {
             panic_on_start: false,
             stop_fails: false,
             credential_rejected: false,
+            after_claim_of: None,
         }
     }
 
@@ -520,6 +526,12 @@ impl Script {
             credential_rejected: true,
             ..Self::hangs()
         }
+    }
+
+    /// Waits for `job` to be claimed before it does anything.
+    pub fn after_claim_of(mut self, job: &str) -> Self {
+        self.after_claim_of = Some(job.to_owned());
+        self
     }
 
     pub fn stop_failing(mut self) -> Self {
@@ -585,6 +597,10 @@ pub struct FakeAdapter {
     pub starts: Mutex<Vec<String>>,
     /// Each start's `(extra_egress, extra_expose, extra_env)`.
     pub sandboxes: Mutex<Vec<AgentSandbox>>,
+    /// What the runner's own credential check finds (`Unknown` by default).
+    pub credential: Mutex<CredentialCheck>,
+    /// How many times the runner checked the credential.
+    pub credential_checks: AtomicUsize,
 }
 
 /// What a [`RunRequest`] asked of the agent's sandbox.
@@ -598,6 +614,8 @@ impl FakeAdapter {
             logs: Mutex::new(HashMap::new()),
             starts: Mutex::new(Vec::new()),
             sandboxes: Mutex::new(Vec::new()),
+            credential: Mutex::new(CredentialCheck::Unknown),
+            credential_checks: AtomicUsize::new(0),
         })
     }
 
@@ -624,6 +642,11 @@ impl AgentAdapter for FakeAdapter {
             id: "fake",
             version: "0".to_owned(),
         })
+    }
+
+    fn check_credential(&self) -> CredentialCheck {
+        self.credential_checks.fetch_add(1, Ordering::SeqCst);
+        *self.credential.lock().unwrap()
     }
 
     fn start(&self, req: RunRequest) -> Result<Box<dyn AgentRun>, AgentError> {
@@ -672,7 +695,14 @@ impl AgentAdapter for FakeAdapter {
                         .iter()
                         .any(|c| c.args["job"] == job.as_str())
                 };
-                while !renewed() && started.elapsed() < Duration::from_secs(50) {
+                let claimed = || {
+                    script.after_claim_of.as_ref().is_none_or(|other| {
+                        fake.calls_named("claim_jobs")
+                            .iter()
+                            .any(|c| c.args["jobs"][0] == other.as_str())
+                    })
+                };
+                while !(renewed() && claimed()) && started.elapsed() < Duration::from_secs(50) {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 if exited.swap(true, Ordering::SeqCst) {
@@ -740,7 +770,7 @@ impl AgentRun for FakeAgent {
         &self.rx
     }
 
-    fn credential_rejected(&self) -> bool {
+    fn credential_suspected(&self) -> bool {
         self.credential_rejected.load(Ordering::SeqCst)
     }
 

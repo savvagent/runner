@@ -186,10 +186,12 @@ impl Dispatcher {
 
     /// Stops every slot claiming work, for the life of this dispatcher (RUN-43: the model API
     /// refused the credential, so no job could succeed). A slot waiting in
-    /// [`Dispatcher::next_claim`] stops at its next safe point, never between Tower granting a
-    /// claim and the claim being kept, and every later call returns
+    /// [`Dispatcher::next_claim`] wakes from its idle or backoff wait at once; one already
+    /// asking Tower for a claim finishes that one call (a granted claim is always kept, so it is
+    /// resolved like any other), and checks before the next. Every later call returns
     /// [`DispatchError::ClaimingStopped`]. Claims already held are not touched. True the first
-    /// time only.
+    /// time only, so exactly one caller reports it.
+    #[must_use]
     pub fn stop_claiming(&self) -> bool {
         !self.stopped.send_replace(true)
     }

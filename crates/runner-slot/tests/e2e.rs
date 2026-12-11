@@ -11,7 +11,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use common::*;
+use std::sync::atomic::Ordering;
+
 use savvagent_run_store::Phase;
+use savvagent_runner_agent::CredentialCheck;
 use savvagent_runner_slot::{EnvValue, RepoSandbox};
 use serde_json::json;
 
@@ -846,8 +849,9 @@ async fn idle_for(host: &Host, jobs: &[&str], minutes: u32) {
 }
 
 /// RUN-43 AC-1, AC-2, AC-4: an agent the model API refused (as every start was while the host's
-/// subscription token was invalid) ends its attempt at once, without the missing-report retry;
-/// the job is re-pended, not failed; and the runner claims nothing more, however long it runs.
+/// subscription token was invalid), confirmed by the runner's own check, ends its attempt at
+/// once, without the missing-report retry; the job is re-pended, not failed; and the runner
+/// claims nothing more, however long it runs.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_refused_credential_hands_the_job_back_and_claims_nothing_more() {
     let host = Host::new("");
@@ -857,6 +861,7 @@ async fn a_refused_credential_hands_the_job_back_and_claims_nothing_more() {
     host.adapter
         .script("job-1", [Script::credential_rejected()]);
     host.adapter.script("job-2", [Script::delivers()]);
+    *host.adapter.credential.lock().unwrap() = CredentialCheck::Rejected;
     let running = host.start(1, DRAIN).await;
     let jobs = ["job-1", "job-2"];
     pump!(host, jobs, SECOND, {
@@ -869,6 +874,7 @@ async fn a_refused_credential_hands_the_job_back_and_claims_nothing_more() {
     assert_eq!(host.fake.failure_of("job-1"), None);
     assert!(host.fake.calls_named("fail_job").is_empty());
     assert_eq!(host.fake.calls_named("repend_job").len(), 1);
+    assert_eq!(host.adapter.credential_checks.load(Ordering::SeqCst), 1);
     assert!(host.renewals("job-1") >= 1);
     assert_eq!(*host.adapter.starts.lock().unwrap(), ["job-1"], "no retry");
     assert_eq!(claimed_jobs(&host), ["job-1"], "no second job is claimed");
@@ -892,9 +898,13 @@ async fn after_a_refused_credential_running_jobs_finish_and_every_slot_stays_idl
     let host = Host::new("");
     host.add_job("job-1", "RUN-50");
     host.add_job("job-2", "RUN-51");
-    host.adapter
-        .script("job-1", [Script::credential_rejected()]);
+    // Refused only once job-2 is in the other slot.
+    host.adapter.script(
+        "job-1",
+        [Script::credential_rejected().after_claim_of("job-2")],
+    );
     host.adapter.script("job-2", [Script::delivers()]);
+    *host.adapter.credential.lock().unwrap() = CredentialCheck::Rejected;
     let running = host.start(2, DRAIN).await;
     let jobs = ["job-1", "job-2", "job-3"];
     pump!(host, jobs, SECOND, {
@@ -915,4 +925,42 @@ async fn after_a_refused_credential_running_jobs_finish_and_every_slot_stays_idl
     assert_eq!(host.fake.job_status("job-1"), Some("pending"));
     assert!(host.fake.calls_named("fail_job").is_empty());
     host.assert_resolved_once("job-2", "RUN-51");
+}
+
+/// RUN-43: code in the sandbox can make an agent look refused (a forged `result` line, a request
+/// of its own choosing). Unless the runner's own check confirms it, the job ends as any job
+/// whose agent wrote no report does (its retry spent, then failed), nothing is re-pended, and
+/// the runner goes on to the next job.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_refusal_the_runners_own_check_does_not_confirm_halts_nothing() {
+    for check in [CredentialCheck::Accepted, CredentialCheck::Unknown] {
+        let host = Host::new("");
+        host.add_job("job-1", "RUN-50");
+        host.add_job("job-2", "RUN-51");
+        host.adapter.script(
+            "job-1",
+            [Script::credential_rejected(), Script::credential_rejected()],
+        );
+        host.adapter.script("job-2", [Script::delivers()]);
+        *host.adapter.credential.lock().unwrap() = check;
+        let running = host.start(1, DRAIN).await;
+        let jobs = ["job-1", "job-2"];
+        pump!(host, jobs, MINUTE, {
+            host.fake.job_status("job-1") == Some("failed")
+                && host.fake.job_status("job-2") == Some("awaiting-deploy")
+        });
+        running.stop().await;
+
+        assert!(host.fake.calls_named("repend_job").is_empty(), "{check:?}");
+        assert_eq!(
+            *host.adapter.starts.lock().unwrap(),
+            ["job-1", "job-1", "job-2"],
+            "{check:?}: the retry is spent as usual"
+        );
+        // Once per agent, never more.
+        assert_eq!(host.adapter.credential_checks.load(Ordering::SeqCst), 2);
+        host.assert_resolved_once("job-1", "RUN-50");
+        let notes = host.notes("RUN-50").join("\n");
+        assert!(!notes.contains("credential"), "{check:?}: {notes}");
+    }
 }

@@ -52,7 +52,7 @@ use savvagent_sandbox::ExecStatus;
 use time::OffsetDateTime;
 
 use crate::adapter::{
-    AdapterInfo, AgentAdapter, AgentError, AgentRun, ModelCredential, RunRequest,
+    AdapterInfo, AgentAdapter, AgentError, AgentRun, CredentialCheck, ModelCredential, RunRequest,
 };
 use crate::event::AgentEvent;
 use crate::launch::{LaunchSpec, LaunchedProcess, Launcher};
@@ -311,6 +311,12 @@ impl AgentAdapter for ClaudeCodeAdapter {
         }
     }
 
+    fn check_credential(&self) -> CredentialCheck {
+        // A proxy of its own: the check shares nothing with any run's.
+        ModelProxy::new(self.config.credential.clone())
+            .map_or(CredentialCheck::Unknown, |proxy| proxy.check_credential())
+    }
+
     fn start(&self, req: RunRequest) -> Result<Box<dyn AgentRun>, AgentError> {
         refuse_managed_config()?;
         if let Some(usd) = req.max_budget_usd
@@ -459,7 +465,8 @@ pub struct ClaudeRun {
     current: Option<Current>,
     last: Option<ExecStatus>,
     malformed: Arc<AtomicU64>,
-    /// Set when a process's `result` said the model API refused the credential.
+    /// Set when a process's `result` said the model API refused the credential (a suspicion:
+    /// see [`AgentRun::credential_suspected`]).
     rejected: Arc<AtomicBool>,
 }
 
@@ -651,7 +658,7 @@ impl AgentRun for ClaudeRun {
         &self.rx
     }
 
-    fn credential_rejected(&self) -> bool {
+    fn credential_suspected(&self) -> bool {
         self.model.credential_rejected() || self.rejected.load(Ordering::SeqCst)
     }
 

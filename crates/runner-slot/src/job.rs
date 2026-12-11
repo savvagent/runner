@@ -382,11 +382,12 @@ async fn finish(
             JobEnd::Resolved
         }
         Ended::CredentialRejected => {
-            notifier.sync(&api, run, None).await;
-            // First, so no other slot claims a job meanwhile; logged by the first job only.
+            // Before anything that waits on Tower, so no other slot claims a job meanwhile;
+            // logged by the first job only.
             if dispatcher.stop_claiming() {
                 tracing::error!("{}", env.credential_notice);
             }
+            notifier.sync(&api, run, None).await;
             resolve_repended(dispatcher, job, run).await;
             JobEnd::Resolved
         }

@@ -449,7 +449,7 @@ fn a_run_replays_the_recorded_stream_and_ends_with_exit() {
 }
 
 #[test]
-fn a_result_with_an_authentication_error_rejects_the_credential() {
+fn a_result_with_an_authentication_error_makes_the_credential_suspect() {
     // As claude 2.1.341 ended every start while the subscription token was invalid (RUN-43).
     let failed = json!({
         "type": "result", "subtype": "success", "is_error": true,
@@ -470,7 +470,7 @@ fn a_result_with_an_authentication_error_rejects_the_credential() {
 
     let ok = adapter.start(s.request("contract")).expect("start");
     until_exit(ok.as_ref());
-    assert!(!ok.credential_rejected(), "a successful run");
+    assert!(!ok.credential_suspected(), "a successful run");
 
     let rejected = adapter.start(s.request("contract")).expect("start");
     let events = until_exit(rejected.as_ref());
@@ -478,7 +478,7 @@ fn a_result_with_an_authentication_error_rejects_the_credential() {
         matches!(events.last(), Some(AgentEvent::Exit { code: Some(1), .. })),
         "{events:?}"
     );
-    assert!(rejected.credential_rejected());
+    assert!(rejected.credential_suspected());
 }
 
 #[test]
