@@ -37,6 +37,16 @@ impl Phase {
         matches!(self, Self::Done | Self::Failed | Self::Escalated)
     }
 
+    /// The phase as one token for Tower (`runner_heartbeat`'s slot phase, `append_job_log`'s
+    /// entry phase): the [`Display`](fmt::Display) name, with `retrying N` spelled `retrying:N`
+    /// because both refuse a space. Always 1 to 32 of `a-z 0-9 _ :`, starting with a letter.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Retrying { attempt } => format!("retrying:{attempt}"),
+            other => other.to_string(),
+        }
+    }
+
     /// Whether `self` may follow `prev`, given the highest retry attempt so far.
     ///
     /// The order is the design's `claimed → preparing → working → verifying → (retrying n) →
@@ -141,6 +151,23 @@ mod tests {
     fn display() {
         assert_eq!(InReview.to_string(), "in_review");
         assert_eq!(Retrying { attempt: 2 }.to_string(), "retrying 2");
+    }
+
+    #[test]
+    fn labels_are_single_tower_tokens() {
+        assert_eq!(Retrying { attempt: 2 }.label(), "retrying:2");
+        assert_eq!(InReview.label(), "in_review");
+        for phase in ALL.into_iter().chain([Retrying { attempt: u32::MAX }]) {
+            let label = phase.label();
+            assert!((1..=32).contains(&label.len()), "{label}");
+            assert!(label.starts_with(|c: char| c.is_ascii_lowercase()), "{label}");
+            assert!(
+                label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_:".contains(&b)),
+                "{label}"
+            );
+        }
     }
 
     #[test]

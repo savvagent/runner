@@ -64,7 +64,7 @@ async fn slots_register_and_claim_with_a_one_hour_ttl() {
     let claim = &fake.calls_named("claim_jobs")[0].args;
     assert_eq!(claim["jobs"], json!(["job-1"]));
     assert_eq!(claim["ttl"], 3600);
-    assert_eq!(claim["agent"], "runner@host-a.1");
+    assert_eq!(claim["agent"], "runner@host-a/1");
     assert!(
         claim["agentToken"]
             .as_str()

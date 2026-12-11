@@ -17,6 +17,9 @@ use serde_json::Value;
 use time::OffsetDateTime;
 
 use crate::backoff::Backoff;
+use crate::heartbeat::{
+    BEAT_EVERY, Heartbeat, HeartbeatConfig, SlotBoard, claim_label, runner_identity_name,
+};
 use crate::keeper::{CLAIM_TTL_SECS, ClaimKeeper, LostSignal, claim_ref};
 use crate::state::{ClaimRecord, StateDir, StateError};
 use crate::tower::{AwaitDeploy, ClaimRef, ClaimedJob, FailureKind, Job, TowerApi};
@@ -113,7 +116,7 @@ pub fn identity_name(prefix: &str, host: &str, slot: u32) -> String {
 }
 
 /// `value` in the identity alphabet (without `@`), or `fallback` when empty.
-fn sanitize(value: &str, fallback: &str) -> String {
+pub(crate) fn sanitize(value: &str, fallback: &str) -> String {
     let mapped: String = value
         .chars()
         .map(|c| {
@@ -140,6 +143,11 @@ pub struct Dispatcher {
     store: RunStore,
     keeper: ClaimKeeper,
     slots: Vec<SlotIdentity>,
+    /// The runner's own identity name (`<prefix>@<host>`, RUN-44): what the heartbeat beats as
+    /// and every claim label starts with.
+    runner_name: String,
+    /// Each slot's job, for the heartbeat.
+    board: Arc<SlotBoard>,
     /// True once [`Dispatcher::stop_claiming`] was called; a slot waiting for work watches it.
     stopped: tokio::sync::watch::Sender<bool>,
 }
@@ -173,6 +181,8 @@ impl Dispatcher {
             });
         }
         let keeper = ClaimKeeper::spawn(Arc::clone(&api), Arc::clone(&state), store.clone());
+        let runner_name = runner_identity_name(&config.name_prefix, &config.host);
+        let board = Arc::new(SlotBoard::new(config.slots));
         Ok(Self {
             api,
             config,
@@ -180,6 +190,8 @@ impl Dispatcher {
             store,
             keeper,
             slots,
+            runner_name,
+            board,
             stopped: tokio::sync::watch::Sender::new(false),
         })
     }
@@ -235,6 +247,34 @@ impl Dispatcher {
 
     pub fn keeper(&self) -> &ClaimKeeper {
         &self.keeper
+    }
+
+    /// The runner's own identity name, `<prefix>@<host>` (RUN-44).
+    pub fn runner_name(&self) -> &str {
+        &self.runner_name
+    }
+
+    /// Each slot's job. The dispatcher sets a slot's when it claims for it; the slot clears it
+    /// with [`SlotBoard::vacate`] when its job no longer needs it.
+    pub fn board(&self) -> &Arc<SlotBoard> {
+        &self.board
+    }
+
+    /// Starts the runner's heartbeat (RUN-44): `runner_heartbeat` as the runner identity every
+    /// [`BEAT_EVERY`], with `version` and each slot's job and phase. Best effort: it never
+    /// affects a claim. Stop it with [`Heartbeat::shutdown`] (or by dropping it).
+    pub fn start_heartbeat(&self, version: &str) -> Heartbeat {
+        Heartbeat::spawn(
+            Arc::clone(&self.api),
+            Arc::clone(&self.board),
+            self.store.clone(),
+            HeartbeatConfig {
+                name: self.runner_name.clone(),
+                host: self.config.host.clone(),
+                version: version.to_owned(),
+                every: BEAT_EVERY,
+            },
+        )
     }
 
     /// Stops the keeper and releases the state directory's lock. Claims stay in the state file
@@ -302,12 +342,15 @@ impl Dispatcher {
         job: &Job,
     ) -> Result<Attempt, DispatchError> {
         let requested = job.id.clone();
+        // Labelled `<runner name>/<slot>`, so the console attributes the job to the runner that
+        // beats as that name (RUN-44). The claim is still the slot identity's.
+        let label = claim_label(&self.runner_name, identity.slot);
         let claimed = match self
             .api
             .claim_jobs(
                 &[job.id.as_str()],
                 CLAIM_TTL_SECS,
-                &identity.name,
+                &label,
                 &identity.agent_token,
             )
             .await
@@ -412,6 +455,7 @@ impl Dispatcher {
         let lost = self
             .keeper
             .hold(record, identity.agent_token.clone(), false);
+        self.board.occupy(identity.slot, &job.id);
         Ok(Attempt::Claimed(ClaimHandle {
             job: job.id,
             ticket_ref: job.ticket_ref,

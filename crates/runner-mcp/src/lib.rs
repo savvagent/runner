@@ -23,6 +23,7 @@ pub mod auth;
 pub mod backoff;
 pub mod client;
 pub mod dispatch;
+pub mod heartbeat;
 pub mod keeper;
 pub mod oauth;
 pub mod recovery;
@@ -38,5 +39,9 @@ pub use dispatch::{ClaimHandle, DispatchConfig, DispatchError, Dispatcher, HandO
 pub use keeper::{ClaimKeeper, LostReason, LostSignal};
 pub use recovery::{RecoveryReport, recover};
 pub use secret::Secret;
-pub use tower::{AwaitDeploy, ClaimRef, FailureKind, ResolvedRepo, TokenInfo, TowerApi};
+pub use heartbeat::{BEAT_EVERY, Heartbeat, SlotBoard};
+pub use tower::{
+    AwaitDeploy, Beat, BeatSlot, ClaimRef, FailureKind, JobLogEntry, JobLogTail, ResolvedRepo,
+    TokenInfo, TowerApi,
+};
 pub use transport::{Credentials, HttpTransport, Transport, TransportError};

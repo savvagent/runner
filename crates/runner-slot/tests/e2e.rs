@@ -488,7 +488,7 @@ async fn slots_run_concurrently_and_a_lost_claim_stops_only_its_own() {
     let agents: BTreeSet<&String> = claims.iter().map(|(_, agent)| agent).collect();
     assert_eq!(agents.len(), 2, "{claims:?}");
     assert!(
-        agents.iter().all(|a| a.starts_with("runner@host-a.")),
+        agents.iter().all(|a| a.starts_with("runner@host-a/")),
         "{agents:?}"
     );
     assert_eq!(claims.len(), 2, "each job was claimed once: {claims:?}");
