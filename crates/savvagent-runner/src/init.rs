@@ -3,8 +3,9 @@
 //!
 //! In order: find the checkout and its GitHub `owner/name`; put the GitHub token (from
 //! `gh auth token`) and the model credential (an Anthropic API key or a Claude subscription
-//! token, asked for with echo off) in the keyring when it has none, each registered with the run store's redactor before the log is installed; sign in to
-//! Savvagent when there is no usable session (the same OAuth sign-in `login` runs), check the
+//! token, asked for with echo off) in the keyring when there is none, each registered with the
+//! run store's redactor before the log is installed; sign in to Savvagent when there is no
+//! usable session (the same OAuth sign-in `login` runs), check the
 //! token's scopes and resolve the repository; then, for a repository not yet configured,
 //! discover `claude`, `gh`, the sandbox helper and the commit identity, make the runner's clone
 //! with gh as its credential helper, and write the configuration (new, or one more `[[repos]]`

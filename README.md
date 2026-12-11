@@ -78,11 +78,12 @@ It needs `gh` signed in to github.com (`gh auth login`) and a git commit identit
    `https://github.com/<owner>/<name>.git`);
 2. stores the **GitHub token** from `gh auth token` (read from gh's stdout) in the keyring when it
    has no `github-token` entry, and makes sure there is a **model credential**, in the order
-   `run` reads them: an Anthropic API key (keyring `anthropic-api-key` or `ANTHROPIC_API_KEY`),
-   else a Claude subscription token (keyring `claude-oauth-token` or `CLAUDE_CODE_OAUTH_TOKEN`),
-   each left where it is. With neither, it asks with echo off for one or the other: paste an API
-   key, or the token `claude setup-token` prints (one starting `sk-ant-oat` is stored as the
-   subscription token, anything else as the API key). On a subscription, run `claude
+   `run` reads them: an Anthropic API key (`ANTHROPIC_API_KEY` or keyring `anthropic-api-key`),
+   else a Claude subscription token (`CLAUDE_CODE_OAUTH_TOKEN` or keyring `claude-oauth-token`),
+   each left where it is (a variable counts only if it is also set where `run` runs). With
+   neither, it asks with echo off for one or the other: paste an API key (`sk-ant-api…`) or the
+   token `claude setup-token` prints (`sk-ant-oat…`), and it is stored under its own kind;
+   anything else is refused and nothing is stored. On a subscription, run `claude
    setup-token` before `init`. Each secret goes to the keyring through `secret-tool`'s stdin and
    is registered with the run store's redactor first; with no terminal it does not prompt and
    prints the `secret-tool store` commands instead. gh's token is the operator's own
