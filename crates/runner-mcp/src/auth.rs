@@ -325,6 +325,7 @@ fn run_secret_tool(
 mod tests {
     use super::{AuthError, KEYRING_ENV_PASSED, keyring_command, legacy_token_from, token_from};
     use crate::Secret;
+    use savvagent_test_support::write_script;
 
     #[test]
     fn the_keyring_helper_gets_a_bare_environment() {
@@ -449,21 +450,18 @@ mod tests {
     /// label and the attributes.
     #[test]
     fn a_stored_secret_goes_on_stdin_only() {
-        use std::os::unix::fs::PermissionsExt as _;
         let tmp = tempfile::tempdir().expect("tempdir");
         let script = tmp.path().join("secret-tool");
         let args = tmp.path().join("args");
         let stdin = tmp.path().join("stdin");
-        std::fs::write(
+        write_script(
             &script,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\n",
                 args.display(),
                 stdin.display()
             ),
-        )
-        .expect("script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        );
         let secret = Secret::new("refresh-token-0123456789");
         super::keyring_store_with(
             script.to_str().expect("utf-8"),

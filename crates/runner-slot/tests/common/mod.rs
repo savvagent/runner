@@ -222,7 +222,7 @@ impl FakeWorkshop {
         &self.home_root
     }
 
-    /// How many times the startup sweep ran.
+    /// How many times the startup sweep has run to its end.
     pub fn sweeps(&self) -> usize {
         self.events
             .lock()
@@ -355,16 +355,20 @@ impl Workshop for FakeWorkshop {
     }
 
     fn sweep_homes(&self) -> Result<(), HomeError> {
-        self.events.lock().unwrap().push("sweep".to_owned());
-        for entry in fs::read_dir(&self.home_root)? {
-            let path = entry?.path();
-            if path.is_dir() {
-                fs::remove_dir_all(path)?;
-            } else {
-                fs::remove_file(path)?;
+        let swept = (|| -> Result<(), HomeError> {
+            for entry in fs::read_dir(&self.home_root)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    fs::remove_dir_all(path)?;
+                } else {
+                    fs::remove_file(path)?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })();
+        // Counted once it has finished, so a test that waits for a sweep sees what it removed.
+        self.events.lock().unwrap().push("sweep".to_owned());
+        swept
     }
 
     fn release_agent_home(&self, home: &Path) -> Result<(), HomeError> {
@@ -1018,6 +1022,13 @@ impl Host {
             0,
             "{job} ({key}) must not be resolved by a runner that lost its claim"
         );
+    }
+
+    /// Whether `job`'s agent has been started. A test that takes the claim away to see the agent
+    /// stopped waits for this first: the slot also renews at each phase change, so a renewal
+    /// alone can come while it is still preparing, which is slow under a loaded test run.
+    pub fn agent_started(&self, job: &str) -> bool {
+        self.adapter.starts.lock().unwrap().iter().any(|j| j == job)
     }
 
     /// Whether `renew_claim` was called for `job`.

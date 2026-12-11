@@ -20,6 +20,7 @@ use savvagent_sandbox::{
     DEFAULT_MEMORY_BYTES, DEFAULT_TASKS, EgressAllowlist, EnvPolicy, ExecOutput, ExecRequest,
     ExecStatus, Executor, LoopbackService, PROXY_PORT, SandboxConfig, SubordinateIds,
 };
+use savvagent_test_support::write_script;
 
 const SECRET: &str = "sav_clm_runner_state_secret";
 /// Set when this test binary runs again as a helper process for one of its own tests (inside a
@@ -990,8 +991,7 @@ fn tool_dir(f: &Fixture) -> PathBuf {
     let dir = f.root.join("tool");
     fs::create_dir_all(dir.join("bin")).expect("tool dir");
     let script = dir.join("bin").join("hello");
-    fs::write(&script, "#!/bin/sh\necho tool-ran\n").expect("script");
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod script");
+    write_script(&script, "#!/bin/sh\necho tool-ran\n");
     fs::write(dir.join("data"), "tool-data").expect("data");
     fs::set_permissions(dir.join("data"), fs::Permissions::from_mode(0o666)).expect("chmod data");
     for d in [&dir, &dir.join("bin")] {

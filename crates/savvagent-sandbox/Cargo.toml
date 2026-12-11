@@ -18,6 +18,7 @@ nix.workspace = true
 rustix = { workspace = true, features = ["pipe"] }
 
 [dev-dependencies]
+savvagent-test-support = { path = "../test-support" }
 tempfile.workspace = true
 
 [lints]

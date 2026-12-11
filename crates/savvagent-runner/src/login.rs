@@ -518,7 +518,19 @@ mod tests {
             .expect("uri")
             .port()
             .expect("port");
-        let _taken = std::net::TcpListener::bind(("127.0.0.1", port)).expect("takes the port");
+        // Something else may grab the freed port first (another test, under load) and let it go
+        // again: keep trying until this test holds it (RUN-37).
+        let mut tries = 0;
+        let _taken = loop {
+            match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => break listener,
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && tries < 500 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => panic!("takes the port: {err}"),
+            }
+        };
 
         // A new client, but the keyring refuses its token: the record still names the old one.
         s.keyring.fail(true);

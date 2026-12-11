@@ -199,8 +199,7 @@ mod tests {
 
     fn executable(path: &Path) {
         fs::create_dir_all(path.parent().expect("parent")).expect("dir");
-        fs::write(path, "#!/bin/sh\n").expect("write");
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        savvagent_test_support::write_script(path, "#!/bin/sh\n");
     }
 
     #[test]

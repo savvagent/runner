@@ -445,7 +445,6 @@ pub(crate) fn validate_remote(remote: &str) -> Result<(), PrepareError> {
 pub(crate) mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
 
     /// Runs a plain git command for test setup (identity set, hooks off).
     pub(crate) fn sh_git(dir: &Path, args: &[&str]) {
@@ -524,8 +523,10 @@ pub(crate) mod tests {
         let (_seed, clone) = origin_and_clone(tmp.path(), &[("a", "1")]);
         let marker = tmp.path().join("hook-ran");
         let hook = clone.join(".git/hooks/post-checkout");
-        fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).expect("hook");
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("chmod");
+        savvagent_test_support::write_script(
+            &hook,
+            &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        );
         let git = Git::new(&clone);
         let base = git.commit_sha("HEAD").expect("sha");
         let wt = tmp.path().join("wt");

@@ -21,6 +21,7 @@ thiserror.workspace = true
 time.workspace = true
 
 [dev-dependencies]
+savvagent-test-support = { path = "../test-support" }
 tempfile.workspace = true
 
 [lints]

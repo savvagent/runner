@@ -388,6 +388,21 @@ mod tests {
 
     const TOKEN: &str = "sav_clm_state-test-token-0123456789";
 
+    /// Opens `dir`, retrying a `Locked` answer for a moment. A `StateDir` dropped just before
+    /// releases its `flock`, but a child another test of this process forked at that moment holds
+    /// a copy of the lock's descriptor until it execs (RUN-37).
+    fn open(dir: impl AsRef<Path>) -> Result<StateDir, StateError> {
+        for _ in 0..200 {
+            match StateDir::open(dir.as_ref()) {
+                Err(StateError::Locked(_)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                other => return other,
+            }
+        }
+        StateDir::open(dir.as_ref())
+    }
+
     fn record(job: &str) -> ClaimRecord {
         ClaimRecord {
             job: job.into(),
@@ -411,14 +426,14 @@ mod tests {
         std::fs::create_dir(&dir).expect("mkdir");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         {
-            let state = StateDir::open(&dir).expect("opens");
+            let state = open(&dir).expect("opens");
             state.put(record("job-1")).expect("put");
             state.put(record("job-2")).expect("put");
             state.remove("job-1").expect("remove");
             assert_eq!(mode(&dir), 0o700);
             assert_eq!(mode(&state.file()), 0o600);
         }
-        let state = StateDir::open(&dir).expect("reopens");
+        let state = open(&dir).expect("reopens");
         assert_eq!(state.records(), vec![record("job-2")]);
         let text = std::fs::read_to_string(state.file()).expect("reads");
         assert!(text.contains("\"schema\": 1"), "{text}");
@@ -427,25 +442,25 @@ mod tests {
     #[test]
     fn a_second_open_is_locked_out_until_the_first_drops() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let first = StateDir::open(tmp.path()).expect("opens");
+        let first = open(tmp.path()).expect("opens");
         assert!(matches!(
             StateDir::open(tmp.path()),
             Err(StateError::Locked(_))
         ));
         drop(first);
-        StateDir::open(tmp.path()).expect("reopens once released");
+        open(tmp.path()).expect("reopens once released");
     }
 
     #[test]
     fn a_loose_file_is_tightened_on_load() {
         let tmp = tempfile::tempdir().expect("tempdir");
         {
-            let state = StateDir::open(tmp.path()).expect("opens");
+            let state = open(tmp.path()).expect("opens");
             state.put(record("job-1")).expect("put");
             std::fs::set_permissions(state.file(), std::fs::Permissions::from_mode(0o644))
                 .expect("chmod");
         }
-        let state = StateDir::open(tmp.path()).expect("reopens");
+        let state = open(tmp.path()).expect("reopens");
         assert_eq!(mode(&state.file()), 0o600);
         assert_eq!(state.records().len(), 1);
     }
@@ -458,10 +473,7 @@ mod tests {
         let dir = tmp.path().join("state");
         std::fs::create_dir(&dir).expect("mkdir");
         std::os::unix::fs::symlink(&elsewhere, dir.join("claims.json")).expect("symlink");
-        assert!(matches!(
-            StateDir::open(&dir),
-            Err(StateError::NotRegular(_))
-        ));
+        assert!(matches!(open(&dir), Err(StateError::NotRegular(_))));
     }
 
     #[test]
@@ -476,7 +488,7 @@ mod tests {
             format!("not json {TOKEN}"),
         ] {
             std::fs::write(&file, &body).expect("writes");
-            let err = StateDir::open(tmp.path()).expect_err("refused");
+            let err = open(tmp.path()).expect_err("refused");
             assert!(matches!(err, StateError::Corrupt { .. }), "{err:?}");
             assert!(!err.to_string().contains(TOKEN), "{err}");
             assert!(!format!("{err:?}").contains(TOKEN));
@@ -508,7 +520,7 @@ mod tests {
     fn the_oauth_client_record_round_trips_privately() {
         use super::OAuthClientRecord;
         let tmp = tempfile::tempdir().expect("tempdir");
-        let state = StateDir::open(tmp.path().join("state")).expect("opens");
+        let state = open(tmp.path().join("state")).expect("opens");
         assert_eq!(state.oauth_client().expect("reads"), None);
         let record = OAuthClientRecord {
             client_id: "client-1".into(),

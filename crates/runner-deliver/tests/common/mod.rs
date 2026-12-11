@@ -16,6 +16,7 @@ use savvagent_runner_deliver::{
     DeliverError, Forge, ForgeError, FullGate, FullGateRun, NewPr, PrRef, PrState, PrStatus,
 };
 use savvagent_sandbox::ExecStatus;
+use savvagent_test_support::write_script;
 use time::OffsetDateTime;
 use time::macros::datetime;
 
@@ -137,9 +138,7 @@ impl Repos {
     /// A pre-receive hook on the remote that prints `message` and refuses every push.
     pub fn refuse_pushes(&self, message: &str) {
         let hook = self.remote.join("hooks/pre-receive");
-        fs::write(&hook, format!("#!/bin/sh\necho '{message}' >&2\nexit 1\n")).unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&hook, &format!("#!/bin/sh\necho '{message}' >&2\nexit 1\n"));
     }
 }
 
