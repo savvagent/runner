@@ -306,6 +306,12 @@ pub fn failure_tail(run: &Run) -> Option<JobLogTail> {
     })
 }
 
+/// Whether `b` can be part of a token or key (the redactor's shapes and registered secrets are
+/// all in `A-Z a-z 0-9 _ - . + / = ~`).
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"_-.+/=~".contains(&b)
+}
+
 /// `text` with every control character but newline and tab replaced by a space: the output is
 /// the repository's and the agent's, and may be shown in a terminal.
 fn printable(text: &str) -> String {
@@ -371,13 +377,20 @@ fn read_end(path: &Path, window: u64) -> std::io::Result<Vec<u8>> {
     file.take(window).read_to_end(&mut bytes)?;
     if start > 0 {
         // The cut line is dropped, but never more than `SECRET_MARGIN` of it: a window inside
-        // one long line (a large tool result) keeps that line's end.
-        let cut = bytes
-            .iter()
-            .position(|b| *b == b'\n')
-            .map_or(SECRET_MARGIN, |i| i + 1)
-            .min(SECRET_MARGIN)
-            .min(bytes.len());
+        // one long line (a large tool result) keeps that line's end. A cut inside the line could
+        // land in a token, so it goes on past the rest of that token, which the redactor could
+        // not know half-seen.
+        let margin = SECRET_MARGIN.min(bytes.len());
+        let cut = match bytes[..margin].iter().position(|b| *b == b'\n') {
+            Some(newline) => newline + 1,
+            None => {
+                margin
+                    + bytes[margin..]
+                        .iter()
+                        .position(|b| !is_token_byte(*b))
+                        .unwrap_or(bytes.len() - margin)
+            }
+        };
         bytes.drain(..cut);
     }
     Ok(bytes)
@@ -738,12 +751,30 @@ mod tests {
         let secret = "sav_clm_ABCDEFGHIJKLMNOPQRSTUVWX";
         // The read's start falls inside the secret's line.
         let window = usize::try_from(READ_WINDOW).unwrap();
-        let body = format!("{}\n", "y".repeat(window - 10));
+        let body = format!("{}\n", "y ".repeat(window / 2 - 5));
         std::fs::write(&path, format!("{secret}{body}")).unwrap();
-        // Its only newline ends the file: the read is one long line, kept but for its start.
+        // Its only newline ends the file: the read is one long line, kept but for its start (and
+        // the rest of a token the cut lands in).
         let read = read_end(&path, READ_WINDOW).unwrap();
-        assert_eq!(read.len(), window - SECRET_MARGIN);
+        let dropped = window - read.len();
+        assert!(
+            (SECRET_MARGIN..=SECRET_MARGIN + 1).contains(&dropped),
+            "{dropped}"
+        );
         assert!(!String::from_utf8(read).unwrap().contains("WX"));
+        // A token straddling the margin's cut is dropped whole, not left half-seen.
+        let lead = 10_000;
+        let secret_at = lead + 1;
+        // The window starts so that its margin's cut lands mid-secret.
+        let start = secret_at + secret.len() / 2 - SECRET_MARGIN;
+        let file_len = start + window;
+        let pad = file_len - 1 - (lead + 1 + secret.len() + 1);
+        let line = format!("{} {secret} {}", "p".repeat(lead), "r".repeat(pad));
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        let read = String::from_utf8(read_end(&path, READ_WINDOW).unwrap()).unwrap();
+        assert!(!read.contains("WX"));
+        let read = read.trim_start();
+        assert!(read.starts_with('r'), "{}", &read[..12]);
         std::fs::write(
             &path,
             format!("head\n{secret}\nzz\n{}", "q".repeat(window - 8)),
