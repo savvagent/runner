@@ -5,7 +5,9 @@
 
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::path::{Path, PathBuf};
 
 use crate::host_config::{DEFAULT_ENDPOINT, HostConfig, RepoConfig};
@@ -113,12 +115,28 @@ pub fn append_repo(existing: &str, repo: &NewRepo) -> Result<String, String> {
     Ok(text)
 }
 
-/// The configured entry for the repository `slug` (or, under another slug, `github`), if any.
-pub fn configured<'a>(config: &'a HostConfig, slug: &str, github: &str) -> Option<&'a RepoConfig> {
-    config
+/// The configured entry for the GitHub repository `github`, if any. An entry that holds `slug`
+/// for another repository is an error naming the conflict.
+pub fn configured<'a>(
+    config: &'a HostConfig,
+    slug: &str,
+    github: &str,
+) -> Result<Option<&'a RepoConfig>, String> {
+    if let Some(entry) = config
         .repos
         .iter()
-        .find(|r| r.slug == slug || r.github.eq_ignore_ascii_case(github))
+        .find(|r| r.github.eq_ignore_ascii_case(github))
+    {
+        return Ok(Some(entry));
+    }
+    match config.repos.iter().find(|r| r.slug == slug) {
+        Some(other) => Err(format!(
+            "the configuration already has the slug `{slug}` for {}, not {github}: fix that \
+             entry by hand",
+            other.github
+        )),
+        None => Ok(None),
+    }
 }
 
 /// Checks `text` as `run` would, then writes it to `path` atomically: its directory is made
@@ -143,6 +161,17 @@ pub fn write(path: &Path, text: &str) -> Result<HostConfig, String> {
                 path.display()
             ));
         }
+        // The file names programs the runner executes: one others may write is refused.
+        Ok(meta)
+            if meta.permissions().mode() & 0o022 != 0
+                || meta.uid() != rustix::process::getuid().as_raw() =>
+        {
+            return Err(format!(
+                "{} is writable by others or not owned by the runner's user: fix that \
+                 (`chmod go-w`) and run init again",
+                path.display()
+            ));
+        }
         Ok(meta) => meta.permissions().mode() & 0o777,
         Err(_) => 0o600,
     };
@@ -155,7 +184,8 @@ pub fn write(path: &Path, text: &str) -> Result<HostConfig, String> {
             .open(&tmp)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, path)?;
+        std::fs::File::open(dir)?.sync_all()
     })();
     if let Err(err) = result {
         let _ = std::fs::remove_file(&tmp);
@@ -239,9 +269,27 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["runner", "api"]
         );
-        assert!(configured(&config, "api", "x/y").is_some());
-        assert!(configured(&config, "other", "SAVVAGENT/Runner").is_some());
-        assert!(configured(&config, "other", "savvagent/other").is_none());
+        assert_eq!(
+            configured(&config, "api", "savvagent/api")
+                .expect("ok")
+                .map(|r| r.slug.as_str()),
+            Some("api")
+        );
+        assert!(
+            configured(&config, "other", "SAVVAGENT/Runner")
+                .expect("ok")
+                .is_some()
+        );
+        assert!(
+            configured(&config, "other", "savvagent/other")
+                .expect("ok")
+                .is_none()
+        );
+        let err = configured(&config, "api", "savvagent/elsewhere").expect_err("slug taken");
+        assert!(
+            err.contains("already has the slug `api` for savvagent/api"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -309,6 +357,11 @@ mod tests {
             .map(|e| e.file_name())
             .collect();
         assert_eq!(left, [std::ffi::OsString::from("config.toml")]);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).expect("chmod");
+        let err = write(&path, &more).expect_err("group-writable");
+        assert!(err.contains("writable by others"), "{err}");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
 
         let link = tmp.path().join("link.toml");
         std::os::unix::fs::symlink(&path, &link).expect("symlink");

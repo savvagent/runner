@@ -42,21 +42,17 @@ impl HostProbe for RealHost {
     }
 
     fn version_line(&self, program: &Path) -> Option<String> {
-        let out = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .arg("--version")
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("LC_ALL", "C")
-            .output()
-            .ok()?;
-        out.status.success().then(|| {
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_owned()
-        })
+            .env("LC_ALL", "C");
+        let (status, out) =
+            super::run_capped(command, std::time::Duration::from_secs(10), 4096).ok()?;
+        status
+            .success()
+            .then(|| out.lines().next().unwrap_or("").trim().to_owned())
     }
 
     fn kernel_release(&self) -> String {

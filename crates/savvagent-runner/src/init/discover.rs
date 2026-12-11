@@ -5,10 +5,14 @@ use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use savvagent_runner_agent::claude::version::{self, MIN_SUPPORTED, Version};
 
 use super::Problem;
+
+/// How long `claude --version` may take.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The first executable file `name` in an absolute directory of `path_var` (`PATH`). Relative
 /// entries are skipped: they would make the answer depend on where `init` was started.
@@ -33,11 +37,11 @@ pub fn claude_version(program: &Path) -> Option<Version> {
     if let Some(home) = std::env::var_os("HOME") {
         command.env("HOME", home);
     }
-    let out = command.output().ok()?;
-    if !out.status.success() {
+    let (status, out) = super::run_capped(command, VERSION_TIMEOUT, 4096).ok()?;
+    if !status.success() {
         return None;
     }
-    version::parse(String::from_utf8_lossy(&out.stdout).lines().next()?.trim())
+    version::parse(out.lines().next()?.trim())
 }
 
 /// The `claude` to run: the one on `PATH` (its symlinks resolved: `~/.local/bin/claude` usually
@@ -163,16 +167,28 @@ pub fn find_helper(exe: &Path) -> Result<(PathBuf, Option<String>), Problem> {
 }
 
 /// `git config --get <key>` in `dir`, as the operator's git sees it (their global config
-/// included), with fsmonitor off. `None` when unset or empty.
+/// included), with fsmonitor off. `None` when unset or empty. Deliberately not
+/// [`savvagent_runner_deliver::bare_git`]: the identity lives in the operator's global
+/// configuration, which the bare environment ignores; reading a value runs nothing.
 pub fn git_config(dir: &Path, key: &str) -> Option<String> {
-    let out = Command::new("git")
+    let mut command = Command::new("git");
+    // The operator's global configuration is needed (HOME, XDG_CONFIG_HOME); nothing else of
+    // init's environment (a key, a `GIT_*` override) is passed.
+    command
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    for name in ["HOME", "XDG_CONFIG_HOME", "LANG", "LC_ALL"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
         .args(["-c", "core.fsmonitor=false", "-C"])
         .arg(dir)
-        .args(["config", "--get", key])
-        .output()
-        .ok()?;
-    let value = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    (out.status.success() && !value.is_empty()).then_some(value)
+        .args(["config", "--get", key]);
+    let (status, out) = super::run_capped(command, VERSION_TIMEOUT, 4096).ok()?;
+    let value = out.trim().to_owned();
+    (status.success() && !value.is_empty()).then_some(value)
 }
 
 #[cfg(test)]

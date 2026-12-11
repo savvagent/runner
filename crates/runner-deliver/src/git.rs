@@ -186,9 +186,7 @@ impl GitPusher {
                 (name == refname).then(|| sha.to_owned())
             }))
     }
-}
 
-impl GitPusher {
     /// Proves the clone can push to its remote without pushing anything: a `git push --dry-run`
     /// of the remote's `trunk` (as last fetched) to [`PUSH_CHECK_BRANCH`], which the remote
     /// authorizes like a real push. `init` runs it (RUN-34); a refusal carries git's output.

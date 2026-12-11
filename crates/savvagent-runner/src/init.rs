@@ -46,6 +46,52 @@ pub struct Problem {
     pub fix: String,
 }
 
+/// Runs `command` (its environment already built by the caller; stdin, stdout and stderr are
+/// set here) and returns its exit status and at most `max` bytes of its stdout, killing it
+/// after `timeout`: a hung `claude`, `gh` or `unshare` must not hang init.
+pub(crate) fn run_capped(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+    max: u64,
+) -> Result<(std::process::ExitStatus, String), String> {
+    use std::io::Read as _;
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|err| format!("cannot run {program}: {err}"))?;
+    let reader = child.stdout.take().map(|out| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            out.take(max).read_to_string(&mut text).map(|_| text)
+        })
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{program} did not answer within {}s",
+                    timeout.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(err) => return Err(format!("{program}: {err}")),
+        }
+    };
+    match reader.map(std::thread::JoinHandle::join) {
+        Some(Ok(Ok(text))) => Ok((status, text)),
+        Some(Ok(Err(err))) => Err(format!("cannot read {program}'s output: {err}")),
+        Some(Err(_)) => Err(format!("the reader of {program}'s output panicked")),
+        None => Ok((status, String::new())),
+    }
+}
+
 /// Prints one line of init's report.
 fn say(text: &str) {
     eprintln!("savvagent-runner: {}", printable(text));
@@ -90,6 +136,27 @@ fn push_fix(clone: &Path, github: &str) -> String {
     )
 }
 
+/// Makes `dir` (and missing parents, 0700) if needed, then insists it is a real directory owned
+/// by this user and closes it to group and others: the clones in it hold `.git/config`s whose
+/// credential helper the runner runs.
+fn private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|err| format!("cannot make {}: {err}", dir.display()))?;
+    let meta = std::fs::symlink_metadata(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+    if !meta.is_dir() || meta.uid() != rustix::process::getuid().as_raw() {
+        return Err(format!(
+            "{} is not a directory owned by the runner's user",
+            dir.display()
+        ));
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|err| format!("{}: {err}", dir.display()))
+}
+
 /// Makes the runner's clone of `github` at `clone` (its parent 0700), or checks that an existing
 /// one is a clone of the same repository. Writes nothing else.
 pub fn ensure_clone(
@@ -116,14 +183,10 @@ pub fn ensure_clone(
         };
     }
     if let Some(parent) = clone.parent() {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
-            .map_err(|err| Problem {
-                what: format!("cannot make {}: {err}", parent.display()),
-                fix: "check the data directory's ownership and permissions".to_owned(),
-            })?;
+        private_dir(parent).map_err(|what| Problem {
+            what,
+            fix: "check the data directory's ownership and permissions".to_owned(),
+        })?;
     }
     clone_with_helper(url, clone, helper).map_err(|err| Problem {
         what: format!(
@@ -201,6 +264,23 @@ fn check_claude(claude: &Path) -> Vec<Problem> {
         });
     }
     problems
+}
+
+/// Refuses a slug or trunk from Savvagent that the configuration would refuse, before either is
+/// used: the slug names the clone's directory, the trunk a refspec.
+fn check_resolved(repo: &ResolvedRepo) -> Result<(), RunError> {
+    if !savvagent_runner_config::is_slug(&repo.slug, '-') {
+        return Err(RunError::new(
+            "Savvagent answered with a repository slug that is not lowercase letters and digits \
+             joined by `-`; nothing was written",
+        ));
+    }
+    if savvagent_runner_prepare::validate_branch_name(&repo.default_branch).is_err() {
+        return Err(RunError::new(
+            "Savvagent answered with a trunk that is not a plain branch name; nothing was written",
+        ));
+    }
+    Ok(())
 }
 
 /// Where the runner's clones live: `clones/` beside the default run store
@@ -512,6 +592,7 @@ pub fn run(
     let repo = tokio.block_on(savvagent(
         &endpoint, &state, &store, &sink, no_browser, &checkout,
     ))?;
+    check_resolved(&repo)?;
     say(&format!(
         "Savvagent: {} is registered as `{}` (trunk {})",
         checkout.github, repo.slug, repo.default_branch
@@ -519,7 +600,11 @@ pub fn run(
 
     let configured = existing
         .as_ref()
-        .and_then(|(_, c)| config_file::configured(c, &repo.slug, &checkout.github).cloned());
+        .map(|(_, c)| config_file::configured(c, &repo.slug, &checkout.github))
+        .transpose()
+        .map_err(RunError::new)?
+        .flatten()
+        .cloned();
     let (clone, remote, trunk, claude) = match configured {
         Some(entry) => {
             say(&format!(
@@ -790,6 +875,45 @@ mod tests {
             .expect_err("unregistered")
             .to_string();
         assert!(err.contains("not a repository registered"), "{err}");
+    }
+
+    /// Savvagent's answer names a directory and a refspec: it is checked before either use.
+    #[test]
+    fn a_slug_or_trunk_from_savvagent_is_checked_before_use() {
+        let ok = ResolvedRepo {
+            slug: "runner".into(),
+            default_branch: "main".into(),
+        };
+        check_resolved(&ok).expect("plain");
+        for slug in ["../../.config/x", "/abs", "Runner", ""] {
+            let bad = ResolvedRepo {
+                slug: slug.into(),
+                ..ok.clone()
+            };
+            assert!(check_resolved(&bad).is_err(), "{slug}");
+        }
+        for trunk in ["--upload-pack=x", "a..b", ""] {
+            let bad = ResolvedRepo {
+                default_branch: trunk.into(),
+                ..ok.clone()
+            };
+            assert!(check_resolved(&bad).is_err(), "{trunk}");
+        }
+    }
+
+    #[test]
+    fn the_clones_directory_is_made_private_and_must_be_owned() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("data/clones");
+        private_dir(&dir).expect("made");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        private_dir(&dir).expect("tightened");
+        let mode = std::fs::metadata(&dir).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).expect("symlink");
+        assert!(private_dir(&link).is_err(), "a symlink is refused");
     }
 
     #[test]

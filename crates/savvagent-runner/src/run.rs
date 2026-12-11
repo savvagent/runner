@@ -451,21 +451,34 @@ pub fn select_repos(
         .repos
         .iter()
         .find(|r| cwd.starts_with(canonical(&r.clone)));
+    let mut why = None;
     let found = match in_clone {
         Some(repo) => Some(repo),
-        None => checkout().ok().and_then(|here| {
-            config
-                .repos
-                .iter()
-                .find(|r| r.github.eq_ignore_ascii_case(&here.github))
-        }),
+        None => match checkout() {
+            Ok(here) => {
+                let found = config
+                    .repos
+                    .iter()
+                    .find(|r| r.github.eq_ignore_ascii_case(&here.github));
+                if found.is_none() {
+                    why = Some(format!("its origin is {}", here.github));
+                }
+                found
+            }
+            Err(err) => {
+                why = Some(err);
+                None
+            }
+        },
     };
     match found {
         Some(repo) => Ok(vec![repo.slug.clone()]),
         None => Err(RunError(format!(
-            "{} is not in a checkout of a configured repository: run `savvagent-runner init` \
-             there to add it, or `savvagent-runner run --all` to work every configured repository",
-            cwd.display()
+            "{} is not in a checkout of a configured repository ({}): run `savvagent-runner \
+             init` there to add it, or `savvagent-runner run --all` to work every configured \
+             repository",
+            cwd.display(),
+            why.unwrap_or_else(|| "no configured repository matches".to_owned())
         ))),
     }
 }
@@ -1019,6 +1032,10 @@ mod tests {
                 .to_string();
             assert!(err.contains("run --all"), "{err}");
             assert!(err.contains("savvagent-runner init"), "{err}");
+            assert!(
+                err.contains("its origin is savvagent/other") || err.contains("not a checkout"),
+                "the reason is kept: {err}"
+            );
         }
     }
 

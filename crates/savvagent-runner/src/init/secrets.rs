@@ -7,8 +7,8 @@
 use std::io::{self, BufRead as _, IsTerminal as _, Read as _};
 use std::os::fd::AsFd as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use savvagent_runner_agent::ApiKey;
 use savvagent_runner_mcp::Secret;
@@ -60,10 +60,7 @@ fn gh_command(gh: &Path) -> Command {
         .args(["auth", "token", "--hostname", "github.com"])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .env("GH_NO_UPDATE_NOTIFIER", "1");
     for name in GH_ENV_PASSED {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
@@ -74,35 +71,7 @@ fn gh_command(gh: &Path) -> Command {
 
 /// The token gh is signed in to github.com with, from its stdout. The error never carries it.
 pub fn gh_token(gh: &Path) -> Result<Secret, String> {
-    let mut child = gh_command(gh)
-        .spawn()
-        .map_err(|err| format!("cannot run {}: {err}", gh.display()))?;
-    let reader = child.stdout.take().map(|out| {
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            out.take(MAX_TOKEN).read_to_string(&mut text).map(|_| text)
-        })
-    });
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() >= GH_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "`gh auth token` did not answer within {}s (is the keyring locked?)",
-                    GH_TIMEOUT.as_secs()
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(err) => return Err(err.to_string()),
-        }
-    };
-    let text = match reader.map(std::thread::JoinHandle::join) {
-        Some(Ok(Ok(text))) => text,
-        _ => String::new(),
-    };
+    let (status, text) = super::run_capped(gh_command(gh), GH_TIMEOUT, MAX_TOKEN)?;
     let token = text.trim();
     if !status.success() || token.is_empty() || token.chars().any(char::is_whitespace) {
         return Err("`gh auth token` gave no token: gh is not signed in to github.com".to_owned());
@@ -151,7 +120,10 @@ pub fn ensure_github_token(
         .map_err(keyring_problem)?;
     Ok(format!(
         "GitHub token: stored gh's token in the keyring (service savvagent-runner kind \
-         {GITHUB_TOKEN_KIND})"
+         {GITHUB_TOKEN_KIND}). It is your own gh login, which usually reaches every repository \
+         you can; to give the runner a fine-grained token for its repositories instead, store \
+         one over it with `secret-tool store --label=savvagent-runner service savvagent-runner \
+         kind {GITHUB_TOKEN_KIND}`"
     ))
 }
 
@@ -221,22 +193,31 @@ impl Drop for EchoOff {
 }
 
 /// Asks for `label` on stderr and reads one line from stdin with echo off. `None` when stdin is
-/// not a terminal: init never reads a secret from a pipe it did not ask for.
+/// not a terminal: init never reads a secret from a pipe it did not ask for. Signals from the
+/// keyboard are off while it reads (a Ctrl-C would kill init before the terminal's settings are
+/// restored, leaving echo off): a Ctrl-C arrives as a character instead, and cancels the prompt.
 pub fn prompt_hidden(label: &str) -> io::Result<Option<String>> {
+    use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
     let stdin = io::stdin();
     if !stdin.is_terminal() {
         return Ok(None);
     }
-    let saved = rustix::termios::tcgetattr(stdin.as_fd()).map_err(io::Error::from)?;
+    let saved = tcgetattr(stdin.as_fd()).map_err(io::Error::from)?;
     let mut quiet = saved.clone();
-    quiet.local_modes.remove(rustix::termios::LocalModes::ECHO);
-    rustix::termios::tcsetattr(stdin.as_fd(), rustix::termios::OptionalActions::Now, &quiet)
-        .map_err(io::Error::from)?;
-    let _restore = EchoOff { saved };
-    eprint!("{label} (input hidden): ");
+    quiet
+        .local_modes
+        .remove(LocalModes::ECHO | LocalModes::ISIG);
+    tcsetattr(stdin.as_fd(), OptionalActions::Now, &quiet).map_err(io::Error::from)?;
+    let restore = EchoOff { saved };
+    eprint!("{label} (input hidden, Ctrl-C cancels): ");
     let mut line = String::new();
-    stdin.lock().take(MAX_TOKEN).read_line(&mut line)?;
+    let read = stdin.lock().take(MAX_TOKEN).read_line(&mut line);
+    drop(restore);
     eprintln!();
+    read?;
+    if line.contains('\u{3}') {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
     Ok(Some(line))
 }
 

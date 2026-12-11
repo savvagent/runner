@@ -2,9 +2,9 @@
 //! in a sandbox, with the protocol, verification and done decision owned by code.
 //!
 //! `init` sets a host up from inside a repository's checkout (RUN-34); `login` signs the runner
-//! in to Savvagent with OAuth, once per host; `run` takes jobs from
-//! Savvagent until SIGINT or SIGTERM (see the README's "Running the runner"); `status`, `show <job>` and `logs <job>` read the run store, so they work while it
-//! runs.
+//! in to Savvagent with OAuth, once per host; `run` takes jobs from Savvagent until SIGINT or
+//! SIGTERM (see the README's "Running the runner"); `status`, `show <job>` and `logs <job>` read
+//! the run store, so they work while it runs.
 
 mod checkout;
 mod commands;
