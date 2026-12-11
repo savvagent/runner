@@ -301,31 +301,9 @@ mod tests {
     use std::cell::RefCell;
     use std::sync::{Arc, Mutex};
 
-    use super::*;
+    use savvagent_test_support::write_script;
 
-    /// Writes `text` to `path` as an executable script from a child process, so this process never
-    /// holds a write descriptor to it. Another test thread's fork could inherit one, and the
-    /// script's exec would then fail with ETXTBSY until that child execs (RUN-37).
-    fn write_script(path: &Path, text: &str) {
-        use std::io::Write as _;
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
-            .arg(path)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .expect("sh");
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(text.as_bytes())
-            .expect("write the script");
-        assert!(
-            child.wait().expect("sh").success(),
-            "wrote {}",
-            path.display()
-        );
-    }
+    use super::*;
 
     #[derive(Default)]
     struct Fake {

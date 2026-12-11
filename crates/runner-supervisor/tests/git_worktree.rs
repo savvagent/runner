@@ -60,8 +60,7 @@ impl Repo {
         fs::create_dir_all(root.join("src")).unwrap();
         fs::create_dir_all(root.join("docs")).unwrap();
         fs::write(root.join("src/lib.rs"), "pub fn base() {}\n").unwrap();
-        fs::write(root.join("src/run.sh"), "#!/bin/sh\necho base\n").unwrap();
-        fs::set_permissions(root.join("src/run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        savvagent_test_support::write_script(&root.join("src/run.sh"), "#!/bin/sh\necho base\n");
         fs::write(root.join("docs/a.md"), "# a\n").unwrap();
         fs::write(root.join(".gitignore"), "target/\n").unwrap();
         symlink("src/lib.rs", root.join("link")).unwrap();
@@ -475,12 +474,10 @@ fn commit_all_never_runs_the_repositorys_hooks() {
     let hooks = repo.root().join(".git/hooks");
     fs::create_dir_all(&hooks).unwrap();
     let marker = repo.root().join("hook-ran");
-    fs::write(
-        hooks.join("pre-commit"),
-        format!("#!/bin/sh\ntouch {}\n", marker.display()),
-    )
-    .unwrap();
-    fs::set_permissions(hooks.join("pre-commit"), fs::Permissions::from_mode(0o755)).unwrap();
+    savvagent_test_support::write_script(
+        &hooks.join("pre-commit"),
+        &format!("#!/bin/sh\ntouch {}\n", marker.display()),
+    );
     fs::write(repo.root().join("docs/a.md"), "# changed\n").unwrap();
     repo.tree()
         .commit_all(&identity(), "runner: verify")

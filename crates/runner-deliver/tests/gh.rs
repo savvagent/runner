@@ -4,7 +4,6 @@
 #![allow(clippy::unwrap_used)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use savvagent_run_store::RunStore;
@@ -32,8 +31,7 @@ impl FakeGh {
              cat '{d}/answer'\n\
              if [ -f '{d}/stderr' ]; then cat '{d}/stderr' >&2; exit 1; fi\n"
         );
-        fs::write(dir.path().join("gh"), script).unwrap();
-        fs::set_permissions(dir.path().join("gh"), fs::Permissions::from_mode(0o755)).unwrap();
+        savvagent_test_support::write_script(&dir.path().join("gh"), &script);
         fs::create_dir(dir.path().join("config")).unwrap();
         fs::write(dir.path().join("answer"), "").unwrap();
         Self { dir }

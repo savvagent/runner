@@ -20,6 +20,7 @@ use savvagent_sandbox::{
     DEFAULT_MEMORY_BYTES, DEFAULT_TASKS, EgressAllowlist, EnvPolicy, ExecOutput, ExecRequest,
     ExecStatus, Executor, LoopbackService, PROXY_PORT, SandboxConfig, SubordinateIds,
 };
+use savvagent_test_support::write_script;
 
 const SECRET: &str = "sav_clm_runner_state_secret";
 /// Set when this test binary runs again as a helper process for one of its own tests (inside a
@@ -982,30 +983,6 @@ fn ac2_killing_the_runner_kills_the_sandbox() {
     let first = fs::read_to_string(&tick).unwrap_or_default();
     thread::sleep(Duration::from_millis(800));
     assert_eq!(first, fs::read_to_string(&tick).unwrap_or_default());
-}
-
-/// Writes `text` to `path` as an executable script from a child process, so this process never
-/// holds a write descriptor to it. Another test thread's fork could inherit one, and the
-/// script's exec would then fail with ETXTBSY until that child execs (RUN-37).
-fn write_script(path: &Path, text: &str) {
-    use std::io::Write as _;
-    let mut child = std::process::Command::new("/bin/sh")
-        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
-        .arg(path)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .expect("sh");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(text.as_bytes())
-        .expect("write the script");
-    assert!(
-        child.wait().expect("sh").success(),
-        "wrote {}",
-        path.display()
-    );
 }
 
 /// A world-writable tool directory with a world-writable file and a script: only the mount can

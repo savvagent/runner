@@ -1111,6 +1111,7 @@ dependencies = [
  "savvagent-runner-slot",
  "savvagent-runner-supervisor",
  "savvagent-sandbox",
+ "savvagent-test-support",
  "serde",
  "serde_json",
  "tempfile",
@@ -1164,6 +1165,7 @@ dependencies = [
  "savvagent-runner-supervisor",
  "savvagent-runner-verify",
  "savvagent-sandbox",
+ "savvagent-test-support",
  "serde",
  "serde_json",
  "tempfile",
@@ -1182,6 +1184,7 @@ dependencies = [
  "rustix",
  "savvagent-run-store",
  "savvagent-runner-mcp",
+ "savvagent-test-support",
  "serde",
  "serde_json",
  "sha2",
@@ -1201,6 +1204,7 @@ dependencies = [
  "savvagent-run-store",
  "savvagent-runner-config",
  "savvagent-sandbox",
+ "savvagent-test-support",
  "serde",
  "serde_json",
  "tempfile",
@@ -1240,6 +1244,7 @@ dependencies = [
  "savvagent-runner-agent",
  "savvagent-runner-config",
  "savvagent-sandbox",
+ "savvagent-test-support",
  "serde_json",
  "sha2",
  "tempfile",
@@ -1273,8 +1278,13 @@ version = "0.1.0"
 dependencies = [
  "nix",
  "rustix",
+ "savvagent-test-support",
  "tempfile",
 ]
+
+[[package]]
+name = "savvagent-test-support"
+version = "0.1.0"
 
 [[package]]
 name = "serde"

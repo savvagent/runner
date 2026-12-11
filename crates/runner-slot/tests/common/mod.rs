@@ -355,7 +355,7 @@ impl Workshop for FakeWorkshop {
     }
 
     fn sweep_homes(&self) -> Result<(), HomeError> {
-        let swept = (|| {
+        let swept = (|| -> Result<(), HomeError> {
             for entry in fs::read_dir(&self.home_root)? {
                 let path = entry?.path();
                 if path.is_dir() {

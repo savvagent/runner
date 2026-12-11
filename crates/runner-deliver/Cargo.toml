@@ -26,6 +26,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+savvagent-test-support = { path = "../test-support" }
 savvagent-runner-mcp = { path = "../runner-mcp", features = ["testkit"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
