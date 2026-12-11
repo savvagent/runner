@@ -140,8 +140,8 @@ pub fn configured<'a>(
 }
 
 /// Checks `text` as `run` would, then writes it to `path` atomically: its directory is made
-/// (0700) when missing; a new file is 0600, an existing one keeps its mode. A symlink at `path`
-/// is refused rather than replaced.
+/// (0700) when missing; a new file is 0600, an existing one keeps its mode, whatever the umask.
+/// A symlink at `path` is refused rather than replaced.
 pub fn write(path: &Path, text: &str) -> Result<HostConfig, String> {
     let config = HostConfig::from_toml_str(text, crate::host_config::hostname).map_err(|err| {
         format!("the configuration init built is invalid ({err}); nothing was written")
@@ -182,6 +182,9 @@ pub fn write(path: &Path, text: &str) -> Result<HostConfig, String> {
             .create_new(true)
             .mode(mode)
             .open(&tmp)?;
+        // Set on the open file too: the creation mode is masked by the umask, so a kept 0644
+        // would otherwise come back 0600 under a umask of 077.
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         std::fs::rename(&tmp, path)?;
