@@ -30,7 +30,8 @@ Savvagent only over the public MCP endpoint.
 - `crates/runner-agent/`: `savvagent-runner-agent`, the agent boundary: `contract.md` rendering,
   the `AgentAdapter`/`AgentRun`/`AgentEvent` interfaces and the Claude Code print-mode adapter
   (pinned `claude` version range, recorded stream fixtures under `tests/fixtures/`), and
-  `model_proxy`, the per-run loopback endpoint that adds the model API key outside the sandbox.
+  `model_proxy`, the per-run loopback endpoint that adds the model credential (an API key or a
+  subscription OAuth token) outside the sandbox.
 - `crates/runner-supervisor/`: `savvagent-runner-supervisor`, the supervisor: records every agent
   event to `events.jsonl` and acts on the stall, loop, scope and budget detectors, counting retries
   and resumes separately; scope reverts walk the worktree without following symlinks.

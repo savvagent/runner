@@ -67,23 +67,36 @@ on a command line.
    identity), `tracker:read` and `tracker:write`, and keeps the refresh token in the keyring.
    `run` no longer accepts a personal token: while `SAVVAGENT_TOKEN` or the keyring's `api-token`
    entry is set it refuses to start, naming `login`.
-2. **An Anthropic API key with a spend cap**, dedicated to the runner (the per-job budget binds
-   Claude Code, not every process in the sandbox). The key stays in the runner; the sandbox only
-   ever sees a per-run token for the runner's loopback model endpoint.
+2. **A model credential**: an Anthropic API key, or a Claude subscription's OAuth token. Either
+   way it stays in the runner, and the sandbox only ever sees a per-run token for the runner's
+   loopback model endpoint. `run` says at startup which one it uses, and refuses to start,
+   naming both, when neither is set.
+   - **An Anthropic API key with a spend cap**, dedicated to the runner (the per-job budget binds
+     Claude Code, not every process in the sandbox). This is the recommended choice, and it wins
+     when both are set.
+   - **A Claude subscription OAuth token**, for an operator without an API key. Create it with
+     `claude setup-token`, which prints a long-lived token meant for headless use. The runner
+     never reads Claude Code's own login under `~/.claude`. The model endpoint sends the token
+     as a bearer instead of `x-api-key`. The trade-off: there is no spend cap, only the
+     subscription's usage limits, and jobs draw on the same limits as your own Claude sessions
+     (`--max-budget-usd` still binds Claude Code). Check Anthropic's terms for your plan before
+     you run agents unattended on a subscription.
 3. **A GitHub token** for the repositories the runner delivers to: a fine-grained token limited
    to those repositories with **Pull requests: read and write** and **Metadata: read** (and
    **Contents: read and write** if `handoff.merge = "auto"`). gh gets it only as `GH_TOKEN` in an
    environment built from nothing.
 
-   The Anthropic key and the GitHub token are read from their environment variable, else from the
-   desktop keyring; the Savvagent refresh token only from the keyring, where `login` put it. The
+   The model credential and the GitHub token are read from their environment variable, else from
+   the desktop keyring; the Savvagent refresh token only from the keyring, where `login` put it. The
    keyring is read through `/usr/bin/secret-tool` (or `/bin/secret-tool`), which must answer
-   within 10 seconds (unlock the keyring first). Store the two keys once; `secret-tool store`
+   within 10 seconds (unlock the keyring first). Store the keys once; `secret-tool store`
    prompts for the value (or reads it from stdin), so it lands in neither argv nor shell history:
 
    ```sh
    savvagent-runner login
    secret-tool store --label=savvagent-runner service savvagent-runner kind anthropic-api-key
+   # or, on a Claude subscription instead of an API key (paste the token `claude setup-token` prints):
+   secret-tool store --label=savvagent-runner service savvagent-runner kind claude-oauth-token
    secret-tool store --label=savvagent-runner service savvagent-runner kind github-token
    ```
 
@@ -91,6 +104,7 @@ on a command line.
    |---|---|---|
    | Savvagent refresh token (from `login`) | none | `oauth-refresh-token` |
    | Anthropic API key | `ANTHROPIC_API_KEY` | `anthropic-api-key` |
+   | Claude subscription OAuth token (from `claude setup-token`; used only when no API key is set) | `CLAUDE_CODE_OAUTH_TOKEN` | `claude-oauth-token` |
    | GitHub token | `GH_TOKEN` | `github-token` |
 
    A set, non-blank variable wins over the keyring. The runner registers every secret with the
@@ -106,7 +120,7 @@ on a command line.
    in `systemctl show`. `LoadCredential=` keeps them out of both, but the runner reads only the
    environment and the keyring, so a wrapper that exports a credential from
    `$CREDENTIALS_DIRECTORY` puts it back in the process environment. The keyring is the better
-   home for both keys.
+   home for every one of them.
 4. **A clone per repository** that the runner owns, with push access set up in the clone's own
    configuration: an SSH remote whose key is in the runner's `ssh-agent` (`SSH_AUTH_SOCK` is
    passed to git; a deploy key with write access is enough), or a `credential.helper` in the
@@ -457,19 +471,24 @@ managed Claude Code configuration under `/etc/claude-code`. Widening the range m
 the flags against `claude --help` and re-recording the fixtures in
 `crates/runner-agent/tests/fixtures/`.
 
-The model API key never enters the sandbox. Each run starts a model endpoint in the runner
+The model credential (the API key, or a subscription's OAuth token) never enters the sandbox.
+Each run starts a model endpoint in the runner
 (`model_proxy`), reached inside the sandbox on `127.0.0.1:3129` through `ANTHROPIC_BASE_URL`.
 The agent's `ANTHROPIC_API_KEY` is a random per-run token that only that endpoint accepts. The
 endpoint checks the token and forwards one request per connection, with strict HTTP framing,
-to `api.anthropic.com` over TLS with the real key in place of the token. It forwards only the
+to `api.anthropic.com` over TLS with the real credential in place of the token: the key in
+`x-api-key`, or the OAuth token as `authorization: Bearer` with the `oauth-2025-04-20`
+`anthropic-beta` flag that the endpoint adds itself (re-check that flag whenever the supported
+Claude Code version changes). It forwards only the
 model calls Claude Code makes (`POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET
 /v1/models`), refuses bodies that ask the API to reach further (MCP servers, server tools such as
 web fetch, URL or file sources, uploaded files, duplicate keys) and passes on only known headers
 and `anthropic-beta` flags, so code in the sandbox that
 reads the token can't use the key to get past the egress allowlist or read other data under the
-key. The model API is not on the sandbox's egress allowlist. The key and the token are both redacted from
+key. The model API is not on the sandbox's egress allowlist. The credential and the token are both redacted from
 the transcript. The proxy doesn't meter spend (`--max-budget-usd` binds Claude Code, not other
-processes in the sandbox), so use a dedicated key with a spend cap for unattended runs.
+processes in the sandbox), so use a dedicated key with a spend cap for unattended runs; a subscription has no spend cap,
+only its usage limits.
 `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is left off; the adapter's module docs say why.
 
 The live smoke tests (`crates/runner-agent/tests/live.rs`) run a real `claude` in the sandbox.
