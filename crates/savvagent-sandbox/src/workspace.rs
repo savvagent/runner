@@ -9,13 +9,18 @@
 //!   point the walk (or a chown) at a runner file elsewhere;
 //! - it stays on the root's filesystem;
 //! - it only touches entries owned by the `from` owner;
-//! - handing runner files *to* the slot, it refuses a regular file with more than one link, which
-//!   could be a second name for a runner file outside the tree. Taking files back from the slot,
-//!   hard links are expected (cargo links build outputs) and can only join slot-owned files,
-//!   because `fs.protected_hardlinks` stops a user linking files it doesn't own.
+//! - handing runner files *to* the slot, it refuses a regular file with a name outside the tree:
+//!   one with more links than the tree has names for it, which could be a second name for a
+//!   runner file elsewhere. Links that are all inside the tree are handed over (cargo links each
+//!   built binary from `deps/` into its profile directory, and the runner took those back from
+//!   the slot after the agent ran). The links are counted in a pass before anything changes
+//!   owner, and a count that changed since is refused. Taking files back from the slot, hard links
+//!   are expected and can only join slot-owned files, because `fs.protected_hardlinks` stops a
+//!   user linking files it doesn't own.
 //!
 //! Callers run it only while no sandboxed command is running for the tree.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
@@ -120,13 +125,25 @@ pub(crate) fn chown_tree(
 ) -> io::Result<()> {
     let to_uid = rustix::fs::Uid::from_raw(to.0);
     let to_gid = rustix::fs::Gid::from_raw(to.1);
+    let links = if refuse_hard_links {
+        Some(links_inside(root, from.0, skip_top)?)
+    } else {
+        None
+    };
     walk(root, from.0, skip_top, &mut |e| {
         let is_file = FileType::from_raw_mode(e.stat.st_mode) == FileType::RegularFile;
-        if refuse_hard_links && is_file && e.stat.st_nlink > 1 {
-            return Err(io::Error::other(format!(
-                "refusing to hand over {:?}: it has {} hard links",
-                e.name, e.stat.st_nlink
-            )));
+        if let Some(links) = &links
+            && is_file
+            && e.stat.st_nlink > 1
+        {
+            // Counted before: every link was a name in the tree, and none was added since.
+            let counted = links.get(&(e.stat.st_dev, e.stat.st_ino)).copied();
+            if counted != Some((e.stat.st_nlink, e.stat.st_nlink)) {
+                return Err(io::Error::other(format!(
+                    "refusing to hand over {:?}: it has {} hard links, not all of them in the tree",
+                    e.name, e.stat.st_nlink
+                )));
+            }
         }
         rustix::fs::chownat(
             e.dir,
@@ -150,6 +167,41 @@ pub(crate) fn chown_tree(
         }
     }
     Ok(())
+}
+
+/// Each regular file under `root` owned by `from_uid` with more than one link, by device and
+/// inode: its link count and how many names the tree has for it. Refuses one with a name outside
+/// the tree (fewer names inside than links).
+fn links_inside(
+    root: &Path,
+    from_uid: u32,
+    skip_top: &[&str],
+) -> io::Result<HashMap<(u64, u64), (u64, u64)>> {
+    let mut links: HashMap<(u64, u64), (u64, u64)> = HashMap::new();
+    let mut names: HashMap<(u64, u64), CString> = HashMap::new();
+    walk(root, from_uid, skip_top, &mut |e| {
+        if FileType::from_raw_mode(e.stat.st_mode) == FileType::RegularFile && e.stat.st_nlink > 1 {
+            let key = (e.stat.st_dev, e.stat.st_ino);
+            let seen = links.entry(key).or_insert((e.stat.st_nlink, 0));
+            if seen.0 != e.stat.st_nlink {
+                return Err(io::Error::other(format!(
+                    "{:?} changed while its tree was being walked",
+                    e.name
+                )));
+            }
+            seen.1 += 1;
+            names.entry(key).or_insert_with(|| e.name.to_owned());
+        }
+        Ok(())
+    })?;
+    if let Some((key, (nlink, inside))) = links.iter().find(|(_, (n, inside))| inside < n) {
+        return Err(io::Error::other(format!(
+            "refusing to hand over {:?}: it has {nlink} hard links, {} of them outside the tree",
+            names[key],
+            nlink - inside
+        )));
+    }
+    Ok(links)
 }
 
 #[cfg(test)]
@@ -188,20 +240,66 @@ mod tests {
         assert!(!names.contains(&"config".to_string()));
     }
 
-    #[test]
-    fn refuses_hard_linked_files_when_handing_over() {
-        let tmp = tempfile::tempdir().expect("tmp");
-        let root = tmp.path();
-        fs::write(root.join("a"), "a").expect("a");
-        fs::hard_link(root.join("a"), root.join("b")).expect("link");
-        let me = (
+    fn me() -> (u32, u32) {
+        (
             rustix::process::getuid().as_raw(),
             rustix::process::getgid().as_raw(),
-        );
+        )
+    }
+
+    /// AC-2 (RUN-46): a file with a second name outside the tree is refused at handover, before
+    /// anything changes owner.
+    #[test]
+    fn refuses_a_file_linked_from_outside_the_tree_when_handing_over() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("wt");
+        fs::create_dir_all(root.join("src")).expect("dirs");
+        fs::write(tmp.path().join("secret"), "s").expect("secret");
+        fs::hard_link(tmp.path().join("secret"), root.join("src/planted")).expect("link");
         // Chowning to ourselves is a permitted no-op, so this exercises only the refusal.
-        let err = chown_tree(root, me, me, &[], false, true).expect_err("hard link refused");
-        assert!(err.to_string().contains("hard links"), "{err}");
-        chown_tree(root, me, me, &[], false, false).expect("allowed when taking back");
+        let err = chown_tree(&root, me(), me(), &[], false, true).expect_err("link refused");
+        assert!(err.to_string().contains("outside the tree"), "{err}");
+        assert!(err.to_string().contains("planted"), "{err}");
+        // A third name inside the tree doesn't hide the one outside.
+        fs::hard_link(root.join("src/planted"), root.join("again")).expect("link");
+        chown_tree(&root, me(), me(), &[], false, true).expect_err("still refused");
+        chown_tree(&root, me(), me(), &[], false, false).expect("allowed when taking back");
+    }
+
+    /// AC-1 (RUN-46): cargo's build outputs, linked between `deps/` and the profile directory,
+    /// are handed over.
+    #[test]
+    fn hands_over_files_whose_links_are_all_in_the_tree() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("wt");
+        let deps = root.join("target/debug/deps");
+        fs::create_dir_all(&deps).expect("dirs");
+        fs::write(deps.join("savvagent-runner-0123abcd"), "elf").expect("bin");
+        fs::hard_link(
+            deps.join("savvagent-runner-0123abcd"),
+            root.join("target/debug/savvagent-runner"),
+        )
+        .expect("link");
+        fs::write(deps.join("libx-1.rlib"), "rlib").expect("rlib");
+        fs::hard_link(
+            deps.join("libx-1.rlib"),
+            root.join("target/debug/libx.rlib"),
+        )
+        .expect("l");
+        fs::hard_link(deps.join("libx-1.rlib"), root.join("target/libx.rlib")).expect("l");
+        chown_tree(&root, me(), me(), &[".git"], true, true).expect("handed over");
+    }
+
+    /// A link under a skipped entry (`.git`) is not a name the walk saw: such a file is refused.
+    #[test]
+    fn a_link_into_a_skipped_entry_counts_as_outside() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("wt");
+        fs::create_dir_all(root.join(".git")).expect("dirs");
+        fs::write(root.join(".git/config"), "c").expect("config");
+        fs::hard_link(root.join(".git/config"), root.join("config")).expect("link");
+        let err = chown_tree(&root, me(), me(), &[".git"], false, true).expect_err("refused");
+        assert!(err.to_string().contains("outside the tree"), "{err}");
     }
 
     #[test]
