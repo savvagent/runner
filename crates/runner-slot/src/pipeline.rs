@@ -302,6 +302,18 @@ impl Pipeline {
         if self.lost() {
             return Ended::Lost;
         }
+        // The job's home first: the repository's commands may keep a cache in it (a
+        // `{job_home}` variable of the host configuration), from the bootstrap on.
+        let home = match workshop.agent_home(run) {
+            Ok(home) => home,
+            Err(err) => return self.tool_error("prepare", &err),
+        };
+        cleanup.home = Some(home.clone());
+        // One command for every repository command of the job: bootstrap, gates, evidence.
+        let command = match self.repo.sandbox.command(&home) {
+            Ok(command) => command,
+            Err(err) => return self.tool_error("prepare", &err),
+        };
         let slug = attempt_slug(&branch_slug(&info.title), self.attempts);
         let worktree = run.dir().join("wt");
         let prepared = match workshop.prepare(&PrepareInputs {
@@ -314,6 +326,7 @@ impl Pipeline {
                 issue: &info.key,
                 slug: &slug,
             },
+            command: &command,
             run,
         }) {
             Ok(prepared) => prepared,
@@ -347,12 +360,6 @@ impl Pipeline {
             Ok(tree) => tree,
             Err(err) => return self.tool_error("prepare", &err),
         };
-        let home = match workshop.agent_home(run) {
-            Ok(home) => home,
-            Err(err) => return self.tool_error("prepare", &err),
-        };
-        cleanup.home = Some(home.clone());
-
         if let Err(err) = self.enter(Phase::Working) {
             return self.tool_error("prepare", &err);
         }
@@ -393,7 +400,9 @@ impl Pipeline {
                 agent_home: home.clone(),
                 contract,
                 timeout: ledger.remaining_time(now).max(Duration::from_secs(1)),
-                extra_egress: Vec::new(),
+                extra_egress: self.repo.sandbox.egress.clone(),
+                extra_expose: self.repo.sandbox.expose.clone(),
+                extra_env: self.repo.sandbox.env(&home),
                 max_budget_usd: ledger.remaining_usd(),
                 transcript: Some(run.clone()),
             };
@@ -434,7 +443,7 @@ impl Pipeline {
                     return self.tool_error("verify", &err);
                 }
                 self.progress(None);
-                let mut sandbox = workshop.gate_sandbox();
+                let mut sandbox = workshop.gate_sandbox(&command);
                 let verdict = verifier.verify(&mut VerifyContext {
                     run,
                     config,
@@ -498,7 +507,7 @@ impl Pipeline {
                     return self.tool_error("deliver", &err);
                 }
                 self.progress(None);
-                let mut gate = workshop.full_gate();
+                let mut gate = workshop.full_gate(&command);
                 let step = deliver(
                     &mut DeliverContext {
                         run,

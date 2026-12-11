@@ -7,7 +7,8 @@
 //! subcommands:
 //!
 //! - `init` is PID 1 of the sandbox. It brings `lo` up, covers the hidden paths with tmpfs,
-//!   mounts the exposed trees back, holds the runner's lifeline (and exits when the runner dies),
+//!   mounts the exposed trees back (the read-only ones without their submounts, remounted
+//!   read-only, nosuid and nodev), holds the runner's lifeline (and exits when the runner dies),
 //!   runs the egress bridge (`127.0.0.1:<port>` to the runner's
 //!   proxy socket) and one bridge per loopback service (`127.0.0.1:<service port>` to its
 //!   socket), starts `drop` with stdin inherited, reaps every process, and exits with the
@@ -61,6 +62,7 @@ struct Args {
     hide: Vec<PathBuf>,
     private: Vec<PathBuf>,
     expose: Vec<PathBuf>,
+    expose_ro: Vec<PathBuf>,
     cwd: Option<PathBuf>,
     from: Option<(u32, u32)>,
     to: Option<(u32, u32)>,
@@ -121,6 +123,7 @@ fn parse(mut it: impl Iterator<Item = OsString>) -> Result<Args, String> {
             "--hide" => a.hide.push(value.into()),
             "--private" => a.private.push(value.into()),
             "--expose" => a.expose.push(value.into()),
+            "--expose-ro" => a.expose_ro.push(value.into()),
             "--cwd" => a.cwd = Some(value.into()),
             "--from" => a.from = Some(parse_pair(&text).ok_or("--from: want uid:gid")?),
             "--to" => a.to = Some(parse_pair(&text).ok_or("--to: want uid:gid")?),
@@ -249,6 +252,21 @@ fn open_no_symlinks(path: &Path) -> Result<OwnedFd, String> {
     )))
 }
 
+/// Remounts the bind mount at `path` read-only, nosuid and nodev. The flags the mount already has
+/// are kept (the kernel refuses to clear a flag locked by the mount's original namespace, and
+/// keeps its atime setting when none is given).
+fn remount_read_only(path: &Path) -> Result<(), String> {
+    let current = rustix::fs::statvfs(path)
+        .map_err(os_err(format_args!("statvfs {}", path.display())))?
+        .f_flag;
+    let mut flags = MountFlags::BIND | MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV;
+    if current.contains(rustix::fs::StatVfsMountFlags::NOEXEC) {
+        flags |= MountFlags::NOEXEC;
+    }
+    rustix::mount::mount_remount(path, flags, c"")
+        .map_err(os_err(format_args!("remount {} read-only", path.display())))
+}
+
 fn os_err(what: impl std::fmt::Display) -> impl FnOnce(rustix::io::Errno) -> String {
     move |e| format!("{what}: {e}")
 }
@@ -273,25 +291,31 @@ fn init(a: Args) -> Result<i32, String> {
     )
     .map_err(os_err(format_args!("open {}", socket_dir.display())))?;
     hold_lifeline(&socket_dir_fd)?;
-    let mut exposes: Vec<(PathBuf, OwnedFd)> = Vec::new();
-    for path in &a.expose {
+    let mut exposes: Vec<(PathBuf, OwnedFd, bool)> = Vec::new();
+    let all = a
+        .expose
+        .iter()
+        .map(|p| (p, false))
+        .chain(a.expose_ro.iter().map(|p| (p, true)));
+    for (path, read_only) in all {
         // Every component must be a real directory: a symlinked parent (which a slot could plant
         // in a tree it writes) would otherwise mount some other runner directory back in. The
         // path is opened once with symlinks refused, and that descriptor is what gets cloned.
         let fd = open_no_symlinks(path)?;
-        let tree = rustix::mount::open_tree(
-            &fd,
-            c"",
-            OpenTreeFlags::OPEN_TREE_CLONE
-                | OpenTreeFlags::OPEN_TREE_CLOEXEC
-                | OpenTreeFlags::AT_RECURSIVE
-                | OpenTreeFlags::AT_EMPTY_PATH,
-        )
-        .map_err(os_err(format_args!("clone mount of {}", path.display())))?;
-        exposes.push((path.clone(), tree));
+        // A read-only tree comes without its submounts: the read-only remount below covers one
+        // mount only, so a writable mount nested inside must not come along.
+        let mut flags = OpenTreeFlags::OPEN_TREE_CLONE
+            | OpenTreeFlags::OPEN_TREE_CLOEXEC
+            | OpenTreeFlags::AT_EMPTY_PATH;
+        if !read_only {
+            flags |= OpenTreeFlags::AT_RECURSIVE;
+        }
+        let tree = rustix::mount::open_tree(&fd, c"", flags)
+            .map_err(os_err(format_args!("clone mount of {}", path.display())))?;
+        exposes.push((path.clone(), tree, read_only));
     }
     // Parents before children, so a nested expose lands on top of its parent's.
-    exposes.sort_by_key(|(p, _)| p.as_os_str().len());
+    exposes.sort_by_key(|(p, _, _)| p.as_os_str().len());
 
     let status = Command::new(&ip)
         .args(["link", "set", "lo", "up"])
@@ -327,7 +351,7 @@ fn init(a: Args) -> Result<i32, String> {
     // the slot, or it can't reach its cwd or home by absolute path. They would inherit the
     // runner's umask, which may well be 077; the command's own umask is set again below.
     rustix::process::umask(Mode::from_raw_mode(0o022));
-    for (path, tree) in &exposes {
+    for (path, tree, read_only) in &exposes {
         std::fs::create_dir_all(path).map_err(|e| format!("create {}: {e}", path.display()))?;
         let target = open_no_symlinks(path)?;
         rustix::mount::move_mount(
@@ -338,6 +362,9 @@ fn init(a: Args) -> Result<i32, String> {
             MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
         )
         .map_err(os_err(format_args!("mount {} back", path.display())))?;
+        if *read_only {
+            remount_read_only(path)?;
+        }
     }
 
     // Nested user namespaces would let the slot become root of a namespace of its own: more
@@ -560,7 +587,33 @@ mod tests {
         .expect("parse");
         assert_eq!((a.uid, a.gid, a.port), (Some(100), Some(200), Some(3128)));
         assert_eq!(a.hide, vec![PathBuf::from("/home/r")]);
+        assert_eq!(a.expose, vec![PathBuf::from("/w")]);
+        assert!(a.expose_ro.is_empty());
         assert_eq!(a.rest, os(&["sh", "-c", "id"]));
+    }
+
+    #[test]
+    fn parses_read_only_exposures() {
+        let a = parse(
+            os(&[
+                "--expose-ro",
+                "/opt/tool",
+                "--expose",
+                "/w",
+                "--expose-ro",
+                "/opt/b",
+                "--",
+                "true",
+            ])
+            .into_iter(),
+        )
+        .expect("parse");
+        assert_eq!(
+            a.expose_ro,
+            vec![PathBuf::from("/opt/tool"), PathBuf::from("/opt/b")]
+        );
+        assert_eq!(a.expose, vec![PathBuf::from("/w")]);
+        assert!(parse(os(&["--expose-ro"]).into_iter()).is_err());
     }
 
     #[test]

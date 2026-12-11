@@ -7,10 +7,12 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use common::*;
 use savvagent_run_store::Phase;
+use savvagent_runner_slot::{EnvValue, RepoSandbox};
 use serde_json::json;
 
 const DRAIN: Duration = Duration::from_millis(300);
@@ -42,6 +44,109 @@ fn evidence_kinds(host: &Host, key: &str) -> Vec<(String, String)> {
             )
         })
         .collect()
+}
+
+/// RUN-28 AC-1: a repository configured with an egress host, a read-only toolchain and variables
+/// gets all of them in its bootstrap and base gate (prepare), its quick gate (verify), its full
+/// gate (deliver) and its agent; `{job_home}` resolves to the job's own home in each.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn the_repos_egress_and_toolchain_reach_every_sandbox() {
+    let host = Host::new("");
+    let rustup = PathBuf::from("/opt/rustup");
+    let cargo_bin = PathBuf::from("/opt/cargo/bin");
+    *host.sandbox.lock().unwrap() = RepoSandbox {
+        egress: vec!["index.crates.io".into(), "static.crates.io".into()],
+        expose: vec![rustup.clone(), cargo_bin.clone()],
+        path: vec![cargo_bin.clone()],
+        env: vec![
+            (
+                "RUSTUP_HOME".into(),
+                EnvValue::Literal("/opt/rustup".into()),
+            ),
+            ("CARGO_HOME".into(), EnvValue::InJobHome("cargo".into())),
+        ],
+    };
+    host.add_job("job-1", "RUN-42");
+    host.adapter.script("job-1", [Script::delivers()]);
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("awaiting-deploy")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+    assert_eq!(host.phase("job-1"), Phase::Done);
+
+    let job_home = host.workshop.home_root().join("job-1");
+    let cargo_home = job_home.join("cargo").display().to_string();
+    let commands = host.workshop.commands.lock().unwrap().clone();
+    let phases: Vec<&str> = commands.iter().map(|(phase, _)| *phase).collect();
+    assert_eq!(phases, ["prepare", "gate", "full"]);
+    for (phase, command) in &commands {
+        assert!(command.egress.allows("index.crates.io", 443), "{phase}");
+        assert!(command.egress.allows("static.crates.io", 443), "{phase}");
+        assert!(!command.egress.allows("github.com", 443), "{phase}");
+        assert_eq!(
+            command.expose_read_only,
+            [rustup.clone(), cargo_bin.clone()],
+            "{phase}"
+        );
+        assert!(command.expose.is_empty(), "{phase}: nothing writable");
+        let env = format!("{:?}", command.env);
+        for name in ["PATH", "RUSTUP_HOME", "CARGO_HOME"] {
+            assert!(env.contains(name), "{phase}: {name} in {env}");
+        }
+    }
+
+    let sandboxes = host.adapter.sandboxes.lock().unwrap().clone();
+    assert_eq!(sandboxes.len(), 1);
+    let (egress, expose, env) = &sandboxes[0];
+    assert_eq!(egress, &["index.crates.io", "static.crates.io"]);
+    assert_eq!(expose, &[rustup.clone(), cargo_bin.clone()]);
+    let env: Vec<(String, String)> = env
+        .iter()
+        .map(|(n, v)| (n.clone(), v.to_string_lossy().into_owned()))
+        .collect();
+    assert_eq!(
+        env,
+        [
+            (
+                "PATH".to_owned(),
+                format!("/opt/cargo/bin:{}", savvagent_sandbox::DEFAULT_PATH)
+            ),
+            ("RUSTUP_HOME".to_owned(), "/opt/rustup".to_owned()),
+            ("CARGO_HOME".to_owned(), cargo_home),
+        ]
+    );
+    // The job's home was made before prepare, so the bootstrap can use it.
+    let events = host.workshop.events.lock().unwrap().clone();
+    assert!(
+        events.contains(&"agent_home:job-1".to_owned()),
+        "{events:?}"
+    );
+}
+
+/// RUN-28: with no sandbox settings (the default), no command gets egress or an exposure.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_repo_without_sandbox_settings_gets_no_egress() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-42");
+    host.adapter.script("job-1", [Script::delivers()]);
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("awaiting-deploy")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+    for (phase, command) in host.workshop.commands.lock().unwrap().iter() {
+        assert!(command.egress.is_empty(), "{phase}");
+        assert!(command.expose_read_only.is_empty(), "{phase}");
+    }
+    let sandboxes = host.adapter.sandboxes.lock().unwrap().clone();
+    assert!(
+        sandboxes
+            .iter()
+            .all(|(e, x, v)| e.is_empty() && x.is_empty() && v.is_empty())
+    );
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]

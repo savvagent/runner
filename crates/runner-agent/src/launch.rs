@@ -34,6 +34,9 @@ pub struct LaunchSpec {
     pub egress: Vec<String>,
     /// Directories to make visible at the same path (the agent's install, say).
     pub expose: Vec<PathBuf>,
+    /// Directories to make visible at the same path, read-only (a toolchain the repository's
+    /// commands use).
+    pub expose_read_only: Vec<PathBuf>,
     /// Runner-side services the process reaches on these loopback ports (the model endpoint,
     /// say); see [`LoopbackService`].
     pub services: Vec<(u16, Arc<dyn LoopbackService>)>,
@@ -54,6 +57,7 @@ impl std::fmt::Debug for LaunchSpec {
             .field("env", &env)
             .field("egress", &self.egress)
             .field("expose", &self.expose)
+            .field("expose_read_only", &self.expose_read_only)
             .field(
                 "service_ports",
                 &self.services.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
@@ -107,6 +111,9 @@ impl Launcher for Executor {
             .egress(egress);
         for dir in &spec.expose {
             req = req.expose(dir.clone());
+        }
+        for dir in &spec.expose_read_only {
+            req = req.expose_read_only(dir.clone());
         }
         for (port, service) in &spec.services {
             req = req.service(*port, Arc::clone(service));

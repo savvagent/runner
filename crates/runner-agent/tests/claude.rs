@@ -356,6 +356,13 @@ impl Setup {
             contract: contract.to_owned(),
             timeout: Duration::from_secs(30),
             extra_egress: vec!["index.crates.io".into()],
+            extra_expose: vec![PathBuf::from("/opt/rustup")],
+            extra_env: vec![
+                ("CARGO_HOME".into(), "/jobs/1/cargo".into()),
+                ("PATH".into(), "/opt/cargo/bin:/usr/bin:/bin".into()),
+                // The adapter's own name: configuration never replaces it.
+                ("CLAUDE_CONFIG_DIR".into(), "/elsewhere".into()),
+            ],
             max_budget_usd: None,
             transcript: None,
         }
@@ -506,6 +513,42 @@ fn the_key_stays_out_of_the_sandbox_spec() {
     assert_eq!(ports, [MODEL_PORT]);
     assert_eq!(spec.cwd, s.root().join("wt"));
     assert_eq!(spec.expose, [s.root().join("versions")]);
+}
+
+/// RUN-28: the repository's egress, read-only toolchain and variables reach the agent's sandbox,
+/// and never displace the adapter's own variables.
+#[test]
+fn the_repos_egress_exposures_and_env_reach_the_agent() {
+    let s = setup();
+    let launcher = FakeLauncher::new(&s.root(), [Script::Replay(fixture(RUN_FIXTURE))]);
+    let run = s
+        .adapter(Arc::clone(&launcher))
+        .start(s.request("c"))
+        .expect("start");
+    until_exit(run.as_ref());
+    let spec = launcher.spec(0);
+    assert_eq!(spec.egress, ["index.crates.io"]);
+    assert_eq!(spec.expose_read_only, [PathBuf::from("/opt/rustup")]);
+    // The agent's install stays the only writable extra exposure.
+    assert_eq!(spec.expose, [s.root().join("versions")]);
+    let value = |name: &str| -> Vec<String> {
+        spec.env
+            .iter()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.to_string_lossy().into_owned())
+            .collect()
+    };
+    assert_eq!(value("CARGO_HOME"), ["/jobs/1/cargo"]);
+    assert_eq!(value("PATH"), ["/opt/cargo/bin:/usr/bin:/bin"]);
+    assert_eq!(
+        value("CLAUDE_CONFIG_DIR"),
+        [s.root().join("home").display().to_string()]
+    );
+    let debug = format!("{spec:?}");
+    assert!(
+        !debug.contains("/jobs/1/cargo"),
+        "values stay out of Debug: {debug}"
+    );
 }
 
 /// The run's token, as the spec hands it to the agent.

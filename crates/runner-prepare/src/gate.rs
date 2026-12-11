@@ -21,12 +21,14 @@ pub const MAX_STORED_OUTPUT: usize = 1 << 20;
 pub(crate) const SANDBOX_FAILED: i32 = 125;
 
 /// What every repo command gets in the sandbox besides its cwd: the environment, the egress
-/// allowlist and any extra directories to expose (a toolchain under the runner's home, say).
+/// allowlist and any extra directories to expose, writable or read-only (a toolchain under the
+/// runner's home, say).
 #[derive(Debug, Clone)]
 pub struct SandboxCommand {
     pub env: EnvPolicy,
     pub egress: EgressAllowlist,
     pub expose: Vec<PathBuf>,
+    pub expose_read_only: Vec<PathBuf>,
 }
 
 impl SandboxCommand {
@@ -36,6 +38,7 @@ impl SandboxCommand {
             env: EnvPolicy::new(),
             egress: EgressAllowlist::new(),
             expose: Vec::new(),
+            expose_read_only: Vec::new(),
         }
     }
 
@@ -50,6 +53,9 @@ impl SandboxCommand {
             .egress(self.egress.clone());
         for dir in &self.expose {
             req = req.expose(dir.clone());
+        }
+        for dir in &self.expose_read_only {
+            req = req.expose_read_only(dir.clone());
         }
         req
     }
@@ -274,6 +280,27 @@ pub fn run_quick_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shell_request_carries_the_commands_env_egress_and_exposures() {
+        let command = SandboxCommand {
+            env: EnvPolicy::new().set("CARGO_HOME", "/jobs/1/cargo"),
+            egress: EgressAllowlist::new()
+                .allow("index.crates.io")
+                .expect("egress rule"),
+            expose: vec![PathBuf::from("/srv/rw")],
+            expose_read_only: vec![PathBuf::from("/opt/rustup")],
+        };
+        let req = command.shell(Path::new("/w"), Duration::from_secs(5), "true", &[]);
+        let debug = format!("{req:?}");
+        assert!(debug.contains("CARGO_HOME"), "{debug}");
+        assert!(debug.contains("index.crates.io"), "{debug}");
+        assert!(debug.contains("expose: [\"/srv/rw\"]"), "{debug}");
+        assert!(
+            debug.contains("expose_read_only: [\"/opt/rustup\"]"),
+            "{debug}"
+        );
+    }
 
     const RED: &str = r#"<testsuite><testcase name="a"/><testcase name="b"><failure/></testcase><testcase name="s"><skipped/></testcase></testsuite>"#;
     const GREEN: &str =

@@ -475,3 +475,54 @@ fn max_diff_lines_is_optional_and_read_when_set() {
     let config = parse(&format!("{MINIMAL}[policy]\nmax_diff_lines = 400\n")).expect("valid");
     assert_eq!(config.policy.max_diff_lines, Some(400));
 }
+
+/// RUN-28: a repository cannot grant itself egress, exposed directories or variables. Those live
+/// only in the operator's host configuration; `runner.toml` has no key for them.
+#[test]
+fn runner_toml_has_no_sandbox_keys() {
+    let base = "[gate]\nquick = \"q\"\nfull = \"f\"\n";
+    for extra in [
+        "egress = [\"evil.example.com\"]\n",
+        "expose = [\"/home/runner/.ssh\"]\n",
+        "env = { LD_PRELOAD = \"/x\" }\n",
+        "[sandbox]\negress = [\"evil.example.com\"]\n",
+    ] {
+        let text = if extra.starts_with('[') {
+            format!("{base}{extra}")
+        } else {
+            format!("{extra}{base}")
+        };
+        let err = RunnerConfig::from_toml_str(&text).expect_err(extra);
+        assert!(err.to_string().contains("unknown key"), "{extra}: {err}");
+    }
+    let err = RunnerConfig::from_toml_str(&format!("{base}egress = [\"x.io\"]\n"))
+        .expect_err("a gate key");
+    assert!(err.to_string().contains("unknown key"), "{err}");
+}
+
+/// The runner repository's own `.savvagent/runner.toml` is valid, and keeps what its jobs may
+/// change away from CI, the dependency policy, the toolchain pin and itself.
+#[test]
+fn the_runner_repos_own_config_is_valid() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let config = RunnerConfig::load_from_repo(&repo).expect("the runner's own runner.toml");
+    assert_eq!(config.handoff.merge, MergeMode::Human);
+    assert_eq!(config.handoff.after_merge, AfterMerge::Close);
+    for denied in [
+        ".github/**",
+        ".savvagent/**",
+        "deny.toml",
+        "rust-toolchain.toml",
+    ] {
+        assert!(
+            config.scope.deny.iter().any(|d| d == denied),
+            "{denied} is denied"
+        );
+    }
+    for gate in [&config.gate.quick, &config.gate.full] {
+        assert!(gate.contains("cargo test --locked"), "{gate}");
+    }
+    assert!(config.gate.full.contains("cargo fmt --all --check"));
+    assert!(config.gate.full.contains("-D warnings"));
+    assert!(config.budget.per_job_usd.is_some());
+}

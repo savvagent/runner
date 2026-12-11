@@ -25,12 +25,12 @@ use savvagent_runner_mcp::state::StateDir;
 use savvagent_runner_mcp::{
     DispatchConfig, Dispatcher, HttpTransport, Secret, TowerApi, Transport,
 };
-use savvagent_runner_prepare::SandboxCommand;
 use savvagent_runner_slot::{ExecutorWorkshop, RepoTools, Runner, RunnerSettings, SlotTools};
 use savvagent_runner_supervisor::{CommitIdentity, DEFAULT_DRAIN};
 use savvagent_sandbox::{Executor, SandboxConfig, SubordinateIds};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
+use crate::host_config::sandbox::Protected;
 use crate::host_config::{HostConfig, RepoConfig, default_path_from_env};
 
 /// The longest runtime directory path: the egress and model sockets inside it must fit in a
@@ -130,6 +130,11 @@ impl Layout {
 
     pub fn state(&self) -> &Path {
         &self.state
+    }
+
+    /// `$XDG_RUNTIME_DIR/savvagent-runner`.
+    pub fn runtime(&self) -> &Path {
+        &self.runtime
     }
 
     /// Slot `n`'s home, `<state>/slots/<n>`.
@@ -247,7 +252,41 @@ fn build_repo(
         default_branch: repo.trunk.clone(),
         pusher: Arc::new(pusher),
         forge: Arc::new(forge),
+        sandbox: repo.sandbox.clone(),
     })
+}
+
+/// What no repository may expose to its sandbox: the runner's home (as a whole), its state,
+/// runtime and config directories, the run store, every clone, and the XDG config, data and
+/// state homes when set (with the fixed credential locations under the home that
+/// [`Protected::new`] adds). `var` reads the environment.
+pub fn protected(
+    config: &HostConfig,
+    config_path: &Path,
+    store_root: &Path,
+    layout: &Layout,
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Protected {
+    let absolute = |name: &str| var(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    let mut paths = vec![
+        layout.state().to_path_buf(),
+        layout.runtime().to_path_buf(),
+        store_root.to_path_buf(),
+    ];
+    paths.extend(layout.runtime().parent().map(Path::to_path_buf));
+    paths.extend(config_path.parent().map(Path::to_path_buf));
+    paths.extend(config.repos.iter().map(|r| r.clone.clone()));
+    paths.extend(
+        [
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_RUNTIME_DIR",
+        ]
+        .iter()
+        .filter_map(|name| absolute(name)),
+    );
+    Protected::new(absolute("HOME"), paths)
 }
 
 /// The sandbox and agent of slot `n` (1-based).
@@ -272,7 +311,7 @@ pub fn build_slot(
         crate::commands::printable(&info.version)
     );
     Ok(SlotTools {
-        workshop: Arc::new(ExecutorWorkshop::new(exec, SandboxCommand::new())),
+        workshop: Arc::new(ExecutorWorkshop::new(exec)),
         adapter: Arc::new(adapter),
     })
 }
@@ -332,6 +371,12 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>) -> Result<(), Run
     let config = HostConfig::load(&path).map_err(|e| RunError(e.to_string()))?;
 
     let layout = Layout::from_env()?;
+    let protected = protected(&config, &path, store.root(), &layout, |name| {
+        std::env::var_os(name)
+    });
+    config
+        .check_exposures(&protected)
+        .map_err(|e| RunError(e.to_string()))?;
     let state = StateDir::open(layout.state()).map_err(ctx("state directory"))?;
     let repos = build_repos(&config, &layout, &secrets.github, &store)?;
     let key = ApiKey::new(secrets.anthropic.expose()).map_err(ctx("Anthropic API key"))?;
@@ -523,6 +568,92 @@ mod tests {
         assert_eq!(mode(&layout.gh_dir("runner")), 0o700);
         // The token was registered by the forge too.
         assert!(!redacted(&store, "fake-github-token-0003").contains("fake-github"));
+    }
+
+    /// RUN-28: a repository's `[repos.sandbox]` reaches its tools, and the runner's own
+    /// directories are protected from exposure.
+    #[test]
+    fn a_repos_sandbox_reaches_its_tools_and_the_runners_dirs_are_protected() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(tmp.path()).expect("canonical");
+        let home = root.join("home");
+        let rustup = home.join(".rustup");
+        let cargo_bin = home.join(".cargo/bin");
+        std::fs::create_dir_all(&rustup).expect("rustup");
+        std::fs::create_dir_all(&cargo_bin).expect("cargo bin");
+        let clone = root.join("clone");
+        let text = format!(
+            "slots = 1\nhost = \"h\"\nclaude = \"/bin/true\"\ngh = \"/usr/bin/gh\"\n\
+             helper = \"/bin/true\"\n[commit]\nname = \"n\"\nemail = \"e@example.com\"\n\
+             [[repos]]\nslug = \"runner\"\ngithub = \"savvagent/runner\"\nclone = {clone:?}\n\
+             [repos.sandbox]\negress = [\"index.crates.io\"]\nexpose = [{rustup:?}, {cargo_bin:?}]\n\
+             path = [{cargo_bin:?}]\nenv = {{ CARGO_HOME = \"{{job_home}}/cargo\" }}\n",
+            clone = clone.display().to_string(),
+            rustup = rustup.display().to_string(),
+            cargo_bin = cargo_bin.display().to_string(),
+        );
+        let config = HostConfig::from_toml_str(&text, || "h".into()).expect("config");
+        let store = RunStore::open(root.join("runs"));
+        let layout = Layout::new(
+            home.join(".local/state/savvagent-runner"),
+            root.join("run/savvagent-runner"),
+        );
+        let config_path = home.join(".config/savvagent-runner/config.toml");
+        let env = |name: &str| match name {
+            "HOME" => Some(home.clone().into_os_string()),
+            "XDG_DATA_HOME" => Some(root.join("data").into_os_string()),
+            "XDG_CONFIG_HOME" => Some("relative".into()),
+            _ => None,
+        };
+        let protected = protected(&config, &config_path, store.root(), &layout, env);
+        assert_eq!(protected.home.as_deref(), Some(home.as_path()));
+        for path in [
+            layout.state().to_path_buf(),
+            layout.runtime().to_path_buf(),
+            root.join("run"),
+            root.join("runs"),
+            home.join(".config/savvagent-runner"),
+            clone.clone(),
+            root.join("data"),
+            home.join(".ssh"),
+        ] {
+            assert!(protected.paths.contains(&path), "{}", path.display());
+        }
+        assert!(
+            !protected.paths.iter().any(|p| p == Path::new("relative")),
+            "a relative XDG variable is ignored"
+        );
+        config
+            .check_exposures(&protected)
+            .expect("a toolchain may be exposed");
+
+        let repos = build_repos(
+            &config,
+            &layout,
+            &Secret::new("fake-github-token-0003"),
+            &store,
+        )
+        .expect("repos");
+        assert_eq!(repos[0].sandbox, config.repos[0].sandbox);
+        assert_eq!(repos[0].sandbox.egress, ["index.crates.io"]);
+        assert_eq!(repos[0].sandbox.expose, [rustup.clone(), cargo_bin.clone()]);
+
+        // The run store's directory may not be exposed.
+        let runs = root.join("runs");
+        std::fs::create_dir_all(&runs).expect("runs");
+        let bad = HostConfig::from_toml_str(
+            &text.replace(
+                &format!("{:?}, ", rustup.display().to_string()),
+                &format!("{:?}, ", runs.display().to_string()),
+            ),
+            || "h".into(),
+        )
+        .expect("config");
+        let err = bad.check_exposures(&protected).expect_err("run store");
+        assert!(
+            err.to_string().contains("repos[0].sandbox.expose[0]"),
+            "{err}"
+        );
     }
 
     #[test]

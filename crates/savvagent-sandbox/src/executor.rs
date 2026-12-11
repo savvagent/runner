@@ -95,6 +95,7 @@ pub struct ExecRequest {
     env: EnvPolicy,
     egress: EgressAllowlist,
     expose: Vec<PathBuf>,
+    expose_read_only: Vec<PathBuf>,
     stdin: Option<Vec<u8>>,
     parent_env: Option<HashMap<String, OsString>>,
     services: Vec<(u16, Arc<dyn LoopbackService>)>,
@@ -112,6 +113,7 @@ impl ExecRequest {
             env: EnvPolicy::new(),
             egress: EgressAllowlist::new(),
             expose: Vec::new(),
+            expose_read_only: Vec::new(),
             stdin: None,
             parent_env: None,
             services: Vec::new(),
@@ -142,6 +144,14 @@ impl ExecRequest {
     /// path (a toolchain under the runner's home, say). Unix permissions still apply.
     pub fn expose(mut self, dir: impl Into<PathBuf>) -> Self {
         self.expose.push(dir.into());
+        self
+    }
+
+    /// Make a directory visible in the sandbox at the same path, read-only (a toolchain under the
+    /// runner's home, say): mounted read-only, nosuid and nodev, without any mount nested inside
+    /// it. Every component must be a real directory (no symlink), as for [`ExecRequest::expose`].
+    pub fn expose_read_only(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.expose_read_only.push(dir.into());
         self
     }
 
@@ -177,6 +187,7 @@ impl std::fmt::Debug for ExecRequest {
             .field("env", &self.env)
             .field("egress", &self.egress)
             .field("expose", &self.expose)
+            .field("expose_read_only", &self.expose_read_only)
             .field("stdin_bytes", &self.stdin.as_ref().map(Vec::len))
             .field(
                 "service_ports",
@@ -434,7 +445,7 @@ impl Executor {
     /// [`SandboxedChild`]. The timeout runs from now; dropping the child kills the sandbox.
     pub fn spawn(&self, req: &ExecRequest) -> Result<SandboxedChild> {
         absolute_dir("cwd", &req.cwd)?;
-        for dir in &req.expose {
+        for dir in req.expose.iter().chain(&req.expose_read_only) {
             absolute_dir("exposed path", dir)?;
         }
         absolute_dir("slot_home", &self.config.slot_home)?;
@@ -502,8 +513,14 @@ impl Executor {
         let mut exposed: Vec<&Path> = vec![&req.cwd, &self.config.slot_home];
         exposed.extend(req.expose.iter().map(PathBuf::as_path));
         exposed.dedup();
-        for p in exposed {
+        for p in &exposed {
             cmd.arg("--expose").arg(p);
+        }
+        // A path exposed writable as well (the cwd, the slot's home) stays writable.
+        for p in &req.expose_read_only {
+            if !exposed.contains(&p.as_path()) {
+                cmd.arg("--expose-ro").arg(p);
+            }
         }
         cmd.arg("--cwd").arg(&req.cwd);
         cmd.arg("--").arg(&req.program).args(&req.args);

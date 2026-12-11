@@ -983,3 +983,90 @@ fn ac2_killing_the_runner_kills_the_sandbox() {
     thread::sleep(Duration::from_millis(800));
     assert_eq!(first, fs::read_to_string(&tick).unwrap_or_default());
 }
+
+/// A world-writable tool directory with a world-writable file and a script: only the mount can
+/// stop the slot writing to it.
+fn tool_dir(f: &Fixture) -> PathBuf {
+    let dir = f.root.join("tool");
+    fs::create_dir_all(dir.join("bin")).expect("tool dir");
+    let script = dir.join("bin").join("hello");
+    fs::write(&script, "#!/bin/sh\necho tool-ran\n").expect("script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod script");
+    fs::write(dir.join("data"), "tool-data").expect("data");
+    fs::set_permissions(dir.join("data"), fs::Permissions::from_mode(0o666)).expect("chmod data");
+    for d in [&dir, &dir.join("bin")] {
+        fs::set_permissions(d, fs::Permissions::from_mode(0o777)).expect("chmod dir");
+    }
+    dir
+}
+
+// RUN-28: a read-only exposure can be read and executed from, never written to, even where unix
+// permissions would let the slot write; the same tree exposed writable can be.
+#[test]
+fn a_read_only_exposure_is_readable_and_executable_but_not_writable() {
+    let f = fixture(36);
+    let dir = tool_dir(&f);
+    let d = dir.display().to_string();
+    let script = format!(
+        "cat '{d}/data'; echo; '{d}/bin/hello'; \
+         echo x >> '{d}/data' && echo WROTE-FILE; \
+         touch '{d}/new' && echo MADE-FILE; \
+         mkdir '{d}/sub' && echo MADE-DIR; \
+         grep -E \" {d} \" /proc/self/mounts"
+    );
+    let out = run(&f, &sh(&f, &script).expose_read_only(&dir));
+    let text = stdout(&out);
+    assert!(text.contains("tool-data"), "{text}");
+    assert!(text.contains("tool-ran"), "{text}");
+    for marker in ["WROTE-FILE", "MADE-FILE", "MADE-DIR"] {
+        assert!(!text.contains(marker), "{marker}: {text}");
+    }
+    let mount = text
+        .lines()
+        .find(|l| l.contains(&format!(" {d} ")))
+        .expect("the exposure is a mount");
+    let options = mount.split_whitespace().nth(3).expect("mount options");
+    for flag in ["ro", "nosuid", "nodev"] {
+        assert!(options.split(',').any(|o| o == flag), "{flag}: {mount}");
+    }
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("Read-only file system"),
+        "the write failed on the mount, not on permissions"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("data")).expect("data"),
+        "tool-data"
+    );
+    assert!(!dir.join("new").exists() && !dir.join("sub").exists());
+
+    // The control: the same tree exposed writable is written to.
+    let out = run(
+        &f,
+        &sh(&f, &format!("echo x >> '{d}/data' && echo WROTE-FILE")).expose(&dir),
+    );
+    assert!(stdout(&out).contains("WROTE-FILE"));
+}
+
+// RUN-28: a read-only exposure must be a canonical directory path, like a writable one.
+#[test]
+fn a_read_only_exposure_through_a_symlink_is_refused() {
+    let f = fixture(37);
+    let real = f.root.join("real-tool");
+    fs::create_dir_all(real.join("bin")).expect("real");
+    std::os::unix::fs::symlink(&real, f.root.join("tool-link")).expect("link");
+    for path in [
+        f.root.join("tool-link"),
+        f.root.join("tool-link").join("bin"),
+    ] {
+        let req =
+            ExecRequest::new("true", &f.workspace, Duration::from_secs(5)).expose_read_only(&path);
+        assert!(
+            matches!(f.exec.run(&req), Err(savvagent_sandbox::Error::Invalid(_))),
+            "{}",
+            path.display()
+        );
+    }
+    let req = ExecRequest::new("true", &f.workspace, Duration::from_secs(5))
+        .expose_read_only("relative/tool");
+    assert!(f.exec.run(&req).is_err());
+}

@@ -19,7 +19,16 @@
 //! slug = "runner"
 //! github = "savvagent/runner"
 //! clone = "/srv/savvagent-runner/clones/runner"
+//!
+//! [repos.sandbox]
+//! egress = ["index.crates.io", "static.crates.io"]
+//! expose = ["/home/runner/.rustup", "/home/runner/.cargo/bin"]
+//! path = ["/home/runner/.cargo/bin"]
+//! env = { RUSTUP_HOME = "/home/runner/.rustup", CARGO_HOME = "{job_home}/cargo" }
 //! ```
+//!
+//! A repository's `[repos.sandbox]` table ([`sandbox`]) is the only grant of egress and exposed
+//! directories its jobs get.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -27,8 +36,11 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use savvagent_runner_config::is_slug;
+use savvagent_runner_slot::RepoSandbox;
 use savvagent_runner_supervisor::CommitIdentity;
 use serde::Deserialize;
+
+pub mod sandbox;
 
 /// The endpoint used when the file names none.
 pub const DEFAULT_ENDPOINT: &str = "https://mcp.savvagent.com/mcp";
@@ -86,6 +98,8 @@ struct RawRepo {
     clone: PathBuf,
     remote: Option<String>,
     trunk: Option<String>,
+    #[serde(default)]
+    sandbox: sandbox::RawSandbox,
 }
 
 /// One repository the runner takes work from.
@@ -101,6 +115,9 @@ pub struct RepoConfig {
     pub remote: String,
     /// The trunk.
     pub trunk: String,
+    /// Egress, read-only directories and variables for every sandboxed command of its jobs.
+    /// Checked against the filesystem by [`HostConfig::check_exposures`] at startup.
+    pub sandbox: RepoSandbox,
 }
 
 /// The validated host configuration.
@@ -233,12 +250,15 @@ impl HostConfig {
             if !word_ok(&trunk, true) {
                 return invalid(format!("repos[{index}]: trunk must be a plain branch name"));
             }
+            let sandbox = sandbox::parse(&format!("repos[{index}].sandbox"), repo.sandbox)
+                .map_err(HostConfigError::Invalid)?;
             repos.push(RepoConfig {
                 slug: repo.slug,
                 github: repo.github,
                 clone: repo.clone,
                 remote,
                 trunk,
+                sandbox,
             });
         }
         Ok(Self {
@@ -252,6 +272,18 @@ impl HostConfig {
             commit_email: raw.commit.email,
             repos,
         })
+    }
+}
+
+impl HostConfig {
+    /// Checks every repository's exposed directories against the filesystem and `protected`
+    /// (see [`sandbox::check_exposures`]). `run` calls it once its own directories are known.
+    pub fn check_exposures(&self, protected: &sandbox::Protected) -> Result<(), HostConfigError> {
+        for (index, repo) in self.repos.iter().enumerate() {
+            sandbox::check_exposures(&format!("repos[{index}].sandbox"), &repo.sandbox, protected)
+                .map_err(HostConfigError::Invalid)?;
+        }
+        Ok(())
     }
 }
 
@@ -583,6 +615,32 @@ clone = "/srv/clones/other"
         let err = refusal(&twice);
         assert!(err.contains("repos[2]: slug"), "{err}");
         assert!(!err.contains(TOKEN), "{err}");
+    }
+
+    /// RUN-28: `[repos.sandbox]` is optional, parsed per repository, and its errors name the
+    /// repository.
+    #[test]
+    fn a_repos_sandbox_table_is_parsed_and_checked() {
+        let config = parse(FULL).expect("parses");
+        assert_eq!(config.repos[0].sandbox, RepoSandbox::default());
+        let text = format!(
+            "{FULL}[repos.sandbox]\negress = [\"index.crates.io\"]\n\
+             expose = [\"/opt/rustup\"]\nenv = {{ RUSTUP_HOME = \"/opt/rustup\" }}\n"
+        );
+        let config = parse(&text).expect("parses");
+        assert_eq!(config.repos[1].sandbox.egress, ["index.crates.io"]);
+        assert_eq!(
+            config.repos[1].sandbox.expose,
+            [PathBuf::from("/opt/rustup")]
+        );
+        assert_eq!(config.repos[0].sandbox, RepoSandbox::default());
+
+        let err = refusal(&format!(
+            "{FULL}[repos.sandbox]\negress = [\"127.0.0.1:22\"]\n"
+        ));
+        assert!(err.starts_with("repos[1].sandbox.egress[0]:"), "{err}");
+        let err = refusal(&format!("{FULL}[repos.sandbox]\nwritable = [\"/x\"]\n"));
+        assert!(err.contains("unknown field"), "{err}");
     }
 
     #[test]

@@ -170,8 +170,73 @@ Before it claims anything, the runner takes back and empties every slot's home, 
 a crashed runner (or an agent that could not be stopped) left behind is seen by a later job.
 
 `savvagent-runner status`, `show <job>` and `logs <job>` read the run store while it runs.
-Gates and bootstrap commands run with no network egress and no directory under the runner's home
-exposed (no `~/.cargo`, say): the host configuration has no setting for either yet.
+
+### A repository's network and toolchain
+
+By default a repository's commands (its bootstrap, gates and evidence commands) and its agent run
+with no network egress and nothing under the runner's home visible. A repository that needs a
+package registry or a toolchain installed under the runner's home (`~/.rustup`, say) gets them
+from a `[repos.sandbox]` table under its `[[repos]]` entry in the host configuration:
+
+| Key | What |
+|---|---|
+| `egress` | Hosts its commands and agent may reach through the egress proxy: `host`, `host:port`, `*.domain` or `*.domain:port` (port 443 by default). DNS names with at least two labels only: no IP address, no `localhost`, no `*.io`. At most 32. |
+| `expose` | Directories mounted read-only (and nosuid, nodev, without the mounts nested inside them) at the same path. Absolute, normalized, at most 16. |
+| `path` | Directories put in front of the default `PATH` (`/usr/local/bin:/usr/bin:/bin`); each inside an `expose` entry. At most 8. |
+| `env` | Variables set for every command and the agent. A value is plain text, or `{job_home}` / `{job_home}/<relative path>`: the job's own home (owned by the slot, made before the bootstrap and removed with the job), for a tool's writable cache. Names the sandbox, the runner or the agent set (`PATH`, `HOME`, the proxy variables, `LD_*`, `SAVVAGENT_*`, `ANTHROPIC_*`, `CLAUDE_*`, `GH_*`, `GITHUB_*`, `GIT_*`, `SSH_*`, `XDG_*`, ...) and anything that looks like a credential are refused. At most 16. |
+
+This table is the only grant. The repository's `runner.toml` has no key for any of it: an agent's
+branch can edit that file, and a merged change to it would apply to every later job, so nothing a
+repository writes can widen its own egress or reach into the runner's home.
+
+When it starts, the runner checks every exposed directory and refuses to run if one:
+
+- is not a directory named by its canonical path (no symlink anywhere in it), or does not exist;
+- contains the runner's home, or overlaps (contains, or sits inside) the runner's state, runtime
+  and configuration directories, the run store, a repository clone, the XDG config, data, state
+  and runtime directories, or `~/.ssh`, `~/.gnupg`, `~/.config` (gh's token), `~/.local/share`
+  (the keyring), `~/.local/state`, `~/.cargo/credentials.toml`, `~/.aws`, `~/.docker`, `~/.kube`,
+  `~/.password-store`, `~/.pki`, `~/.netrc`, `~/.git-credentials`, `~/.npmrc` or `~/.pypirc`;
+- holds a credentials file at its top (`credentials`, `credentials.toml`, `.netrc`,
+  `.git-credentials`, `.npmrc`, `.pypirc`, `hosts.yml`).
+
+So `~/.cargo` itself can never be exposed (it holds the crates.io token); expose `~/.cargo/bin`.
+The sandbox helper opens every exposed path with symlinks refused when it mounts it, so a path
+changed after the check fails the command rather than mounting something else.
+
+What a Rust repository needs:
+
+- the toolchain its `rust-toolchain.toml` names already installed by rustup (with the components
+  it lists): `~/.rustup` is read-only in the sandbox, so rustup cannot install anything there;
+- `~/.rustup` and `~/.cargo/bin` exposed, `~/.cargo/bin` on `path`, and `RUSTUP_HOME` pointing
+  at `~/.rustup` (inside the sandbox `HOME` is the slot's home, not the runner's);
+- `CARGO_HOME = "{job_home}/cargo"`: cargo's registry cache, written by the slot, one per job
+  (each job downloads its crates again);
+- egress to `index.crates.io` and `static.crates.io` (the sparse index and the crate downloads);
+- any tool the gates run (`cargo-nextest`, say) installed in `~/.cargo/bin`.
+
+#### Running the runner on this repository
+
+This repository's own [`.savvagent/runner.toml`](.savvagent/runner.toml) runs `cargo fmt`,
+`cargo clippy` and the tests in the sandbox. Two differences from `just ci`, both because of the
+sandbox: the tests that start real sandboxes (the `savvagent-sandbox`, `runner-prepare` and
+`runner-verify` integration tests) cannot run in one, since the sandbox has no nested user
+namespaces, and `cargo deny` is left out, since it fetches the advisory database from
+github.com, which the sandbox does not reach. CI runs both on every pull request, and a person
+merges. The host configuration entry (with the runner's user `runner`, home `/home/runner`):
+
+```toml
+[[repos]]
+slug = "runner"
+github = "savvagent/runner"
+clone = "/srv/savvagent-runner/clones/runner"
+
+[repos.sandbox]
+egress = ["index.crates.io", "static.crates.io"]
+expose = ["/home/runner/.rustup", "/home/runner/.cargo/bin"]
+path = ["/home/runner/.cargo/bin"]
+env = { RUSTUP_HOME = "/home/runner/.rustup", CARGO_HOME = "{job_home}/cargo" }
+```
 
 ## Savvagent token and claims
 
@@ -221,8 +286,11 @@ gets fresh Linux user, network, mount, PID, IPC and UTS namespaces:
 - **A narrow view of the filesystem.** The runner's `$HOME` and `/run` (which holds the host's
   resolver and bus sockets) are covered with empty tmpfs; `/tmp`, `/var/tmp` and `/dev/shm` are
   private. The working directory, the slot's home and directories the request exposes (canonical
-  paths only, no symlinked components) are mounted back at the same paths; Unix permissions still apply inside them. Toolchains under the runner's
-  home (`~/.cargo`, `~/.rustup`) must be exposed explicitly.
+  paths only, no symlinked components) are mounted back at the same paths; Unix permissions still apply inside them. A directory can be exposed
+  read-only instead: it is mounted without the mounts nested inside it and remounted read-only,
+  nosuid and nodev. A toolchain under the runner's home (`~/.rustup`, `~/.cargo/bin`) is exposed
+  that way, from the host configuration (see
+  [A repository's network and toolchain](#a-repositorys-network-and-toolchain)).
 - **An allowlisted environment.** It starts empty: `PATH`, `HOME` (the slot's), `LANG`, `TMPDIR`
   and the proxy variables, plus names the request inherits or sets. `SAVVAGENT_*`, `GH_TOKEN`,
   `GITHUB_TOKEN`, `SSH_AUTH_SOCK`, `LD_*` and similar are refused outright, and names that look like

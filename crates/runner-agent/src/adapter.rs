@@ -1,5 +1,6 @@
 //! The traits every coding-agent adapter implements (design §6.4).
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
@@ -99,6 +100,13 @@ pub struct RunRequest {
     /// [`savvagent_sandbox::EgressAllowlist`] syntax. The model API needs none: the agent reaches
     /// it through the runner's model endpoint.
     pub extra_egress: Vec<String>,
+    /// Directories mounted read-only at the same path (a toolchain under the runner's home), on
+    /// top of the agent's own install.
+    pub extra_expose: Vec<PathBuf>,
+    /// Variables the repository's commands need (`PATH` with a toolchain, `CARGO_HOME`), set
+    /// beneath the adapter's own: a name the adapter sets itself keeps the adapter's value.
+    /// Values are the operator's configuration, not secrets, but `Debug` prints names only.
+    pub extra_env: Vec<(String, OsString)>,
     /// A spend cap the agent enforces on itself, if it supports one.
     pub max_budget_usd: Option<f64>,
     /// The run whose `transcript.jsonl` receives every raw line the agent writes, the text the
@@ -114,6 +122,11 @@ impl std::fmt::Debug for RunRequest {
             .field("contract_bytes", &self.contract.len())
             .field("timeout", &self.timeout)
             .field("extra_egress", &self.extra_egress)
+            .field("extra_expose", &self.extra_expose)
+            .field(
+                "extra_env",
+                &self.extra_env.iter().map(|(n, _)| n).collect::<Vec<_>>(),
+            )
             .field("max_budget_usd", &self.max_budget_usd)
             .field("transcript", &self.transcript.as_ref().map(Run::job))
             .finish()

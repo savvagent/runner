@@ -6,6 +6,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,10 +28,11 @@ use savvagent_runner_mcp::state::StateDir;
 use savvagent_runner_mcp::testkit::FakeTower;
 use savvagent_runner_mcp::{DispatchConfig, Dispatcher, McpClient, TowerApi};
 use savvagent_runner_prepare::{
-    GateRun, PrepareError, Prepared, TestResults, parse_junit, render_branch,
+    GateRun, PrepareError, Prepared, SandboxCommand, TestResults, parse_junit, render_branch,
 };
 use savvagent_runner_slot::{
-    HomeError, PrepareInputs, RepoTools, Runner, RunnerError, RunnerSettings, SlotTools, Workshop,
+    HomeError, PrepareInputs, RepoSandbox, RepoTools, Runner, RunnerError, RunnerSettings,
+    SlotTools, Workshop,
 };
 use savvagent_runner_supervisor::{CommitIdentity, Handoff, NoHandoff};
 use savvagent_runner_verify::{CommandRun, GateSandbox, VerifyError};
@@ -192,6 +194,8 @@ pub struct FakeWorkshop {
     pub homes_released: Mutex<Vec<PathBuf>>,
     /// `sweep` and `agent_home:<job>`, in the order they happened.
     pub events: Mutex<Vec<String>>,
+    /// The sandbox command each call was given: `prepare`, `gate` (verify) or `full` (deliver).
+    pub commands: Mutex<Vec<(&'static str, SandboxCommand)>>,
 }
 
 impl FakeWorkshop {
@@ -206,6 +210,7 @@ impl FakeWorkshop {
             discarded: Mutex::new(Vec::new()),
             homes_released: Mutex::new(Vec::new()),
             events: Mutex::new(Vec::new()),
+            commands: Mutex::new(Vec::new()),
         })
     }
 
@@ -234,6 +239,10 @@ fn git_error(detail: String) -> PrepareError {
 
 impl Workshop for FakeWorkshop {
     fn prepare(&self, req: &PrepareInputs<'_>) -> Result<Prepared, PrepareError> {
+        self.commands
+            .lock()
+            .unwrap()
+            .push(("prepare", req.command.clone()));
         let _guard = self.git.lock().unwrap();
         try_git(req.repo, &["fetch", "-q", req.remote, req.default_branch]).map_err(git_error)?;
         let base = try_git(
@@ -303,11 +312,19 @@ impl Workshop for FakeWorkshop {
         Arc::new(NoHandoff)
     }
 
-    fn gate_sandbox(&self) -> Box<dyn GateSandbox + '_> {
+    fn gate_sandbox<'a>(&'a self, command: &'a SandboxCommand) -> Box<dyn GateSandbox + 'a> {
+        self.commands
+            .lock()
+            .unwrap()
+            .push(("gate", command.clone()));
         Box::new(ScriptedSandbox { shop: self })
     }
 
-    fn full_gate(&self) -> Box<dyn FullGate + '_> {
+    fn full_gate<'a>(&'a self, command: &'a SandboxCommand) -> Box<dyn FullGate + 'a> {
+        self.commands
+            .lock()
+            .unwrap()
+            .push(("full", command.clone()));
         Box::new(ScriptedFullGate {
             exits: Arc::clone(&self.full_exits),
         })
@@ -524,7 +541,12 @@ pub struct FakeAdapter {
     scripts: Mutex<HashMap<String, VecDeque<Script>>>,
     logs: Mutex<HashMap<String, Arc<AgentLog>>>,
     pub starts: Mutex<Vec<String>>,
+    /// Each start's `(extra_egress, extra_expose, extra_env)`.
+    pub sandboxes: Mutex<Vec<AgentSandbox>>,
 }
+
+/// What a [`RunRequest`] asked of the agent's sandbox.
+pub type AgentSandbox = (Vec<String>, Vec<PathBuf>, Vec<(String, OsString)>);
 
 impl FakeAdapter {
     pub fn new(fake: Arc<FakeTower>) -> Arc<Self> {
@@ -533,6 +555,7 @@ impl FakeAdapter {
             scripts: Mutex::new(HashMap::new()),
             logs: Mutex::new(HashMap::new()),
             starts: Mutex::new(Vec::new()),
+            sandboxes: Mutex::new(Vec::new()),
         })
     }
 
@@ -568,6 +591,11 @@ impl AgentAdapter for FakeAdapter {
             .ok_or_else(|| AgentError::Invalid("no run".to_owned()))?;
         let job = run.job().to_owned();
         self.starts.lock().unwrap().push(job.clone());
+        self.sandboxes.lock().unwrap().push((
+            req.extra_egress.clone(),
+            req.extra_expose.clone(),
+            req.extra_env.clone(),
+        ));
         let script = self
             .scripts
             .lock()
@@ -790,6 +818,8 @@ pub struct Host {
     pub workshop: Arc<FakeWorkshop>,
     pub adapter: Arc<FakeAdapter>,
     pub forge: Arc<FakeForge>,
+    /// The repository's sandbox settings, as the host configuration would give them.
+    pub sandbox: Mutex<RepoSandbox>,
 }
 
 impl Host {
@@ -807,6 +837,7 @@ impl Host {
             workshop,
             adapter,
             forge,
+            sandbox: Mutex::new(RepoSandbox::default()),
         }
     }
 
@@ -899,6 +930,7 @@ impl Host {
                 default_branch: "main".to_owned(),
                 pusher: Arc::new(GitPusher::new(&self.repos.clone, "origin").unwrap()),
                 forge: self.forge.clone(),
+                sandbox: self.sandbox.lock().unwrap().clone(),
             }],
             slots: vec![tools; slots as usize],
             identity: identity(),
