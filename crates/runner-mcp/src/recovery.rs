@@ -194,6 +194,8 @@ async fn resume(
         slot: record.slot,
         attempts: record.attempts,
         context: None,
+        context_error: None,
+        ticket_changed_at: None,
         lost: dispatcher.keeper().hold(record, agent_token, renew_now),
     };
     report.resumed.push((handle, phase));

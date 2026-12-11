@@ -47,10 +47,16 @@ pub struct Job {
     pub title: Option<String>,
     #[serde(default)]
     pub claim_expires_at: Option<String>,
+    /// When someone asked for the job to be cancelled (RUN-24: the slot stops before it
+    /// delivers and calls `cancel_job`).
     #[serde(default)]
     pub cancel_requested_at: Option<String>,
+    /// The issue changed after the claim: its context must be read again (RUN-24).
     #[serde(default)]
     pub ticket_stale: bool,
+    /// When the issue last changed after the claim, if it did.
+    #[serde(default)]
+    pub ticket_changed_at: Option<String>,
 }
 
 /// One job `claim_jobs` took: the job, the issue's context bundle, and the claim's token.
@@ -62,6 +68,7 @@ pub struct ClaimedJob {
     /// The issue's context bundle (untrusted text inside is data, not instructions).
     #[serde(default)]
     pub context: Option<Value>,
+    /// Why Tower could not build `context`, when it could not (Tower's words).
     #[serde(default)]
     pub context_error: Option<String>,
     #[serde(default)]
@@ -427,6 +434,22 @@ impl TowerApi {
         Ok(out.job)
     }
 
+    /// `cancel_job` for a claim this runner holds, after a cancel was requested (RUN-24). `note`
+    /// is the runner's own text. The answer is not read beyond success.
+    pub async fn cancel_job(&self, claim: &ClaimRef, note: &str) -> Result<(), McpError> {
+        let mut args = claim_args(claim);
+        args["note"] = json!(note);
+        self.client.call_tool("cancel_job", args).await.map(drop)
+    }
+
+    /// Tracker's `get_issue_context` for issue `key`: the same bundle `claim_jobs` returns as a
+    /// claim's `context` (untrusted text inside).
+    pub async fn get_issue_context(&self, key: &str) -> Result<Value, McpError> {
+        self.client
+            .call_tool("get_issue_context", json!({ "key": key }))
+            .await
+    }
+
     /// `get_job`.
     pub async fn get_job(&self, job: &str) -> Result<Job, McpError> {
         let out: JobOut = self.call("get_job", json!({ "job": job })).await?;
@@ -756,5 +779,29 @@ mod tests {
             claimed.claim_token.as_ref().map(Secret::expose),
             Some("sav_clm_abcdefghijklmnop")
         );
+    }
+
+    /// RUN-24: the fields the slot reads before it delivers, and a context Tower could not
+    /// build.
+    #[test]
+    fn a_job_carries_its_cancel_request_and_ticket_change() {
+        let claimed: ClaimedJob = serde_json::from_value(json!({
+            "id": "job-9", "attempts": 1, "status": "in-progress",
+            "cancelRequestedAt": "2026-12-11T12:00:00Z", "ticketStale": true,
+            "ticketChangedAt": "2026-12-11T11:00:00Z",
+            "context": null, "contextError": "issue not found"
+        }))
+        .expect("decodes");
+        assert_eq!(
+            claimed.job.cancel_requested_at.as_deref(),
+            Some("2026-12-11T12:00:00Z")
+        );
+        assert!(claimed.job.ticket_stale);
+        assert_eq!(
+            claimed.job.ticket_changed_at.as_deref(),
+            Some("2026-12-11T11:00:00Z")
+        );
+        assert_eq!(claimed.context, None);
+        assert_eq!(claimed.context_error.as_deref(), Some("issue not found"));
     }
 }
