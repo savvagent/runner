@@ -6,7 +6,7 @@
 //! egress = ["index.crates.io", "static.crates.io"]
 //! expose = ["/home/runner/.rustup", "/home/runner/.cargo/bin"]
 //! path = ["/home/runner/.cargo/bin"]
-//! env = { RUSTUP_HOME = "/home/runner/.rustup", CARGO_HOME = "{job_home}/cargo" }
+//! env = { RUSTUP_HOME = "/home/runner/.rustup", CARGO_HOME = "{job_cache}/cargo" }
 //! ```
 //!
 //! This table, in the operator's file, is the only place these are granted. The repository's
@@ -41,8 +41,8 @@ pub const MAX_PATH: usize = 8;
 pub const MAX_ENV: usize = 16;
 /// The longest variable value, in bytes.
 const MAX_VALUE_BYTES: usize = 1024;
-/// The placeholder for the job's home in a variable's value.
-pub const JOB_HOME: &str = "{job_home}";
+/// The placeholder for the job's cache directory in a variable's value.
+pub const JOB_CACHE: &str = "{job_cache}";
 
 /// Names the sandbox, the runner or the agent own, or that would steer a tool's credentials.
 const FORBIDDEN_NAMES: &[&str] = &[
@@ -58,6 +58,13 @@ const FORBIDDEN_NAMES: &[&str] = &[
     "ALL_PROXY",
     "NO_PROXY",
     "DBUS_SESSION_BUS_ADDRESS",
+    // Code or certificates every shell or interpreter would load, including the agent's own.
+    "BASH_ENV",
+    "ENV",
+    "GCONV_PATH",
+    "JAVA_TOOL_OPTIONS",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
 ];
 const FORBIDDEN_PREFIXES: &[&str] = &[
     "LD_",
@@ -70,13 +77,20 @@ const FORBIDDEN_PREFIXES: &[&str] = &[
     "GIT_",
     "SSH_",
     "XDG_",
+    "NODE_",
+    "PYTHON",
+    "PERL5",
+    "RUBY",
 ];
 
 /// Entries directly inside an exposed directory that mark it as holding credentials (cargo's
-/// registry token, netrc, git and package-manager credentials, gh's hosts file).
+/// registry token, which its `config.toml` may hold too, netrc, git and package-manager
+/// credentials, gh's hosts file).
 const CREDENTIAL_FILES: &[&str] = &[
     "credentials",
     "credentials.toml",
+    "config",
+    "config.toml",
     ".credentials.toml",
     ".netrc",
     ".git-credentials",
@@ -94,6 +108,17 @@ const PROTECTED_IN_HOME: &[&str] = &[
     ".local/state",
     ".cargo/credentials",
     ".cargo/credentials.toml",
+    ".cargo/config",
+    ".cargo/config.toml",
+    ".claude",
+    ".claude.json",
+    ".fly",
+    ".vault-token",
+    ".terraform.d",
+    ".azure",
+    ".mozilla",
+    ".bash_history",
+    ".zsh_history",
     ".aws",
     ".docker",
     ".kube",
@@ -191,7 +216,7 @@ pub(crate) fn parse(key: &str, raw: RawSandbox) -> Result<RepoSandbox, String> {
 fn value_rule() -> String {
     format!(
         "must be at most {MAX_VALUE_BYTES} bytes with no control characters, and either plain \
-         text without `{JOB_HOME}`, or `{JOB_HOME}` alone or followed by `/` and a relative path with no `.` or `..`"
+         text without `{JOB_CACHE}` or a `user@` in a URL, or `{JOB_CACHE}` alone or followed by `/` and a relative path with no `.` or `..`"
     )
 }
 
@@ -274,44 +299,60 @@ fn name_refused(name: &str) -> Option<&'static str> {
 }
 
 fn env_value(value: &str) -> Option<EnvValue> {
-    if value.len() > MAX_VALUE_BYTES || value.chars().any(char::is_control) {
+    if value.len() > MAX_VALUE_BYTES
+        || value.chars().any(char::is_control)
+        || has_url_credentials(value)
+    {
         return None;
     }
-    let Some(rest) = value.strip_prefix(JOB_HOME) else {
-        return (!value.contains(JOB_HOME)).then(|| EnvValue::Literal(value.to_owned()));
+    let Some(rest) = value.strip_prefix(JOB_CACHE) else {
+        return (!value.contains(JOB_CACHE)).then(|| EnvValue::Literal(value.to_owned()));
     };
     if rest.is_empty() {
-        return Some(EnvValue::InJobHome(PathBuf::new()));
+        return Some(EnvValue::InJobCache(PathBuf::new()));
     }
     let relative = Path::new(rest.strip_prefix('/')?);
-    let plain = !rest.contains(JOB_HOME)
+    let plain = !rest.contains(JOB_CACHE)
         && relative.components().next().is_some()
         && relative
             .components()
             .all(|c| matches!(c, Component::Normal(_)))
         && relative.iter().collect::<PathBuf>().as_os_str() == relative.as_os_str();
-    plain.then(|| EnvValue::InJobHome(relative.to_path_buf()))
+    plain.then(|| EnvValue::InJobCache(relative.to_path_buf()))
+}
+
+/// Whether `value` holds a URL with a user (and so maybe a password or token) before its host:
+/// `scheme://user:secret@host`.
+fn has_url_credentials(value: &str) -> bool {
+    value.match_indices("://").any(|(at, _)| {
+        let rest = &value[at + 3..];
+        let authority = rest
+            .split(['/', '?', '#', ' ', ';', ','])
+            .next()
+            .unwrap_or("");
+        authority.contains('@')
+    })
 }
 
 /// Where the runner keeps what no sandbox may see, for [`check_exposures`].
 #[derive(Debug, Clone, Default)]
 pub struct Protected {
-    /// The runner's home: no exposure may contain it.
-    pub home: Option<PathBuf>,
+    /// The runner's homes (every one the sandbox hides): no exposure may contain one.
+    pub homes: Vec<PathBuf>,
     /// No exposure may contain one of these or sit inside one.
     pub paths: Vec<PathBuf>,
 }
 
 impl Protected {
-    /// The fixed set under `home` (`~/.ssh`, `~/.config`, `~/.cargo/credentials.toml`, ...),
-    /// plus `paths`: the runner's own state, run store, runtime and config directories and the
-    /// repositories' clones, which the caller knows.
-    pub fn new(home: Option<PathBuf>, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+    /// The fixed set under each of `homes` (`~/.ssh`, `~/.config`, `~/.cargo/config.toml`,
+    /// ...), plus `paths`: the runner's own state, run store, runtime and config directories and
+    /// the repositories' clones, which the caller knows.
+    pub fn new(homes: Vec<PathBuf>, paths: impl IntoIterator<Item = PathBuf>) -> Self {
         let mut all: Vec<PathBuf> = paths.into_iter().collect();
-        if let Some(home) = &home {
+        for home in &homes {
             all.extend(PROTECTED_IN_HOME.iter().map(|rel| home.join(rel)));
         }
-        Self { home, paths: all }
+        Self { homes, paths: all }
     }
 }
 
@@ -347,12 +388,13 @@ pub fn check_exposures(
     }
     // Without a home, the credential directories under it can't be protected: refuse rather
     // than check less.
-    let Some(home) = protected.home.as_deref().map(resolved) else {
+    if protected.homes.is_empty() {
         return Err(format!(
-            "{key}.expose: HOME must be set to an absolute path to expose directories"
+            "{key}.expose: the runner's home must be known (from /etc/passwd or an absolute \
+             HOME) to expose directories"
         ));
-    };
-    let home = Some(home);
+    }
+    let homes: Vec<PathBuf> = protected.homes.iter().map(|h| resolved(h)).collect();
     let paths: Vec<PathBuf> = protected.paths.iter().map(|p| resolved(p)).collect();
     for (i, dir) in sandbox.expose.iter().enumerate() {
         let at = format!("{key}.expose[{i}]");
@@ -363,9 +405,7 @@ pub fn check_exposures(
                 "{at}: must be a directory named by its canonical path, with no symlink in it"
             ));
         }
-        if let Some(home) = &home
-            && home.starts_with(dir)
-        {
+        if homes.iter().any(|home| home.starts_with(dir)) {
             return Err(format!("{at}: contains the runner's home"));
         }
         if let Some(hit) = paths
@@ -406,7 +446,7 @@ mod tests {
 egress = ["index.crates.io", "static.crates.io", "*.example.com:8443"]
 expose = ["/home/r/.rustup", "/home/r/.cargo/bin"]
 path = ["/home/r/.cargo/bin"]
-env = { RUSTUP_HOME = "/home/r/.rustup", CARGO_HOME = "{job_home}/cargo", JOB = "{job_home}" }
+env = { RUSTUP_HOME = "/home/r/.rustup", CARGO_HOME = "{job_cache}/cargo", JOB = "{job_cache}" }
 "#;
 
     #[test]
@@ -417,12 +457,12 @@ env = { RUSTUP_HOME = "/home/r/.rustup", CARGO_HOME = "{job_home}/cargo", JOB = 
         assert_eq!(sandbox.path, [PathBuf::from("/home/r/.cargo/bin")]);
         assert!(sandbox.env.contains(&(
             "CARGO_HOME".to_owned(),
-            EnvValue::InJobHome(PathBuf::from("cargo"))
+            EnvValue::InJobCache(PathBuf::from("cargo"))
         )));
         assert!(
             sandbox
                 .env
-                .contains(&("JOB".to_owned(), EnvValue::InJobHome(PathBuf::new())))
+                .contains(&("JOB".to_owned(), EnvValue::InJobCache(PathBuf::new())))
         );
         assert!(sandbox.env.contains(&(
             "RUSTUP_HOME".to_owned(),
@@ -527,6 +567,15 @@ env = { RUSTUP_HOME = "/home/r/.rustup", CARGO_HOME = "{job_home}/cargo", JOB = 
             "GIT_SSH_COMMAND",
             "SSH_AUTH_SOCK",
             "XDG_RUNTIME_DIR",
+            "NODE_OPTIONS",
+            "PYTHONPATH",
+            "PERL5OPT",
+            "RUBYOPT",
+            "JAVA_TOOL_OPTIONS",
+            "BASH_ENV",
+            "ENV",
+            "GCONV_PATH",
+            "SSL_CERT_FILE",
             "NPM_TOKEN",
             "CARGO_REGISTRY_TOKEN",
             "AWS_SECRET_ACCESS_KEY",
@@ -552,16 +601,18 @@ env = { RUSTUP_HOME = "/home/r/.rustup", CARGO_HOME = "{job_home}/cargo", JOB = 
     }
 
     #[test]
-    fn values_are_plain_or_a_path_in_the_job_home() {
+    fn values_are_plain_or_a_path_in_the_job_cache() {
         for bad in [
-            "{job_home}/../escape",
-            "{job_home}/./x",
-            "{job_home}//x",
-            "{job_home}x",
-            "{job_home}/",
-            "{job_home}/a/",
-            "/abs/{job_home}",
-            "{job_home}/{job_home}",
+            "{job_cache}/../escape",
+            "{job_cache}/./x",
+            "{job_cache}//x",
+            "{job_cache}x",
+            "{job_cache}/",
+            "{job_cache}/a/",
+            "/abs/{job_cache}",
+            "{job_cache}/{job_cache}",
+            "https://user:token@registry.example.com/simple",
+            "sparse+https://u@example.com/index/",
             "a\nb",
         ] {
             let err = refusal(&format!("env = {{ CARGO_HOME = {bad:?} }}"));
@@ -580,8 +631,8 @@ env = { RUSTUP_HOME = "/home/r/.rustup", CARGO_HOME = "{job_home}/cargo", JOB = 
             "other braces are plain text"
         );
         assert_eq!(
-            env_value("{job_home}/a/b"),
-            Some(EnvValue::InJobHome(PathBuf::from("a/b")))
+            env_value("{job_cache}/a/b"),
+            Some(EnvValue::InJobCache(PathBuf::from("a/b")))
         );
     }
 
@@ -618,13 +669,15 @@ env = { RUSTUP_HOME = "/home/r/.rustup", CARGO_HOME = "{job_home}/cargo", JOB = 
             ".local/share/savvagent-runner/runs",
             "clones/runner",
             "tools/with-netrc",
+            "tools/with-config",
         ] {
             std::fs::create_dir_all(home.join(dir)).expect("dir");
         }
         std::fs::write(home.join(".cargo/credentials.toml"), "token = \"x\"").expect("creds");
         std::fs::write(home.join("tools/with-netrc/.netrc"), "machine x").expect("netrc");
+        std::fs::write(home.join("tools/with-config/config.toml"), "").expect("config");
         let protected = Protected::new(
-            Some(home.clone()),
+            vec![home.clone()],
             [
                 home.join(".local/state/savvagent-runner"),
                 home.join(".local/share/savvagent-runner/runs"),
@@ -666,6 +719,7 @@ env = { RUSTUP_HOME = "/home/r/.rustup", CARGO_HOME = "{job_home}/cargo", JOB = 
             (h.home.join("clones"), "overlaps"),
             (h.home.join("clones/runner"), "overlaps"),
             (h.home.join(".cargo"), "overlaps"),
+            (h.home.join("tools/with-config"), "holds `config.toml`"),
             (h.home.join("tools/with-netrc"), "holds `.netrc`"),
             (h.home.join("absent"), "cannot be resolved"),
         ] {
@@ -675,23 +729,46 @@ env = { RUSTUP_HOME = "/home/r/.rustup", CARGO_HOME = "{job_home}/cargo", JOB = 
         }
     }
 
+    /// The passwd home and `$HOME` may differ; the sandbox hides both, so neither may be exposed
+    /// back, and `~/.cargo` is refused before a token is ever written into it.
+    #[test]
+    fn every_home_is_protected_and_cargos_config_counts_before_it_exists() {
+        let h = home();
+        let passwd_home = h.home.parent().expect("parent").join("passwd-home");
+        std::fs::create_dir_all(passwd_home.join(".cargo/bin")).expect("cargo");
+        std::fs::create_dir_all(passwd_home.join(".config")).expect("config");
+        let protected = Protected::new(vec![h.home.clone(), passwd_home.clone()], []);
+        for (dir, why) in [
+            (passwd_home.clone(), "contains the runner's home"),
+            (passwd_home.join(".config"), "overlaps"),
+            (passwd_home.join(".cargo"), "overlaps"),
+        ] {
+            let err = check_exposures("r", &sandbox_exposing(&[&dir]), &protected)
+                .expect_err(&dir.display().to_string());
+            assert!(err.contains(why), "{}: {err}", dir.display());
+        }
+        check_exposures(
+            "r",
+            &sandbox_exposing(&[&passwd_home.join(".cargo/bin")]),
+            &protected,
+        )
+        .expect("the binaries alone");
+    }
+
     #[test]
     fn exposing_needs_a_home_and_protected_paths_resolve_through_symlinked_parents() {
         let h = home();
         let rustup = h.home.join(".rustup");
-        let no_home = Protected {
-            home: None,
-            paths: Vec::new(),
-        };
+        let no_home = Protected::default();
         let err =
             check_exposures("r", &sandbox_exposing(&[&rustup]), &no_home).expect_err("no home");
-        assert!(err.contains("HOME must be set"), "{err}");
+        assert!(err.contains("home must be known"), "{err}");
         check_exposures("r", &RepoSandbox::default(), &no_home).expect("nothing exposed");
 
         // A state directory not made yet, under a symlink to the exposed tree.
         let link = h.home.join("state-link");
         std::os::unix::fs::symlink(&rustup, &link).expect("symlink");
-        let protected = Protected::new(Some(h.home.clone()), [link.join("not-yet/state")]);
+        let protected = Protected::new(vec![h.home.clone()], [link.join("not-yet/state")]);
         let err = check_exposures("r", &sandbox_exposing(&[&rustup]), &protected)
             .expect_err("overlap through the link");
         assert!(err.contains("overlaps"), "{err}");

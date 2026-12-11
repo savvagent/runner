@@ -12,19 +12,21 @@ use std::path::{Path, PathBuf};
 use savvagent_runner_prepare::SandboxCommand;
 use savvagent_sandbox::{DEFAULT_PATH, EgressAllowlist, EnvPolicy};
 
-/// A variable's value: fixed, or a path inside the job's home.
+/// A variable's value: fixed, or a path inside the job's cache directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnvValue {
     /// The value as written.
     Literal(String),
-    /// `<job home>/<relative>` (the job home itself when `relative` is empty): the job's private
-    /// directory, owned by the slot, made before the job's first command and removed with the
-    /// job. A tool's cache (`CARGO_HOME`) goes here.
-    InJobHome(PathBuf),
+    /// `<job cache>/<relative>` (the directory itself when `relative` is empty): the job's
+    /// private cache directory, owned by the slot, made before the job's first command and
+    /// removed with the job. A tool's cache (`CARGO_HOME`) goes here. It is not the agent's home.
+    InJobCache(PathBuf),
 }
 
 /// One repository's sandbox settings. The default gives nothing: no egress, nothing exposed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// Its `Debug` output names the variables but leaves out their values.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct RepoSandbox {
     /// Egress rules, in [`EgressAllowlist`] syntax.
     pub egress: Vec<String>,
@@ -36,10 +38,22 @@ pub struct RepoSandbox {
     pub env: Vec<(String, EnvValue)>,
 }
 
+impl std::fmt::Debug for RepoSandbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self.env.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("RepoSandbox")
+            .field("egress", &self.egress)
+            .field("expose", &self.expose)
+            .field("path", &self.path)
+            .field("env", &names)
+            .finish()
+    }
+}
+
 impl RepoSandbox {
-    /// The variables for a job whose home is `job_home`: `PATH` first when there are entries
+    /// The variables for a job whose cache directory is `job_cache`: `PATH` first when there are entries
     /// (them, then [`DEFAULT_PATH`]), then [`RepoSandbox::env`] in order.
-    pub fn env(&self, job_home: &Path) -> Vec<(String, OsString)> {
+    pub fn env(&self, job_cache: &Path) -> Vec<(String, OsString)> {
         let mut vars = Vec::with_capacity(self.env.len() + 1);
         if !self.path.is_empty() {
             let mut path = OsString::new();
@@ -53,10 +67,10 @@ impl RepoSandbox {
         for (name, value) in &self.env {
             let value = match value {
                 EnvValue::Literal(text) => OsString::from(text),
-                EnvValue::InJobHome(relative) if relative.as_os_str().is_empty() => {
-                    job_home.as_os_str().to_owned()
+                EnvValue::InJobCache(relative) if relative.as_os_str().is_empty() => {
+                    job_cache.as_os_str().to_owned()
                 }
-                EnvValue::InJobHome(relative) => job_home.join(relative).into_os_string(),
+                EnvValue::InJobCache(relative) => job_cache.join(relative).into_os_string(),
             };
             vars.push((name.clone(), value));
         }
@@ -70,10 +84,10 @@ impl RepoSandbox {
             .try_fold(EgressAllowlist::new(), |list, rule| list.allow(rule))
     }
 
-    /// What every repository command of a job whose home is `job_home` runs with.
-    pub fn command(&self, job_home: &Path) -> savvagent_sandbox::Result<SandboxCommand> {
+    /// What every repository command of a job whose cache directory is `job_cache` runs with.
+    pub fn command(&self, job_cache: &Path) -> savvagent_sandbox::Result<SandboxCommand> {
         let env = self
-            .env(job_home)
+            .env(job_cache)
             .into_iter()
             .fold(EnvPolicy::new(), |policy, (name, value)| {
                 policy.set(name, value)
@@ -101,14 +115,26 @@ mod tests {
                     "RUSTUP_HOME".into(),
                     EnvValue::Literal("/home/r/.rustup".into()),
                 ),
-                ("CARGO_HOME".into(), EnvValue::InJobHome("cargo".into())),
-                ("JOB_HOME".into(), EnvValue::InJobHome(PathBuf::new())),
+                ("CARGO_HOME".into(), EnvValue::InJobCache("cargo".into())),
+                ("JOB_CACHE".into(), EnvValue::InJobCache(PathBuf::new())),
             ],
         }
     }
 
     #[test]
-    fn the_env_puts_path_first_and_resolves_the_job_home() {
+    fn debug_names_the_variables_but_not_their_values() {
+        let mut sandbox = rust();
+        sandbox.env.push((
+            "RUSTFLAGS".into(),
+            EnvValue::Literal("-Cdebuginfo=0".into()),
+        ));
+        let shown = format!("{sandbox:?}");
+        assert!(shown.contains("RUSTFLAGS"), "{shown}");
+        assert!(!shown.contains("debuginfo"), "{shown}");
+    }
+
+    #[test]
+    fn the_env_puts_path_first_and_resolves_the_job_cache() {
         let vars = rust().env(Path::new("/slots/1/job-7"));
         let vars: Vec<(String, String)> = vars
             .into_iter()
@@ -120,7 +146,7 @@ mod tests {
                 ("PATH".into(), format!("/home/r/.cargo/bin:{DEFAULT_PATH}")),
                 ("RUSTUP_HOME".into(), "/home/r/.rustup".into()),
                 ("CARGO_HOME".into(), "/slots/1/job-7/cargo".into()),
-                ("JOB_HOME".into(), "/slots/1/job-7".into()),
+                ("JOB_CACHE".into(), "/slots/1/job-7".into()),
             ]
         );
     }

@@ -1069,4 +1069,9 @@ fn a_read_only_exposure_through_a_symlink_is_refused() {
     let req = ExecRequest::new("true", &f.workspace, Duration::from_secs(5))
         .expose_read_only("relative/tool");
     assert!(f.exec.run(&req).is_err());
+    // A directory holding a hidden one (here `/run`) would undo the hiding.
+    let req = ExecRequest::new("true", &f.workspace, Duration::from_secs(5)).expose_read_only("/");
+    assert!(
+        matches!(f.exec.run(&req), Err(savvagent_sandbox::Error::Invalid(m)) if m.contains("hidden")),
+    );
 }

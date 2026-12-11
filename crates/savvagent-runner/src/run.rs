@@ -256,15 +256,17 @@ fn build_repo(
     })
 }
 
-/// What no repository may expose to its sandbox: the runner's home (as a whole), its state,
-/// runtime and config directories, the run store, every clone, and the XDG config, data and
-/// state homes when set (with the fixed credential locations under the home that
-/// [`Protected::new`] adds). `var` reads the environment.
+/// What no repository may expose to its sandbox: the runner's `homes` (each as a whole: the
+/// ones the sandbox hides, [`savvagent_sandbox::runner_homes`]), `/run` (hidden too: it holds
+/// the host's sockets), its state, runtime and config directories, the run store, every clone,
+/// and the XDG config, data and state homes when set (with the fixed credential locations
+/// under each home that [`Protected::new`] adds). `var` reads the environment.
 pub fn protected(
     config: &HostConfig,
     config_path: &Path,
     store_root: &Path,
     layout: &Layout,
+    homes: Vec<PathBuf>,
     var: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Protected {
     let absolute = |name: &str| var(name).map(PathBuf::from).filter(|p| p.is_absolute());
@@ -272,6 +274,7 @@ pub fn protected(
         layout.state().to_path_buf(),
         layout.runtime().to_path_buf(),
         store_root.to_path_buf(),
+        PathBuf::from("/run"),
     ];
     paths.extend(layout.runtime().parent().map(Path::to_path_buf));
     paths.extend(config_path.parent().map(Path::to_path_buf));
@@ -286,7 +289,7 @@ pub fn protected(
         .iter()
         .filter_map(|name| absolute(name)),
     );
-    Protected::new(absolute("HOME"), paths)
+    Protected::new(homes, paths)
 }
 
 /// The sandbox and agent of slot `n` (1-based).
@@ -371,7 +374,8 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>) -> Result<(), Run
     let config = HostConfig::load(&path).map_err(|e| RunError(e.to_string()))?;
 
     let layout = Layout::from_env()?;
-    let protected = protected(&config, &path, store.root(), &layout, |name| {
+    let homes = savvagent_sandbox::runner_homes();
+    let protected = protected(&config, &path, store.root(), &layout, homes, |name| {
         std::env::var_os(name)
     });
     config
@@ -587,7 +591,7 @@ mod tests {
              helper = \"/bin/true\"\n[commit]\nname = \"n\"\nemail = \"e@example.com\"\n\
              [[repos]]\nslug = \"runner\"\ngithub = \"savvagent/runner\"\nclone = {clone:?}\n\
              [repos.sandbox]\negress = [\"index.crates.io\"]\nexpose = [{rustup:?}, {cargo_bin:?}]\n\
-             path = [{cargo_bin:?}]\nenv = {{ CARGO_HOME = \"{{job_home}}/cargo\" }}\n",
+             path = [{cargo_bin:?}]\nenv = {{ CARGO_HOME = \"{{job_cache}}/cargo\" }}\n",
             clone = clone.display().to_string(),
             rustup = rustup.display().to_string(),
             cargo_bin = cargo_bin.display().to_string(),
@@ -600,13 +604,15 @@ mod tests {
         );
         let config_path = home.join(".config/savvagent-runner/config.toml");
         let env = |name: &str| match name {
-            "HOME" => Some(home.clone().into_os_string()),
             "XDG_DATA_HOME" => Some(root.join("data").into_os_string()),
             "XDG_CONFIG_HOME" => Some("relative".into()),
             _ => None,
         };
-        let protected = protected(&config, &config_path, store.root(), &layout, env);
-        assert_eq!(protected.home.as_deref(), Some(home.as_path()));
+        // `$HOME` and the passwd home may differ: both are hidden, so both are protected.
+        let other_home = root.join("srv-home");
+        let homes = vec![home.clone(), other_home.clone()];
+        let protected = protected(&config, &config_path, store.root(), &layout, homes, env);
+        assert_eq!(protected.homes, [home.clone(), other_home.clone()]);
         for path in [
             layout.state().to_path_buf(),
             layout.runtime().to_path_buf(),
@@ -616,6 +622,8 @@ mod tests {
             clone.clone(),
             root.join("data"),
             home.join(".ssh"),
+            other_home.join(".ssh"),
+            PathBuf::from("/run"),
         ] {
             assert!(protected.paths.contains(&path), "{}", path.display());
         }

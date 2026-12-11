@@ -253,15 +253,26 @@ fn open_no_symlinks(path: &Path) -> Result<OwnedFd, String> {
 }
 
 /// Remounts the bind mount at `path` read-only, nosuid and nodev. The flags the mount already has
-/// are kept (the kernel refuses to clear a flag locked by the mount's original namespace, and
-/// keeps its atime setting when none is given).
+/// are kept: in the sandbox's user namespace the kernel refuses to clear `noexec` or to change
+/// the atime setting of a mount locked by the host's namespace, and a remount that names no
+/// atime flag means `relatime`, so a `noatime` or `strictatime` mount must be named as such.
 fn remount_read_only(path: &Path) -> Result<(), String> {
+    use rustix::fs::StatVfsMountFlags as Has;
     let current = rustix::fs::statvfs(path)
         .map_err(os_err(format_args!("statvfs {}", path.display())))?
         .f_flag;
     let mut flags = MountFlags::BIND | MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV;
-    if current.contains(rustix::fs::StatVfsMountFlags::NOEXEC) {
-        flags |= MountFlags::NOEXEC;
+    for (has, keep) in [
+        (Has::NOEXEC, MountFlags::NOEXEC),
+        (Has::NOATIME, MountFlags::NOATIME),
+        (Has::NODIRATIME, MountFlags::NODIRATIME),
+    ] {
+        if current.contains(has) {
+            flags |= keep;
+        }
+    }
+    if !current.intersects(Has::NOATIME | Has::RELATIME) {
+        flags |= MountFlags::STRICTATIME;
     }
     rustix::mount::mount_remount(path, flags, c"")
         .map_err(os_err(format_args!("remount {} read-only", path.display())))

@@ -24,7 +24,7 @@
 //! egress = ["index.crates.io", "static.crates.io"]
 //! expose = ["/home/runner/.rustup", "/home/runner/.cargo/bin"]
 //! path = ["/home/runner/.cargo/bin"]
-//! env = { RUSTUP_HOME = "/home/runner/.rustup", CARGO_HOME = "{job_home}/cargo" }
+//! env = { RUSTUP_HOME = "/home/runner/.rustup", CARGO_HOME = "{job_cache}/cargo" }
 //! ```
 //!
 //! A repository's `[repos.sandbox]` table ([`sandbox`]) is the only grant of egress and exposed

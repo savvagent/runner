@@ -183,7 +183,7 @@ from a `[repos.sandbox]` table under its `[[repos]]` entry in the host configura
 | `egress` | Hosts its commands and agent may reach through the egress proxy: `host`, `host:port`, `*.domain` or `*.domain:port` (port 443 by default). DNS names with at least two labels only: no IP address, no `localhost`, no `*.io`. At most 32. |
 | `expose` | Directories mounted read-only (and nosuid, nodev, without the mounts nested inside them) at the same path. Absolute, normalized, at most 16. |
 | `path` | Directories put in front of the default `PATH` (`/usr/local/bin:/usr/bin:/bin`); each inside an `expose` entry. At most 8. |
-| `env` | Variables set for every command and the agent. A value is plain text, or `{job_home}` / `{job_home}/<relative path>`: the job's own home (owned by the slot, made before the bootstrap and removed with the job), for a tool's writable cache. Names the sandbox, the runner or the agent set (`PATH`, `HOME`, the proxy variables, `LD_*`, `SAVVAGENT_*`, `ANTHROPIC_*`, `CLAUDE_*`, `GH_*`, `GITHUB_*`, `GIT_*`, `SSH_*`, `XDG_*`, ...) and anything that looks like a credential are refused. At most 16. |
+| `env` | Variables set for every command and the agent. A value is plain text, or `{job_cache}` / `{job_cache}/<relative path>`: the job's own cache directory (owned by the slot, made before the bootstrap, separate from the agent's home, and removed with the job), for a tool's writable cache. Names the sandbox, the runner or the agent set (`PATH`, `HOME`, the proxy variables, `LD_*`, `SAVVAGENT_*`, `ANTHROPIC_*`, `CLAUDE_*`, `GH_*`, `GITHUB_*`, `GIT_*`, `SSH_*`, `XDG_*`, ...), names that make every shell or interpreter load code or certificates (`NODE_*`, `PYTHON*`, `PERL5*`, `RUBY*`, `JAVA_TOOL_OPTIONS`, `BASH_ENV`, `ENV`, `GCONV_PATH`, `SSL_CERT_FILE`, `SSL_CERT_DIR`), names that look like a credential, and a URL with a `user@` in it are refused. At most 16. |
 
 This table is the only grant. The repository's `runner.toml` has no key for any of it: an agent's
 branch can edit that file, and a merged change to it would apply to every later job, so nothing a
@@ -192,20 +192,28 @@ repository writes can widen its own egress or reach into the runner's home.
 When it starts, the runner checks every exposed directory and refuses to run if one:
 
 - is not a directory named by its canonical path (no symlink anywhere in it), or does not exist;
-- contains the runner's home, or overlaps (contains, or sits inside) the runner's state, runtime
+- contains one of the runner's homes (the one in `/etc/passwd` and `$HOME` when it differs: the
+  sandbox hides both), or overlaps (contains, or sits inside) `/run`, the runner's state, runtime
   and configuration directories, the run store, a repository clone, the XDG config, data, state
-  and runtime directories, or `~/.ssh`, `~/.gnupg`, `~/.config` (gh's token), `~/.local/share`
-  (the keyring), `~/.local/state`, `~/.cargo/credentials.toml`, `~/.aws`, `~/.docker`, `~/.kube`,
-  `~/.password-store`, `~/.pki`, `~/.netrc`, `~/.git-credentials`, `~/.npmrc` or `~/.pypirc`;
-- holds a credentials file at its top (`credentials`, `credentials.toml`, `.netrc`,
-  `.git-credentials`, `.npmrc`, `.pypirc`, `hosts.yml`); only the top is looked at, so expose
-  the narrowest directory that works.
+  and runtime directories, or, under each home, `~/.ssh`, `~/.gnupg`, `~/.config` (gh's token),
+  `~/.local/share` (the keyring), `~/.local/state`, `~/.cargo/credentials.toml`,
+  `~/.cargo/config.toml` (which may hold a registry token), `~/.claude`, `~/.claude.json`,
+  `~/.fly`, `~/.vault-token`, `~/.terraform.d`, `~/.azure`, `~/.mozilla`, the shell histories,
+  `~/.aws`, `~/.docker`, `~/.kube`, `~/.password-store`, `~/.pki`, `~/.netrc`,
+  `~/.git-credentials`, `~/.npmrc` or `~/.pypirc` (whether or not they exist yet);
+- holds a credentials file at its top (`credentials`, `credentials.toml`, `config`,
+  `config.toml`, `.netrc`, `.git-credentials`, `.npmrc`, `.pypirc`, `hosts.yml`); only the top is
+  looked at, so expose the narrowest directory that works.
 
-An exposure needs `HOME` to be an absolute path, so the locations under it can be checked. A
+The list under the home is not exhaustive: expose toolchain directories only, never a source
+tree or a directory other programs keep their state in. An exposure needs the runner's home to
+be known (from `/etc/passwd` or an absolute `HOME`), so the locations under it can be checked. A
 filesystem mounted inside an exposed directory is not carried along: it shows as an empty
-directory, so expose it as an entry of its own.
+directory, so expose it as an entry of its own. The sandbox itself also refuses, on every
+command, a read-only exposure that contains a directory it hides.
 
-So `~/.cargo` itself can never be exposed (it holds the crates.io token); expose `~/.cargo/bin`.
+So `~/.cargo` itself can never be exposed (it holds the crates.io token, now or later); expose
+`~/.cargo/bin`.
 The sandbox helper opens every exposed path with symlinks refused when it mounts it, so a path
 changed after the check fails the command rather than mounting something else.
 
@@ -215,7 +223,7 @@ What a Rust repository needs:
   it lists): `~/.rustup` is read-only in the sandbox, so rustup cannot install anything there;
 - `~/.rustup` and `~/.cargo/bin` exposed, `~/.cargo/bin` on `path`, and `RUSTUP_HOME` pointing
   at `~/.rustup` (inside the sandbox `HOME` is the slot's home, not the runner's);
-- `CARGO_HOME = "{job_home}/cargo"`: cargo's registry cache, written by the slot, one per job
+- `CARGO_HOME = "{job_cache}/cargo"`: cargo's registry cache, written by the slot, one per job
   (each job downloads its crates again);
 - egress to `index.crates.io` and `static.crates.io` (the sparse index and the crate downloads);
 - any tool the gates run (`cargo-nextest`, say) installed in `~/.cargo/bin`.
@@ -240,7 +248,7 @@ clone = "/srv/savvagent-runner/clones/runner"
 egress = ["index.crates.io", "static.crates.io"]
 expose = ["/home/runner/.rustup", "/home/runner/.cargo/bin"]
 path = ["/home/runner/.cargo/bin"]
-env = { RUSTUP_HOME = "/home/runner/.rustup", CARGO_HOME = "{job_home}/cargo" }
+env = { RUSTUP_HOME = "/home/runner/.rustup", CARGO_HOME = "{job_cache}/cargo" }
 ```
 
 ## Savvagent token and claims

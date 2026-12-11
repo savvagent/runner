@@ -57,12 +57,8 @@ pub struct SandboxConfig {
 impl SandboxConfig {
     pub fn new(slot: SlotIds, slot_home: PathBuf, helper: PathBuf, runtime_dir: PathBuf) -> Self {
         let mut hide = vec![PathBuf::from("/run")];
-        // The passwd entry first: `$HOME` may be unset or point elsewhere, and a home left
-        // visible must not depend on the runner's environment.
-        let uid = rustix::process::getuid().as_raw();
-        let homes = [passwd_home(uid), process_env("HOME").map(PathBuf::from)];
-        for home in homes.into_iter().flatten() {
-            if home.is_absolute() && home != Path::new("/") && !hide.contains(&home) {
+        for home in runner_homes() {
+            if !hide.contains(&home) {
                 hide.insert(0, home);
             }
         }
@@ -251,6 +247,24 @@ fn find_tool(name: &str) -> Result<PathBuf> {
                 "{name} is not installed in /usr/bin, /bin, /usr/sbin or /sbin"
             ))
         })
+}
+
+/// The runner's homes, which [`SandboxConfig::new`] hides: the one in `/etc/passwd` and `$HOME`
+/// when it differs, each absolute and not `/`. The passwd entry first: `$HOME` may be unset or
+/// point elsewhere, and a home left visible must not depend on the runner's environment. A
+/// check of what may be exposed must cover every one of them.
+pub fn runner_homes() -> Vec<PathBuf> {
+    let uid = rustix::process::getuid().as_raw();
+    let mut homes = Vec::new();
+    for home in [passwd_home(uid), process_env("HOME").map(PathBuf::from)]
+        .into_iter()
+        .flatten()
+    {
+        if home.is_absolute() && home != Path::new("/") && !homes.contains(&home) {
+            homes.push(home);
+        }
+    }
+    homes
 }
 
 /// An absolute path to a directory with no symlink anywhere in it. The helper checks again right
@@ -447,6 +461,18 @@ impl Executor {
         absolute_dir("cwd", &req.cwd)?;
         for dir in req.expose.iter().chain(&req.expose_read_only) {
             absolute_dir("exposed path", dir)?;
+        }
+        // Mounting it back would undo the hiding of everything under a hidden directory.
+        if let Some(dir) = req.expose_read_only.iter().find(|dir| {
+            self.config
+                .hide
+                .iter()
+                .any(|hidden| hidden.starts_with(dir))
+        }) {
+            return Err(Error::Invalid(format!(
+                "a read-only exposure must not contain a hidden directory: {}",
+                dir.display()
+            )));
         }
         absolute_dir("slot_home", &self.config.slot_home)?;
         if req.program.is_empty() {

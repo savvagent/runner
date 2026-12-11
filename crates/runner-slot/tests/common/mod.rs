@@ -192,7 +192,9 @@ pub struct FakeWorkshop {
     pub full_exits: Arc<Mutex<VecDeque<i32>>>,
     pub discarded: Mutex<Vec<String>>,
     pub homes_released: Mutex<Vec<PathBuf>>,
-    /// `sweep`, `agent_home:<job>` and `prepare`, in the order they happened.
+    /// The job caches released, apart from the homes.
+    pub caches_released: Mutex<Vec<PathBuf>>,
+    /// `sweep`, `job_cache:<job>`, `prepare` and `agent_home:<job>`, in the order they happened.
     pub events: Mutex<Vec<String>>,
     /// The sandbox command each call was given: `prepare`, `gate` (verify) or `full` (deliver).
     pub commands: Mutex<Vec<(&'static str, SandboxCommand)>>,
@@ -209,6 +211,7 @@ impl FakeWorkshop {
             full_exits: Arc::new(Mutex::new(VecDeque::new())),
             discarded: Mutex::new(Vec::new()),
             homes_released: Mutex::new(Vec::new()),
+            caches_released: Mutex::new(Vec::new()),
             events: Mutex::new(Vec::new()),
             commands: Mutex::new(Vec::new()),
         })
@@ -331,6 +334,16 @@ impl Workshop for FakeWorkshop {
         })
     }
 
+    fn job_cache(&self, run: &Run) -> Result<PathBuf, HomeError> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("job_cache:{}", run.job()));
+        let cache = self.home_root.join(format!("{}.cache", run.job()));
+        fs::create_dir_all(&cache)?;
+        Ok(cache)
+    }
+
     fn agent_home(&self, run: &Run) -> Result<PathBuf, HomeError> {
         self.events
             .lock()
@@ -355,7 +368,13 @@ impl Workshop for FakeWorkshop {
     }
 
     fn release_agent_home(&self, home: &Path) -> Result<(), HomeError> {
-        self.homes_released.lock().unwrap().push(home.to_path_buf());
+        let cache = home.extension().is_some_and(|e| e == "cache");
+        let released = if cache {
+            &self.caches_released
+        } else {
+            &self.homes_released
+        };
+        released.lock().unwrap().push(home.to_path_buf());
         fs::remove_dir_all(home)?;
         Ok(())
     }

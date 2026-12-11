@@ -64,6 +64,11 @@ pub trait Workshop: Send + Sync {
     /// A fresh, empty agent home for `run`'s job, owned by the slot: where the agent keeps its
     /// configuration and sessions. Any leftover of an earlier job of the same id is replaced.
     fn agent_home(&self, run: &Run) -> Result<PathBuf, HomeError>;
+    /// A fresh, empty directory for `run`'s job, owned by the slot, for the repository's tool
+    /// caches (a `{job_cache}` variable of the host configuration). Made before the bootstrap,
+    /// so it is not the agent home: the repository's commands must not seed the agent's
+    /// configuration. Removed with [`Workshop::release_agent_home`].
+    fn job_cache(&self, run: &Run) -> Result<PathBuf, HomeError>;
     /// Removes `home` (made by [`Workshop::agent_home`]) at the end of the job.
     fn release_agent_home(&self, home: &Path) -> Result<(), HomeError>;
     /// Takes back and removes everything under the slot's home: what an earlier runner (or a
@@ -86,6 +91,17 @@ impl ExecutorWorkshop {
 
     pub fn executor(&self) -> &Arc<Executor> {
         &self.exec
+    }
+
+    /// `name` under the slot's home, empty and owned by the slot; any leftover is replaced.
+    fn fresh_slot_dir(&self, name: &str) -> Result<PathBuf, HomeError> {
+        let dir = self.exec.config().slot_home.join(name);
+        if std::fs::symlink_metadata(&dir).is_ok() {
+            self.release_agent_home(&dir)?;
+        }
+        std::fs::create_dir_all(&dir)?;
+        self.exec.prepare_home(&dir)?;
+        Ok(dir)
     }
 }
 
@@ -129,13 +145,12 @@ impl Workshop for ExecutorWorkshop {
 
     /// `<slot home>/<job>`, handed to the slot: under the slot's home, so the sandbox sees it.
     fn agent_home(&self, run: &Run) -> Result<PathBuf, HomeError> {
-        let home = self.exec.config().slot_home.join(run.job());
-        if std::fs::symlink_metadata(&home).is_ok() {
-            self.release_agent_home(&home)?;
-        }
-        std::fs::create_dir_all(&home)?;
-        self.exec.prepare_home(&home)?;
-        Ok(home)
+        self.fresh_slot_dir(run.job())
+    }
+
+    /// `<job>.cache`: a job id is `[A-Za-z0-9][A-Za-z0-9_-]*`, so it never names an agent home.
+    fn job_cache(&self, run: &Run) -> Result<PathBuf, HomeError> {
+        self.fresh_slot_dir(&format!("{}.cache", run.job()))
     }
 
     fn release_agent_home(&self, home: &Path) -> Result<(), HomeError> {

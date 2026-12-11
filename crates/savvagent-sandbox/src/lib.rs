@@ -42,7 +42,7 @@ pub use env::{DEFAULT_PATH, EnvPolicy};
 pub use error::{Error, Result};
 pub use executor::{
     DEFAULT_MAX_OUTPUT, ExecOutput, ExecRequest, ExecStatus, Executor, PROXY_PORT, SandboxConfig,
-    SandboxedChild, default_helper_path,
+    SandboxedChild, default_helper_path, runner_homes,
 };
 pub use limits::{DEFAULT_MEMORY_BYTES, DEFAULT_TASKS, ResourceLimits};
 pub use service::LoopbackService;
