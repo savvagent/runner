@@ -23,6 +23,7 @@ pub mod backoff;
 pub mod client;
 pub mod dispatch;
 pub mod keeper;
+pub mod oauth;
 pub mod recovery;
 pub mod secret;
 pub mod state;
