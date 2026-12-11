@@ -804,7 +804,10 @@ impl Inner {
         let now = Instant::now();
         let job = self.job_mut(&id)?;
         let live = job.status == "in-progress"
-            && job.claim.as_ref().is_some_and(|c| Some(c.token.as_str()) == token);
+            && job
+                .claim
+                .as_ref()
+                .is_some_and(|c| Some(c.token.as_str()) == token);
         let after_fail = job.failed_claim.as_ref().is_some_and(|(t, at)| {
             Some(t.as_str()) == token && now.duration_since(*at) <= Duration::from_secs(1800)
         });

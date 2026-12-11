@@ -20,6 +20,7 @@ use time::OffsetDateTime;
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::issue::{IssueInfo, parse_issue};
+use crate::joblog::{JobLog, upload_failure_tail};
 use crate::kinds::{dispatch_kind, join_kind, lost_kind, mcp_kind};
 use crate::notes::PhaseNotes;
 use crate::pipeline::{Ended, Pipeline, Progress};
@@ -102,18 +103,26 @@ impl Drop for TripOnDrop {
     }
 }
 
-/// The run record's notes for one job: the cursor and the issue key to post them to.
+/// The run record's notes for one job (the cursor and the issue key to post them to), and its
+/// job log, sent for the claim the dispatcher holds.
 struct Notifier {
     notes: PhaseNotes,
     key: Option<String>,
+    log: JobLog,
+    dispatcher: Arc<Dispatcher>,
 }
 
 impl Notifier {
-    /// Posts the notes up to the first `at_len` entries of the timeline (one progress message).
+    /// Posts the notes and job-log entries up to the first `at_len` entries of the timeline
+    /// (one progress message).
     async fn sync_to(&mut self, api: &TowerApi, run: &Run, at_len: usize, reason: Option<&str>) {
         if let Some(key) = &self.key {
             self.notes.sync_to(api, key, run, at_len, reason).await;
         }
+        let claim = self.dispatcher.claim(run.job());
+        self.log
+            .sync_to(api, claim.as_ref(), run, at_len, reason)
+            .await;
     }
 
     /// Posts every note not posted yet, with `reason` on the last. For when the pipeline has
@@ -232,6 +241,8 @@ pub async fn run_job(env: &JobEnv, handle: ClaimHandle) -> JobEnd {
     let mut notifier = Notifier {
         notes: PhaseNotes::open(&run),
         key: (handle.ticket_ref.is_some() || parsed.is_ok()).then(|| key.clone()),
+        log: JobLog::open(&run),
+        dispatcher: Arc::clone(&env.dispatcher),
     };
     notifier.sync(&api, &run, None).await;
 
@@ -352,7 +363,7 @@ async fn finish(
         }
         Ended::Failed { kind, error } => {
             notifier.sync(&api, run, None).await;
-            resolve_failed(dispatcher, job, Some(run), kind, &error).await;
+            fail_with_tail(dispatcher, &api, job, run, kind, &error).await;
             JobEnd::Resolved
         }
         Ended::Escalated {
@@ -366,14 +377,15 @@ async fn finish(
                 None => true,
             };
             if delivered {
-                resolve_failed(dispatcher, job, Some(run), kind, &error).await;
+                fail_with_tail(dispatcher, &api, job, run, kind, &error).await;
             } else {
                 // `BLOCKED_ON_HUMAN` promises a person that a request to decide is waiting. It
                 // is not, so the job fails as the runner's own error instead.
-                resolve_failed(
+                fail_with_tail(
                     dispatcher,
+                    &api,
                     job,
-                    Some(run),
+                    run,
                     FailureKind::ToolError,
                     ESCALATION_NOT_DELIVERED,
                 )
@@ -402,6 +414,25 @@ async fn finish(
             }
             JobEnd::Lost
         }
+    }
+}
+
+/// Fails `job` like [`resolve_failed`], then uploads the failing phase's output tail with the
+/// claim it was failed with (Tower takes it for 30 minutes after `fail_job`): after, so the
+/// upload never holds up the job's resolution, and best effort.
+async fn fail_with_tail(
+    dispatcher: &Dispatcher,
+    api: &TowerApi,
+    job: &str,
+    run: &Run,
+    kind: FailureKind,
+    error: &str,
+) {
+    // Taken first: resolving releases the claim.
+    let claim = dispatcher.claim(job);
+    resolve_failed(dispatcher, job, Some(run), kind, error).await;
+    if let Some(claim) = claim {
+        upload_failure_tail(api, &claim, run).await;
     }
 }
 
@@ -716,9 +747,12 @@ mod tests {
         let run = store
             .create_run("job-1", "RUN-1", datetime!(2026-12-10 12:00 UTC))
             .unwrap();
+        let dispatcher = Arc::new(dispatcher);
         let mut notifier = Notifier {
             notes: PhaseNotes::open(&run),
             key: Some("RUN-1".to_owned()),
+            log: JobLog::open(&run),
+            dispatcher: Arc::clone(&dispatcher),
         };
         let flag = StopFlag::new();
         let mut watch = ClaimWatch {
@@ -756,6 +790,7 @@ mod tests {
         }
         assert!(watch.reason.is_some());
         assert_eq!(fake.calls_named("add_issue_note").len(), 1);
-        dispatcher.shutdown().await;
+        drop(notifier);
+        Arc::try_unwrap(dispatcher).unwrap().shutdown().await;
     }
 }

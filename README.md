@@ -401,7 +401,15 @@ stop the runner while it holds no claims (claims held under the old token can no
 renewed and lapse within an hour), remove the old token (`unset SAVVAGENT_TOKEN`, `secret-tool
 clear service savvagent-runner kind api-token`), run `login`, then start `run`.
 
-Each slot registers its own agent identity, `runner@<host>.<slot>`. The claims the runner holds,
+Each slot registers its own agent identity, `runner@<host>.<slot>`, and the runner one more,
+`runner@<host>`, for its heartbeat: every 30 seconds it sends Tower's `runner_heartbeat` with its
+host, version and each slot's job and phase (`idle` for an empty slot), so the Tower console shows
+it alive. Claims are labelled `runner@<host>/<slot>`, which is how the console attributes a job to
+its runner. Each phase change of a job also goes to Tower's job log (`append_job_log`) with the
+detector hits behind it, and a job that fails or escalates uploads the last 64 KiB of its failing
+phase's agent transcript and gate logs, redacted by the run store's redactor first, after the job
+is failed. Both are best effort: a beat or upload that fails is logged and never changes, retries
+or delays a job. The claims the runner holds,
 with their tokens, are kept in `$XDG_STATE_HOME/savvagent-runner/claims.json` (by default
 `~/.local/state/savvagent-runner/`), mode 0600 in a 0700 directory owned by the runner's user; a
 lock beside it keeps a second runner off the same state. After a restart the runner fails each job
@@ -687,13 +695,13 @@ nothing in CI talks to a real Savvagent, GitHub or model endpoint.
 |---|---|
 | Config, run store, `init`, `status`/`show`/`logs` | `runner-config`, `run-store`, `savvagent-runner` |
 | Sandbox (slot uids, namespaces, egress allowlist, limits) | `savvagent-sandbox` |
-| MCP client, dispatcher, claim keeper, restart recovery | `runner-mcp` |
+| MCP client, dispatcher, claim keeper, heartbeat, restart recovery | `runner-mcp` |
 | Worktree prepare and base-commit blame | `runner-prepare` |
 | Agent contract and Claude Code adapter, model-key proxy | `runner-agent` |
 | Stall, loop, scope and budget detectors | `runner-supervisor` |
 | Verification and report triage | `runner-verify` |
 | Push, PR, full gate, watch and hand-off | `runner-deliver` |
-| N concurrent slots and the `run` command | `runner-slot`, `savvagent-runner` |
+| N concurrent slots, phase notes and the job log, and the `run` command | `runner-slot`, `savvagent-runner` |
 
 Before a first live run, two open issues matter: the `run` command has no log subscriber yet, so
 library warnings and errors are dropped, and repos whose bootstrap or gates need network egress or

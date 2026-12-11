@@ -36,10 +36,10 @@ pub mod transport;
 
 pub use client::{McpClient, McpError};
 pub use dispatch::{ClaimHandle, DispatchConfig, DispatchError, Dispatcher, HandOff, Resolution};
+pub use heartbeat::{BEAT_EVERY, Heartbeat, SlotBoard};
 pub use keeper::{ClaimKeeper, LostReason, LostSignal};
 pub use recovery::{RecoveryReport, recover};
 pub use secret::Secret;
-pub use heartbeat::{BEAT_EVERY, Heartbeat, SlotBoard};
 pub use tower::{
     AwaitDeploy, Beat, BeatSlot, ClaimRef, FailureKind, JobLogEntry, JobLogTail, ResolvedRepo,
     TokenInfo, TowerApi,

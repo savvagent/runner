@@ -90,7 +90,10 @@ pub fn runner_identity_name(prefix: &str, host: &str) -> String {
     let prefix: String = sanitize(prefix, "runner").chars().take(32).collect();
     let room = MAX_FIELD_LEN.saturating_sub(prefix.len() + 1);
     let host: String = sanitize(host, "host").chars().take(room.max(1)).collect();
-    format!("{prefix}@{host}").chars().take(MAX_FIELD_LEN).collect()
+    format!("{prefix}@{host}")
+        .chars()
+        .take(MAX_FIELD_LEN)
+        .collect()
 }
 
 /// The label a claim of slot `slot` carries: `<runner name>/<slot>`, so the console attributes the
@@ -369,7 +372,10 @@ mod tests {
                 ],
             })
         );
-        assert_eq!(beats[1].1["slots"][2], json!({"job": null, "phase": "idle"}));
+        assert_eq!(
+            beats[1].1["slots"][2],
+            json!({"job": null, "phase": "idle"})
+        );
         let gaps: Vec<_> = fake
             .calls_named("runner_heartbeat")
             .windows(2)

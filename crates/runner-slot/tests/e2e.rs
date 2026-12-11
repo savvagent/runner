@@ -232,6 +232,12 @@ async fn gate_failed() {
     pump!(host, ["job-1"], MINUTE, {
         host.fake.job_status("job-1") == Some("failed")
             && !host.workshop.discarded.lock().unwrap().is_empty()
+            // The tail goes up after `fail_job`.
+            && host
+                .fake
+                .job_logs("job-1")
+                .iter()
+                .any(|args| args["tails"].as_array().is_some_and(|t| !t.is_empty()))
     });
     running.stop().await;
 
@@ -253,6 +259,53 @@ async fn gate_failed() {
             "runner: delivering",
             "runner: failed: delivery failed",
         ],
+    );
+
+    // RUN-44: the timeline went to Tower's job log, and the failing phase's output after
+    // `fail_job`.
+    let logs = host.fake.job_logs("job-1");
+    let phases: Vec<String> = logs
+        .iter()
+        .flat_map(|args| args["entries"].as_array().cloned().unwrap_or_default())
+        .map(|entry| entry["phase"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            "claimed",
+            "preparing",
+            "working",
+            "verifying",
+            "delivering",
+            "failed"
+        ]
+    );
+    let tails: Vec<&serde_json::Value> = logs
+        .iter()
+        .filter(|args| args["tails"].as_array().is_some_and(|t| !t.is_empty()))
+        .collect();
+    assert_eq!(tails.len(), 1, "{logs:?}");
+    assert_eq!(tails[0]["tails"][0]["phase"], "delivering");
+    assert!(
+        tails[0]["tails"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("==> gate-full.log <=="),
+        "{tails:?}"
+    );
+    let calls = host.fake.calls();
+    let failed_at = calls.iter().position(|c| c.tool == "fail_job").unwrap();
+    let tail_at = calls
+        .iter()
+        .rposition(|c| c.tool == "append_job_log")
+        .unwrap();
+    assert!(tail_at > failed_at, "the tail never holds up fail_job");
+    // The heartbeat names the runner that claimed it.
+    assert!(
+        host.fake
+            .calls_named("claim_jobs")
+            .iter()
+            .all(|c| c.args["agent"] == "runner@host-a/1")
     );
 }
 

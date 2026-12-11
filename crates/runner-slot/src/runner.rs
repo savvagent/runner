@@ -289,7 +289,10 @@ async fn slot_loop(
                         run_job(&env, handle).await
                     }
                 }));
-                match task.join().await {
+                let joined = task.join().await;
+                // The job no longer needs the slot (a review runs without one).
+                env.dispatcher.board().vacate(slot);
+                match joined {
                     Ok(JobEnd::InReview(task)) => {
                         // The receiver is gone only while the runner stops.
                         let _ = reviews.send(*task);

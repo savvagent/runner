@@ -160,7 +160,10 @@ mod tests {
         for phase in ALL.into_iter().chain([Retrying { attempt: u32::MAX }]) {
             let label = phase.label();
             assert!((1..=32).contains(&label.len()), "{label}");
-            assert!(label.starts_with(|c: char| c.is_ascii_lowercase()), "{label}");
+            assert!(
+                label.starts_with(|c: char| c.is_ascii_lowercase()),
+                "{label}"
+            );
             assert!(
                 label
                     .bytes()

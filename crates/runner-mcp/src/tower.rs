@@ -496,7 +496,11 @@ impl TowerApi {
 
     /// `runner_heartbeat` (RUN-44): the runner identity whose token is given beats with its
     /// host, version and slots. The answer is not read beyond success.
-    pub async fn runner_heartbeat(&self, agent_token: &Secret, beat: &Beat) -> Result<(), McpError> {
+    pub async fn runner_heartbeat(
+        &self,
+        agent_token: &Secret,
+        beat: &Beat,
+    ) -> Result<(), McpError> {
         self.client
             .call_tool("runner_heartbeat", heartbeat_args(agent_token, beat))
             .await
@@ -591,14 +595,16 @@ fn heartbeat_args(agent_token: &Secret, beat: &Beat) -> Value {
 }
 
 /// `append_job_log`'s arguments: exactly the tool's (it refuses unknown ones, so no
-/// `expectedAttempts`).
+/// `expectedAttempts`); an empty list is left out.
 fn job_log_args(claim: &ClaimRef, entries: &[JobLogEntry], tails: &[JobLogTail]) -> Value {
-    json!({
-        "job": claim.job,
-        "claimToken": claim.claim_token.expose(),
-        "entries": entries,
-        "tails": tails,
-    })
+    let mut args = json!({ "job": claim.job, "claimToken": claim.claim_token.expose() });
+    if !entries.is_empty() {
+        args["entries"] = json!(entries);
+    }
+    if !tails.is_empty() {
+        args["tails"] = json!(tails);
+    }
+    args
 }
 
 fn claim_args(claim: &ClaimRef) -> Value {
