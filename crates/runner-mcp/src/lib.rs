@@ -38,5 +38,5 @@ pub use dispatch::{ClaimHandle, DispatchConfig, DispatchError, Dispatcher, HandO
 pub use keeper::{ClaimKeeper, LostReason, LostSignal};
 pub use recovery::{RecoveryReport, recover};
 pub use secret::Secret;
-pub use tower::{AwaitDeploy, ClaimRef, FailureKind, TowerApi};
+pub use tower::{AwaitDeploy, ClaimRef, FailureKind, ResolvedRepo, TokenInfo, TowerApi};
 pub use transport::{Credentials, HttpTransport, Transport, TransportError};

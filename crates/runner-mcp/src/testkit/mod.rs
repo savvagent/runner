@@ -90,6 +90,10 @@ struct Inner {
     filed: u64,
     duplicate_titles: Vec<String>,
     contexts: HashMap<String, Value>,
+    /// `whoami`'s token scopes; `None` answers every scope the runner asks for.
+    scopes: Option<Vec<String>>,
+    /// `resolve_repo`'s registered repositories: (remote URL, slug, default branch).
+    repos: Vec<(String, String, String)>,
 }
 
 /// The fake server.
@@ -186,6 +190,20 @@ impl FakeTower {
     /// `{"issue": {"key": <ticket>}}`.
     pub fn set_context(&self, job: &str, context: Value) {
         self.lock().contexts.insert(job.to_owned(), context);
+    }
+
+    /// Answer `whoami` with exactly these token scopes.
+    pub fn set_scopes(&self, scopes: &[&str]) {
+        self.lock().scopes = Some(scopes.iter().map(|s| (*s).to_owned()).collect());
+    }
+
+    /// Answer `resolve_repo` for `remote` with `slug` and `default_branch`.
+    pub fn register_repo(&self, remote: &str, slug: &str, default_branch: &str) {
+        self.lock().repos.push((
+            remote.to_owned(),
+            slug.to_owned(),
+            default_branch.to_owned(),
+        ));
     }
 
     /// Every `tools/call` so far, in order.
@@ -453,6 +471,24 @@ impl Inner {
                 }))
             }
             "await_deploy" | "close_issue" => self.after_merge(tool, args),
+            "whoami" => {
+                let scopes = self.scopes.clone().unwrap_or_else(|| {
+                    crate::oauth::SCOPES
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect()
+                });
+                Ok(json!({ "token": { "kind": "oauth", "scopes": scopes } }))
+            }
+            "resolve_repo" => {
+                let remote = args["remote"].as_str().unwrap_or("");
+                let (_, slug, branch) = self
+                    .repos
+                    .iter()
+                    .find(|(r, _, _)| r == remote)
+                    .ok_or_else(|| refuse("repo_not_found"))?;
+                Ok(json!({ "repo": { "slug": slug, "defaultBranch": branch } }))
+            }
             _ => Err(refuse("unknown_tool")),
         }
     }

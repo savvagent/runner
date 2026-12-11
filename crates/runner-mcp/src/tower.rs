@@ -441,6 +441,65 @@ impl TowerApi {
         )
         .await
     }
+
+    /// `whoami`: the scopes the session's token carries (`init` checks them, RUN-34).
+    pub async fn whoami(&self) -> Result<TokenInfo, McpError> {
+        let out: WhoamiOut = self.call("whoami", json!({})).await?;
+        Ok(TokenInfo {
+            scopes: out.token.scopes,
+        })
+    }
+
+    /// `resolve_repo`: the registered repository a git remote URL refers to.
+    pub async fn resolve_repo(&self, remote: &str) -> Result<ResolvedRepo, McpError> {
+        let out: ResolveRepoOut = self
+            .call("resolve_repo", json!({ "remote": remote }))
+            .await?;
+        Ok(out.repo)
+    }
+}
+
+/// What `whoami` says about the session's token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenInfo {
+    pub scopes: Vec<String>,
+}
+
+impl TokenInfo {
+    /// The scopes of `needed` the token lacks, in `needed`'s order.
+    pub fn missing<'a>(&self, needed: &[&'a str]) -> Vec<&'a str> {
+        needed
+            .iter()
+            .copied()
+            .filter(|scope| !self.scopes.iter().any(|s| s == scope))
+            .collect()
+    }
+}
+
+#[derive(Deserialize)]
+struct WhoamiOut {
+    token: WhoamiToken,
+}
+
+#[derive(Deserialize)]
+struct WhoamiToken {
+    #[serde(default)]
+    scopes: Vec<String>,
+}
+
+/// A registered repository, as `resolve_repo` names it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedRepo {
+    /// Its registered slug.
+    pub slug: String,
+    /// Its trunk.
+    pub default_branch: String,
+}
+
+#[derive(Deserialize)]
+struct ResolveRepoOut {
+    repo: ResolvedRepo,
 }
 
 fn claim_args(claim: &ClaimRef) -> Value {
@@ -455,8 +514,30 @@ fn claim_args(claim: &ClaimRef) -> Value {
 mod tests {
     use serde_json::json;
 
-    use super::{ClaimRef, ClaimedJob, FailureKind, claim_args};
+    use super::{ClaimRef, ClaimedJob, FailureKind, ResolveRepoOut, TokenInfo, claim_args};
     use crate::Secret;
+
+    #[test]
+    fn missing_scopes_are_named_in_order() {
+        let info = TokenInfo {
+            scopes: vec!["jobs:read".into(), "messages".into(), "flags:read".into()],
+        };
+        assert_eq!(
+            info.missing(&["jobs:read", "jobs:write", "messages", "tracker:write"]),
+            ["jobs:write", "tracker:write"]
+        );
+        assert!(info.missing(&["jobs:read"]).is_empty());
+    }
+
+    #[test]
+    fn a_resolved_repo_decodes_from_the_server_shape() {
+        let out: ResolveRepoOut = serde_json::from_value(json!({
+            "repo": {"slug": "runner", "defaultBranch": "main", "id": "x", "provider": "github"}
+        }))
+        .expect("decodes");
+        assert_eq!(out.repo.slug, "runner");
+        assert_eq!(out.repo.default_branch, "main");
+    }
 
     #[test]
     fn failure_kinds_use_the_server_spelling() {
