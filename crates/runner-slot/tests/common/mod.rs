@@ -478,6 +478,10 @@ pub struct Script {
     pub credential_rejected: bool,
     /// The agent does nothing until this job has been claimed.
     pub after_claim_of: Option<String>,
+    /// While it works, someone asks for its job to be cancelled (RUN-24).
+    pub request_cancel: bool,
+    /// While it works, its issue changes to this context bundle (RUN-24).
+    pub change_ticket: Option<Value>,
 }
 
 impl Script {
@@ -493,6 +497,8 @@ impl Script {
             stop_fails: false,
             credential_rejected: false,
             after_claim_of: None,
+            request_cancel: false,
+            change_ticket: None,
         }
     }
 
@@ -507,6 +513,8 @@ impl Script {
             stop_fails: false,
             credential_rejected: false,
             after_claim_of: None,
+            request_cancel: false,
+            change_ticket: None,
         }
     }
 
@@ -531,6 +539,18 @@ impl Script {
     /// Waits for `job` to be claimed before it does anything.
     pub fn after_claim_of(mut self, job: &str) -> Self {
         self.after_claim_of = Some(job.to_owned());
+        self
+    }
+
+    /// Someone asks for the job to be cancelled while this agent works.
+    pub fn requesting_cancel(mut self) -> Self {
+        self.request_cancel = true;
+        self
+    }
+
+    /// The job's issue changes to `context` while this agent works.
+    pub fn changing_ticket(mut self, context: Value) -> Self {
+        self.change_ticket = Some(context);
         self
     }
 
@@ -572,6 +592,8 @@ pub fn report(evidence: &[(&str, &str)]) -> String {
 #[derive(Debug, Default)]
 pub struct AgentLog {
     pub calls: Mutex<Vec<(&'static str, Instant)>>,
+    /// Every resume message, in order.
+    pub resumes: Mutex<Vec<String>>,
 }
 
 impl AgentLog {
@@ -589,10 +611,14 @@ impl AgentLog {
     }
 }
 
-/// An adapter that plays a script per job (the job comes from the request's run).
+/// The scripts each job's agents play, one per start or resume.
+type Scripts = Arc<Mutex<HashMap<String, VecDeque<Script>>>>;
+
+/// An adapter that plays a script per job (the job comes from the request's run). A resume plays
+/// the job's next script in the same session.
 pub struct FakeAdapter {
     fake: Arc<FakeTower>,
-    scripts: Mutex<HashMap<String, VecDeque<Script>>>,
+    scripts: Scripts,
     logs: Mutex<HashMap<String, Arc<AgentLog>>>,
     pub starts: Mutex<Vec<String>>,
     /// Each start's `(extra_egress, extra_expose, extra_env)`.
@@ -610,7 +636,7 @@ impl FakeAdapter {
     pub fn new(fake: Arc<FakeTower>) -> Arc<Self> {
         Arc::new(Self {
             fake,
-            scripts: Mutex::new(HashMap::new()),
+            scripts: Arc::new(Mutex::new(HashMap::new())),
             logs: Mutex::new(HashMap::new()),
             starts: Mutex::new(Vec::new()),
             sandboxes: Mutex::new(Vec::new()),
@@ -678,63 +704,14 @@ impl AgentAdapter for FakeAdapter {
             stop_fails: script.stop_fails,
             exited: Arc::new(AtomicBool::new(false)),
             credential_rejected: Arc::new(AtomicBool::new(false)),
+            fake: Arc::clone(&self.fake),
+            scripts: Arc::clone(&self.scripts),
+            job: job.clone(),
+            worktree: req.worktree.clone(),
         };
         run.append_transcript(format!("the agent wrote: {MARKER}").as_bytes())
             .unwrap();
-        if !script.hang {
-            // Works until the claim has been renewed once, so every job has a renewal.
-            let fake = Arc::clone(&self.fake);
-            let tx = agent.tx.clone();
-            let exited = Arc::clone(&agent.exited);
-            let rejected = Arc::clone(&agent.credential_rejected);
-            let worktree = req.worktree.clone();
-            std::thread::spawn(move || {
-                let started = Instant::now();
-                let renewed = || {
-                    fake.calls_named("renew_claim")
-                        .iter()
-                        .any(|c| c.args["job"] == job.as_str())
-                };
-                let claimed = || {
-                    script.after_claim_of.as_ref().is_none_or(|other| {
-                        fake.calls_named("claim_jobs")
-                            .iter()
-                            .any(|c| c.args["jobs"][0] == other.as_str())
-                    })
-                };
-                while !(renewed() && claimed()) && started.elapsed() < Duration::from_secs(50) {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                if exited.swap(true, Ordering::SeqCst) {
-                    return; // stopped while working
-                }
-                for (path, text) in &script.files {
-                    let path = worktree.join(path);
-                    fs::create_dir_all(path.parent().unwrap()).unwrap();
-                    fs::write(path, text).unwrap();
-                }
-                if let Some(report) = &script.report {
-                    fs::write(worktree.join("report.json"), report).unwrap();
-                }
-                let at = OffsetDateTime::now_utc();
-                if script.credential_rejected {
-                    // Set before the exit, as the adapter does.
-                    rejected.store(true, Ordering::SeqCst);
-                    let _ = tx.send(AgentEvent::Exit { at, code: Some(1) });
-                    return;
-                }
-                let _ = tx.send(AgentEvent::Text { at, chars: 10 });
-                if let Some(cost_usd) = script.cost_usd {
-                    let _ = tx.send(AgentEvent::Usage {
-                        at,
-                        input_tokens: 1,
-                        output_tokens: 1,
-                        cost_usd: Some(cost_usd),
-                    });
-                }
-                let _ = tx.send(AgentEvent::Exit { at, code: Some(0) });
-            });
-        }
+        agent.play(script);
         Ok(Box::new(agent))
     }
 }
@@ -747,9 +724,79 @@ struct FakeAgent {
     stop_fails: bool,
     exited: Arc<AtomicBool>,
     credential_rejected: Arc<AtomicBool>,
+    fake: Arc<FakeTower>,
+    scripts: Scripts,
+    job: String,
+    worktree: PathBuf,
 }
 
 impl FakeAgent {
+    /// Plays `script` on a thread of its own, unless it hangs.
+    fn play(&self, script: Script) {
+        if script.hang {
+            return;
+        }
+        // Works until the claim has been renewed once, so every job has a renewal.
+        let fake = Arc::clone(&self.fake);
+        let tx = self.tx.clone();
+        let exited = Arc::clone(&self.exited);
+        let rejected = Arc::clone(&self.credential_rejected);
+        let worktree = self.worktree.clone();
+        let job = self.job.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let renewed = || {
+                fake.calls_named("renew_claim")
+                    .iter()
+                    .any(|c| c.args["job"] == job.as_str())
+            };
+            let claimed = || {
+                script.after_claim_of.as_ref().is_none_or(|other| {
+                    fake.calls_named("claim_jobs")
+                        .iter()
+                        .any(|c| c.args["jobs"][0] == other.as_str())
+                })
+            };
+            while !(renewed() && claimed()) && started.elapsed() < Duration::from_secs(50) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if exited.swap(true, Ordering::SeqCst) {
+                return; // stopped while working
+            }
+            if script.request_cancel {
+                fake.request_cancel(&job);
+            }
+            if let Some(context) = &script.change_ticket {
+                fake.change_ticket(&job, context.clone());
+            }
+            for (path, text) in &script.files {
+                let path = worktree.join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, text).unwrap();
+            }
+            if let Some(report) = &script.report {
+                fs::write(worktree.join("report.json"), report).unwrap();
+            }
+            let at = OffsetDateTime::now_utc();
+            if script.credential_rejected {
+                // Set before the exit, as the adapter does.
+                rejected.store(true, Ordering::SeqCst);
+                let _ = tx.send(AgentEvent::Exit { at, code: Some(1) });
+                return;
+            }
+            let _ = tx.send(AgentEvent::Text { at, chars: 10 });
+            if let Some(cost_usd) = script.cost_usd {
+                let _ = tx.send(AgentEvent::Usage {
+                    at,
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    cost_usd: Some(cost_usd),
+                });
+            }
+            let _ = tx.send(AgentEvent::Exit { at, code: Some(0) });
+        });
+    }
+
     fn note(&self, name: &'static str) {
         self.log.calls.lock().unwrap().push((name, Instant::now()));
     }
@@ -774,10 +821,20 @@ impl AgentRun for FakeAgent {
         self.credential_rejected.load(Ordering::SeqCst)
     }
 
-    fn resume(&mut self, _message: &str) -> Result<(), AgentError> {
-        Err(AgentError::Invalid(
-            "the fake agent cannot resume".to_owned(),
-        ))
+    /// Plays the job's next script in this session; with none left, the resume fails.
+    fn resume(&mut self, message: &str) -> Result<(), AgentError> {
+        let script = self
+            .scripts
+            .lock()
+            .unwrap()
+            .get_mut(&self.job)
+            .and_then(VecDeque::pop_front)
+            .ok_or_else(|| AgentError::Invalid("the fake agent cannot resume".to_owned()))?;
+        self.note("resume");
+        self.log.resumes.lock().unwrap().push(message.to_owned());
+        self.exited.store(false, Ordering::SeqCst);
+        self.play(script);
+        Ok(())
     }
 
     fn terminate(&mut self) -> Result<(), AgentError> {

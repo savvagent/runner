@@ -19,11 +19,12 @@ use savvagent_runner_supervisor::{CommitIdentity, DEFAULT_DRAIN, StopFlag};
 use time::OffsetDateTime;
 use tokio::sync::mpsc::unbounded_channel;
 
-use crate::issue::{IssueInfo, parse_issue};
+use crate::issue::{IssueError, IssueInfo, parse_issue};
 use crate::joblog::{JobLog, upload_failure_tail};
 use crate::kinds::{dispatch_kind, join_kind, lost_kind, mcp_kind};
 use crate::notes::PhaseNotes;
-use crate::pipeline::{Ended, Pipeline, Progress};
+use crate::pipeline::{CANCELLED, Ended, Pipeline, Progress};
+use crate::recheck::{RecheckRequest, Rechecker};
 use crate::review::ReviewTask;
 use crate::seams::{RepoTools, SlotTools, Workshop, find_repo};
 
@@ -33,6 +34,13 @@ const MAX_ERROR_CHARS: usize = 1000;
 const LOST_REASON: &str = "claim lost; slot stopped";
 /// The `fail_job` error of a job whose escalation Tower never took.
 pub(crate) const ESCALATION_NOT_DELIVERED: &str = "runner error: escalation not delivered";
+/// The `fail_job` error of a job whose cancel Tower would not take.
+pub(crate) const CANCEL_NOT_TAKEN: &str = "runner error: cancel not taken";
+/// The phase note of a job Tower could not build a context for (Tower's words go only to the
+/// `fail_job` error).
+const NO_CONTEXT_FROM_TOWER: &str = "the claim carried no context bundle; Tower could not build it";
+/// The most characters of Tower's `context_error` put in a `fail_job` error.
+const MAX_CONTEXT_ERROR_CHARS: usize = 200;
 
 /// Timing a runner can change (the e2e tests do).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +184,46 @@ async fn post_progress(
     }
 }
 
+/// Answers one check before delivery. A Tower call can be slow; a claim lost meanwhile still
+/// trips the stop flag at once. The answer always runs to its end (it is never dropped for the
+/// watch), so the blocking half is never told `Lost` for a claim that is still held.
+async fn answer_recheck(
+    rechecker: &mut Rechecker,
+    api: &TowerApi,
+    watch: &mut ClaimWatch,
+    request: RecheckRequest,
+) {
+    let answer = rechecker.answer(api);
+    tokio::pin!(answer);
+    let answer = loop {
+        tokio::select! {
+            answer = &mut answer => break answer,
+            () = watch.lost() => {}
+        }
+    };
+    // The receiver is gone only when the job's thread is: nobody waits for the answer.
+    let _ = request.reply.send(answer);
+}
+
+/// The `fail_job` error for a claim without a usable context: `err`, with Tower's own reason
+/// (one line, cut short) when the bundle is missing because Tower could not build it.
+fn context_failure(err: &IssueError, context_error: Option<&str>) -> (String, String) {
+    match (err, context_error) {
+        (IssueError::NoContext, Some(why)) => {
+            let why: String = why
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(MAX_CONTEXT_ERROR_CHARS)
+                .collect();
+            (
+                format!("{err}: Tower said: {}", why.trim()),
+                NO_CONTEXT_FROM_TOWER.to_owned(),
+            )
+        }
+        _ => (err.to_string(), err.to_string()),
+    }
+}
+
 /// Runs `handle`'s job to the end of the slot's part in it.
 pub async fn run_job(env: &JobEnv, handle: ClaimHandle) -> JobEnd {
     let job = handle.job.clone();
@@ -249,16 +297,22 @@ pub async fn run_job(env: &JobEnv, handle: ClaimHandle) -> JobEnd {
     let info = match parsed {
         Ok(info) => info,
         Err(err) => {
-            let text = err.to_string();
-            tracing::warn!(job, error = %text, "the claim's context is unusable");
+            let (error, reason) = context_failure(&err, handle.context_error.as_deref());
+            // Tower's words are not logged: only that it sent some.
+            tracing::warn!(
+                job,
+                error = %err,
+                tower_reason = handle.context_error.is_some(),
+                "the claim's context is unusable"
+            );
             fail_run(&run);
-            notifier.sync(&api, &run, Some(&text)).await;
+            notifier.sync(&api, &run, Some(&reason)).await;
             resolve_failed(
                 &env.dispatcher,
                 &job,
                 Some(&run),
                 FailureKind::ContextMissing,
-                &text,
+                &error,
             )
             .await;
             return JobEnd::Resolved;
@@ -268,6 +322,13 @@ pub async fn run_job(env: &JobEnv, handle: ClaimHandle) -> JobEnd {
     let flag = StopFlag::new();
     let _trip = TripOnDrop(flag.clone());
     let (tx, mut progress) = unbounded_channel::<Progress>();
+    let (recheck_tx, mut rechecks) = unbounded_channel::<RecheckRequest>();
+    let mut rechecker = Rechecker {
+        job: job.clone(),
+        key: info.key.clone(),
+        repo: repo_slug.clone(),
+        seen: handle.ticket_changed_at.clone().map(Some),
+    };
     let pipeline = Pipeline {
         job: job.clone(),
         run: run.clone(),
@@ -280,6 +341,7 @@ pub async fn run_job(env: &JobEnv, handle: ClaimHandle) -> JobEnd {
         flag: flag.clone(),
         lost: handle.lost.clone(),
         progress: tx,
+        rechecks: recheck_tx,
     };
     let mut work = tokio::task::spawn_blocking(move || pipeline.execute());
     let mut watch = ClaimWatch {
@@ -293,6 +355,9 @@ pub async fn run_job(env: &JobEnv, handle: ClaimHandle) -> JobEnd {
             joined = &mut work => break joined,
             Some(message) = progress.recv() => {
                 post_progress(&mut notifier, &api, &run, &mut watch, message).await;
+            }
+            Some(request) = rechecks.recv() => {
+                answer_recheck(&mut rechecker, &api, &mut watch, request).await;
             }
             () = watch.lost() => {}
         }
@@ -392,6 +457,11 @@ async fn finish(
                 )
                 .await;
             }
+            JobEnd::Resolved
+        }
+        Ended::Cancelled => {
+            notifier.sync(&api, run, None).await;
+            resolve_cancelled(dispatcher, job, run).await;
             JobEnd::Resolved
         }
         Ended::CredentialRejected => {
@@ -615,6 +685,48 @@ async fn resolve_repended(dispatcher: &Dispatcher, job: &str, run: &Run) {
         Some(run),
         FailureKind::ToolError,
         CREDENTIAL_NOT_REPENDED,
+    )
+    .await;
+}
+
+/// Cancels `job` with Tower after a cancel request (RUN-24), like [`resolve_repended`]: tried
+/// twice; a claim refusal means the claim is not ours any more. When Tower will not take it the
+/// job is failed as the runner's own error, so the claim is never left held.
+async fn resolve_cancelled(dispatcher: &Dispatcher, job: &str, run: &Run) {
+    for attempt in 1..=2 {
+        let resolution = Resolution::Cancel {
+            note: format!("runner: {CANCELLED}"),
+        };
+        match dispatcher.resolve(job, resolution).await {
+            Ok(()) => {
+                tracing::info!(job, "the job was cancelled");
+                return;
+            }
+            Err(DispatchError::Mcp(err)) if err.is_claim_refusal() => {
+                tracing::info!(
+                    job,
+                    "the claim is no longer ours; the job is not cancelled here"
+                );
+                return;
+            }
+            Err(DispatchError::NotHeld(_)) => {
+                tracing::warn!(job, "no claim is held for the job any more");
+                return;
+            }
+            Err(err) => tracing::warn!(
+                job,
+                attempt,
+                kind = dispatch_kind(&err),
+                "could not cancel the job"
+            ),
+        }
+    }
+    resolve_failed(
+        dispatcher,
+        job,
+        Some(run),
+        FailureKind::ToolError,
+        CANCEL_NOT_TAKEN,
     )
     .await;
 }

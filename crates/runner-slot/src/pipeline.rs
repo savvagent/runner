@@ -13,23 +13,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use savvagent_run_store::{Phase, Run, StoreError};
-use savvagent_runner_agent::contract::{Baseline, Contract, RetryContext};
+use savvagent_runner_agent::contract::{Baseline, Contract, RetryContext, resume_message};
 use savvagent_runner_agent::{CredentialCheck, RunRequest};
 use savvagent_runner_config::RunnerConfig;
 use savvagent_runner_deliver::{DeliverContext, DeliverStep, deliver};
-use savvagent_runner_mcp::tower::{Escalation, EscalationKind};
+use savvagent_runner_mcp::tower::{Escalation, EscalationKind, NewIssue};
 use savvagent_runner_mcp::{FailureKind, LostSignal};
 use savvagent_runner_prepare::{BranchInputs, Failure, PrepareError};
 use savvagent_runner_supervisor::{
-    ChannelSource, CommitIdentity, GitWorktree, Outcome, StopFlag, Supervisor, SupervisorParts,
-    SupervisorSettings, SystemClock,
+    ChannelSource, CommitIdentity, GitWorktree, Handoff, Outcome, StopFlag, Supervisor,
+    SupervisorParts, SupervisorSettings, SystemClock,
 };
 use savvagent_runner_verify::triage::Prefixes;
 use savvagent_runner_verify::{Verdict, Verifier, VerifyContext};
 use time::OffsetDateTime;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
 
 use crate::issue::{IssueInfo, attempt_slug, branch_slug};
+use crate::recheck::{Recheck, RecheckRequest};
 use crate::seams::{PrepareInputs, RepoTools, SlotTools};
 
 /// How the blocking half of a job ended. Phases are already written, except for [`Ended::Lost`].
@@ -54,6 +56,9 @@ pub(crate) enum Ended {
     /// Phase `failed`: the model API refused the runner's credential (RUN-43). The job did
     /// nothing wrong: hand it back, and stop claiming work no job could finish.
     CredentialRejected,
+    /// Phase `failed`: a cancel was requested before delivery (RUN-24). Nothing was pushed:
+    /// cancel the job.
+    Cancelled,
 }
 
 /// Sent to the async half: post the phase notes up to the first `at_len` timeline entries, with
@@ -79,6 +84,55 @@ pub(crate) struct Pipeline {
     pub flag: StopFlag,
     pub lost: LostSignal,
     pub progress: UnboundedSender<Progress>,
+    /// Where the checks before delivery are asked (RUN-24): the async half answers each.
+    pub rechecks: UnboundedSender<RecheckRequest>,
+}
+
+/// What a check before delivery leaves the job to do.
+enum Next {
+    /// Go on: verify, or deliver.
+    Go,
+    /// The issue changed: resume the agent with this message (a resume is already taken).
+    Resume(String),
+    /// The job ends here.
+    End(Ended),
+}
+
+/// The resume instruction for an issue that changed after the claim (its text follows in a data
+/// block).
+const CHANGED_INSTRUCTION: &str = "The issue changed after you started. Its updated text is in \
+     the block below: the acceptance checks first, then the title, goal, guardrails and \
+     non-goals. Check your change against it and change what it needs, then write report.json \
+     again, with evidence for every acceptance check listed there, by its id.";
+
+/// The phase note of a run that is cancelled.
+pub(crate) const CANCELLED: &str = "a cancel was requested; the job is cancelled";
+
+/// The phase note of a run whose agent is resumed for a changed issue.
+const RESUMED_FOR_CHANGE: &str = "the issue changed after the claim; resumed the agent with it";
+
+/// The changed issue as the agent is sent it: every acceptance check first, so a cut could only
+/// ever lose the rest (and a text too long to send whole is not sent at all).
+fn changed_issue_text(info: &IssueInfo) -> String {
+    let spec = &info.spec;
+    let mut out = String::from("Acceptance checks:\n");
+    for check in &spec.checks {
+        out.push_str(&format!("{}: {}\n", check.id, check.text));
+    }
+    out.push_str(&format!("\nTitle: {}\n\nGoal: {}\n", spec.title, spec.goal));
+    for (name, items) in [
+        ("Guardrails", &spec.guardrails),
+        ("Non-goals", &spec.non_goals),
+    ] {
+        out.push_str(&format!("\n{name}:\n"));
+        if items.is_empty() {
+            out.push_str("(none)\n");
+        }
+        for item in items {
+            out.push_str(&format!("- {item}\n"));
+        }
+    }
+    out
 }
 
 /// What a job leaves to clean up, removed when this is dropped: the agent's home always (unless
@@ -299,6 +353,102 @@ impl Pipeline {
         Ended::CredentialRejected
     }
 
+    /// A cancel was requested: the run ends `failed`, nothing pushed (RUN-24).
+    fn cancelled(&self) -> Ended {
+        let recorded = self.run.append_event(&serde_json::json!({
+            "kind": "slot",
+            "action": "cancel_requested",
+        }));
+        if let Err(err) = recorded {
+            tracing::warn!(job = %self.job, error = %err, "could not record the cancel request");
+        }
+        if let Err(err) = self.enter(Phase::Failed) {
+            tracing::error!(job = %self.job, error = %err, "could not mark the run failed");
+        }
+        self.progress(Some(CANCELLED));
+        Ended::Cancelled
+    }
+
+    /// Asks the async half whether the job may go on to delivery. `None` when nobody answers
+    /// (the job future was dropped: the runner is stopping).
+    fn ask_recheck(&self) -> Option<Recheck> {
+        let (reply, answer) = oneshot::channel();
+        self.rechecks.send(RecheckRequest { reply }).ok()?;
+        answer.blocking_recv().ok()
+    }
+
+    /// The check before delivery (RUN-24), run after the agent exits (before verify) and again
+    /// after a `Deliver` verdict (before the push). A cancel request ends the run; a changed
+    /// issue replaces `info`, and when its text differs the agent is resumed with it, so its next
+    /// report is verified against the new checks. With no resume left a person decides: nothing
+    /// is delivered against checks the issue no longer has.
+    fn before_delivery(
+        &self,
+        info: &mut IssueInfo,
+        config: &RunnerConfig,
+        supervisor: &mut Supervisor,
+        handoff: &dyn Handoff,
+        root: &std::path::Path,
+    ) -> Next {
+        let answer = self.ask_recheck();
+        if self.lost() {
+            return Next::End(Ended::Lost);
+        }
+        let new = match answer {
+            None => return Next::End(Ended::Lost),
+            Some(Recheck::Proceed) => return Next::Go,
+            Some(Recheck::Cancel) => return Next::End(self.cancelled()),
+            Some(Recheck::Unreadable) => {
+                return Next::End(
+                    self.tool_error("ticket changed", &"the changed issue could not be read"),
+                );
+            }
+            Some(Recheck::Unusable(why)) => {
+                return Next::End(self.failed(FailureKind::ContextMissing, why.clone(), &why));
+            }
+            Some(Recheck::Changed(new)) => *new,
+        };
+        let same = new.spec == info.spec;
+        *info = new;
+        if same {
+            return Next::Go;
+        }
+        let details = changed_issue_text(info);
+        let max = config.budget.retry_context_bytes as usize;
+        if details.len() > max {
+            return Next::End(self.escalated_by_runner(
+                config,
+                "the issue changed after the claim and its new text is too long to send the agent",
+            ));
+        }
+        if supervisor.ledger_mut().take_resume().is_err() {
+            return Next::End(self.escalated_by_runner(
+                config,
+                "the issue changed after the claim and no resume is left to check the work \
+                 against it",
+            ));
+        }
+        if let Err(err) = handoff.hand_over(root) {
+            return Next::End(self.tool_error("ticket changed", &err));
+        }
+        if let Err(err) = self
+            .enter(Phase::Verifying)
+            .and_then(|()| self.enter(Phase::Working))
+        {
+            return Next::End(self.tool_error("ticket changed", &err));
+        }
+        let recorded = self.run.append_event(&serde_json::json!({
+            "kind": "slot",
+            "action": "ticket_changed",
+            "checks": info.issue_ref.checks,
+        }));
+        if let Err(err) = recorded {
+            tracing::warn!(job = %self.job, error = %err, "could not record the issue change");
+        }
+        self.progress(Some(RESUMED_FOR_CHANGE));
+        Next::Resume(resume_message(CHANGED_INSTRUCTION, &details, max))
+    }
+
     /// The runner escalated (budget, scope, retries exhausted): a decision for a person.
     fn escalated_by_runner(&self, config: &RunnerConfig, note: &str) -> Ended {
         let why = note.strip_prefix("runner: ").unwrap_or(note);
@@ -350,7 +500,8 @@ impl Pipeline {
     }
 
     fn drive(&self, cleanup: &mut Cleanup<'_>) -> Ended {
-        let info = &self.info;
+        // Replaced when the issue changes after the claim (RUN-24).
+        let mut info = self.info.clone();
         let run = &self.run;
         let workshop = &self.tools.workshop;
 
@@ -445,6 +596,9 @@ impl Pipeline {
         };
         let mut verifier = Verifier::new();
         let mut retry: Option<RetryContext> = None;
+        // Follow-ups of a `Deliver` verdict set aside when the issue changed before the push:
+        // the verifier will not queue them again, so they go with the next delivery.
+        let mut carried: Vec<NewIssue> = Vec::new();
 
         'job: loop {
             if self.lost() {
@@ -523,6 +677,16 @@ impl Pipeline {
                 if self.lost() {
                     return Ended::Lost;
                 }
+                match self.before_delivery(&mut info, config, &mut supervisor, &*handoff, &root) {
+                    Next::Go => {}
+                    Next::Resume(message) => {
+                        if let Err(err) = agent.resume(&message) {
+                            return self.tool_error("agent start", &err);
+                        }
+                        continue 'agent;
+                    }
+                    Next::End(ended) => return ended,
+                }
                 if let Err(err) = self.enter(Phase::Verifying) {
                     return self.tool_error("verify", &err);
                 }
@@ -542,8 +706,11 @@ impl Pipeline {
                     now: OffsetDateTime::now_utc(),
                 });
                 drop(sandbox);
-                let delivery = match verdict {
-                    Ok(Verdict::Deliver(delivery)) => delivery,
+                let mut delivery = match verdict {
+                    Ok(Verdict::Deliver(mut delivery)) => {
+                        delivery.follow_ups.splice(0..0, carried.drain(..));
+                        delivery
+                    }
                     Ok(Verdict::Retry { context, note }) => {
                         self.progress(Some(note.as_str()));
                         retry = Some(context);
@@ -582,6 +749,21 @@ impl Pipeline {
                     Err(err) => return self.tool_error("verify", &err),
                 };
 
+                if self.lost() {
+                    return Ended::Lost;
+                }
+                // Verify took a while: ask again right before the push.
+                match self.before_delivery(&mut info, config, &mut supervisor, &*handoff, &root) {
+                    Next::Go => {}
+                    Next::Resume(message) => {
+                        carried.append(&mut delivery.follow_ups);
+                        if let Err(err) = agent.resume(&message) {
+                            return self.tool_error("agent start", &err);
+                        }
+                        continue 'agent;
+                    }
+                    Next::End(ended) => return ended,
+                }
                 // Past this point a lost claim is a documented window: a running gate or push
                 // is not interrupted.
                 if self.lost() {

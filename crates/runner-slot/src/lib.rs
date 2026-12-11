@@ -14,7 +14,8 @@
 //!
 //! 1. The run record is created (a leftover run of the same job id is moved aside to
 //!    `<job>-prev<N>`) and the claim's context bundle is parsed ([`issue`]). A bundle without a
-//!    key, title or acceptance checks fails the job `CONTEXT_MISSING`.
+//!    key, title or acceptance checks fails the job `CONTEXT_MISSING`, with Tower's
+//!    `context_error` in the error when Tower could not build the bundle.
 //! 2. The blocking half (the `pipeline` module) runs on one blocking thread: prepare the worktree
 //!    and baseline, then attempts of the agent under the supervisor, verify and triage after
 //!    each, and deliver (push, PR, `gate.full`). It writes the run's phases and never calls
@@ -23,7 +24,12 @@
 //!    same change to Tower's job log ([`joblog`], RUN-44), and watches the claim: when the keeper
 //!    reports it lost, the supervisor's stop flag trips and the agent gets SIGTERM, then SIGKILL
 //!    after the drain timeout (10 s).
-//! 4. The job's end decides what Tower is told. A job failed or escalated then uploads its failing
+//! 4. Before it delivers, the blocking half asks the async half to read the job again (RUN-24,
+//!    the `recheck` module): once after the agent exits (before verify) and once more right
+//!    before the push. A cancel request ends the run and cancels the job; an issue changed since
+//!    the claim is read again, and when its text differs the agent is resumed with it, so the
+//!    work is verified against the new acceptance checks (no resume left: a person decides).
+//! 5. The job's end decides what Tower is told. A job failed or escalated then uploads its failing
 //!    phase's redacted output tail ([`joblog::upload_failure_tail`]), best effort.
 //!
 //! While a job holds its slot, the dispatcher's slot board names it, and the runner's heartbeat
@@ -45,6 +51,8 @@
 //! | An escalation was due but Tower never took `escalate_issue` | `fail_job` `TOOL_ERROR` `runner error: escalation not delivered` (no person is waiting, so not `BLOCKED_ON_HUMAN`) |
 //! | The review cannot continue (an unusable delivery record, or an hour of errors) | `fail_job` `TOOL_ERROR` `runner error: review`, the worktree removed |
 //! | A review cannot be resumed after a restart | `fail_job` `TOOL_ERROR` `runner error: delivery hand-off`, the worktree removed |
+//! | A cancel was requested before delivery | `cancel_job`, nothing pushed, the run marked `failed` (Tower refusing it: `fail_job` `TOOL_ERROR` `runner error: cancel not taken`) |
+//! | The issue changed after the claim and no resume is left to check the work against it | `escalate_issue`, then `fail_job` `BLOCKED_ON_HUMAN` |
 //! | The claim was lost | nothing: the claim is not this slot's, the run is marked `failed` |
 //! | The runner is shutting down | nothing: the next start's recovery fails the job |
 //!
@@ -64,6 +72,7 @@ pub mod joblog;
 mod kinds;
 pub mod notes;
 mod pipeline;
+mod recheck;
 mod review;
 mod runner;
 pub mod sandbox;
