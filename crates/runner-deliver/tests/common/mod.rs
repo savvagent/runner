@@ -137,9 +137,7 @@ impl Repos {
     /// A pre-receive hook on the remote that prints `message` and refuses every push.
     pub fn refuse_pushes(&self, message: &str) {
         let hook = self.remote.join("hooks/pre-receive");
-        fs::write(&hook, format!("#!/bin/sh\necho '{message}' >&2\nexit 1\n")).unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&hook, &format!("#!/bin/sh\necho '{message}' >&2\nexit 1\n"));
     }
 }
 
@@ -263,4 +261,28 @@ impl FullGate for ScriptedGate {
             log: format!("status: exited {code}\nstderr:\ntest widgets ... FAILED\n").into_bytes(),
         })
     }
+}
+
+/// Writes `text` to `path` as an executable script from a child process, so this process never
+/// holds a write descriptor to it. Another test thread's fork could inherit one, and the
+/// script's exec would then fail with ETXTBSY until that child execs (RUN-37).
+pub fn write_script(path: &Path, text: &str) {
+    use std::io::Write as _;
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("sh");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(text.as_bytes())
+        .expect("write the script");
+    assert!(
+        child.wait().expect("sh").success(),
+        "wrote {}",
+        path.display()
+    );
 }

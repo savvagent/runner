@@ -27,14 +27,9 @@ pub async fn dispatcher(
         host: HOST.into(),
         name_prefix: "runner".into(),
     };
-    Dispatcher::start(
-        api,
-        config,
-        StateDir::open(state).expect("state dir"),
-        RunStore::open(store),
-    )
-    .await
-    .expect("dispatcher starts")
+    Dispatcher::start(api, config, open_state(state), RunStore::open(store))
+        .await
+        .expect("dispatcher starts")
 }
 
 /// Whole seconds between consecutive calls.
@@ -47,4 +42,19 @@ pub fn gaps(calls: &[Call]) -> Vec<u64> {
 
 pub fn minutes(n: u64) -> Duration {
     Duration::from_secs(n * 60)
+}
+
+/// Opens the state directory, retrying a `Locked` answer for a moment: a previous dispatcher's
+/// lock is released when its `StateDir` is dropped, but a child forked at that moment holds a copy
+/// of the lock's descriptor until it execs (RUN-37).
+fn open_state(state: &Path) -> StateDir {
+    for _ in 0..200 {
+        match StateDir::open(state) {
+            Err(savvagent_runner_mcp::state::StateError::Locked(_)) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => return other.expect("state dir"),
+        }
+    }
+    StateDir::open(state).expect("state dir")
 }

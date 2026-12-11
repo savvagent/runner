@@ -299,10 +299,33 @@ pub fn prompt_hidden(label: &str) -> io::Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    /// Writes `text` to `path` as an executable script from a child process, so this process never
+    /// holds a write descriptor to it. Another test thread's fork could inherit one, and the
+    /// script's exec would then fail with ETXTBSY until that child execs (RUN-37).
+    fn write_script(path: &Path, text: &str) {
+        use std::io::Write as _;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("sh");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(text.as_bytes())
+            .expect("write the script");
+        assert!(
+            child.wait().expect("sh").success(),
+            "wrote {}",
+            path.display()
+        );
+    }
 
     #[derive(Default)]
     struct Fake {
@@ -575,16 +598,14 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let env_out = tmp.path().join("env");
         let gh = tmp.path().join("gh");
-        std::fs::write(
+        write_script(
             &gh,
-            format!(
+            &format!(
                 "#!/bin/sh\n[ \"$*\" = \"auth token --hostname github.com\" ] || exit 2\n\
                  env > '{}'\necho fake-gh-token-0123456789\n",
                 env_out.display()
             ),
-        )
-        .expect("write");
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
         let token = gh_token(&gh).expect("token");
         assert_eq!(token.expose(), "fake-gh-token-0123456789");
         let env = std::fs::read_to_string(&env_out).expect("env");
@@ -599,7 +620,7 @@ mod tests {
             );
         }
 
-        std::fs::write(&gh, "#!/bin/sh\necho 'not logged in' >&2\nexit 1\n").expect("write");
+        write_script(&gh, "#!/bin/sh\necho 'not logged in' >&2\nexit 1\n");
         let err = gh_token(&gh).expect_err("not signed in");
         assert!(err.contains("not signed in"), "{err}");
     }

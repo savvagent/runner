@@ -351,7 +351,9 @@ async fn claim_lost_stops_the_slot_without_resolving() {
     host.adapter
         .script("job-1", [Script::hangs().ignoring_sigterm()]);
     let running = host.start(1, DRAIN).await;
-    pump!(host, ["job-1"], MINUTE, host.renewals("job-1") >= 1);
+    pump!(host, ["job-1"], MINUTE, {
+        host.agent_started("job-1") && host.renewals("job-1") >= 1
+    });
     host.fake.refuse_renewals("job-1", "not_claim_holder");
     let seen = host.renewals("job-1");
     pump!(host, ["job-1"], MINUTE, host.renewals("job-1") > seen);
@@ -453,7 +455,9 @@ async fn slots_run_concurrently_and_a_lost_claim_stops_only_its_own() {
 
     let jobs = ["job-1", "job-2"];
     pump!(host, jobs, MINUTE, {
-        host.phase_of("job-2") == Some(Phase::InReview) && host.renewals("job-1") >= 1
+        host.phase_of("job-2") == Some(Phase::InReview)
+            && host.agent_started("job-1")
+            && host.renewals("job-1") >= 1
     });
     host.fake.refuse_renewals("job-1", "not_claim_holder");
     let seen = host.renewals("job-1");
@@ -789,7 +793,9 @@ async fn the_home_of_an_agent_that_could_not_be_stopped_is_left_for_the_next_swe
     host.adapter
         .script("job-1", [Script::hangs().ignoring_sigterm().stop_failing()]);
     let running = host.start(1, DRAIN).await;
-    pump!(host, ["job-1"], MINUTE, host.renewals("job-1") >= 1);
+    pump!(host, ["job-1"], MINUTE, {
+        host.agent_started("job-1") && host.renewals("job-1") >= 1
+    });
     host.fake.refuse_renewals("job-1", "not_claim_holder");
     let seen = host.renewals("job-1");
     pump!(host, ["job-1"], MINUTE, host.renewals("job-1") > seen);

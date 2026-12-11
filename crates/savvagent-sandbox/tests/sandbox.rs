@@ -984,14 +984,37 @@ fn ac2_killing_the_runner_kills_the_sandbox() {
     assert_eq!(first, fs::read_to_string(&tick).unwrap_or_default());
 }
 
+/// Writes `text` to `path` as an executable script from a child process, so this process never
+/// holds a write descriptor to it. Another test thread's fork could inherit one, and the
+/// script's exec would then fail with ETXTBSY until that child execs (RUN-37).
+fn write_script(path: &Path, text: &str) {
+    use std::io::Write as _;
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("sh");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(text.as_bytes())
+        .expect("write the script");
+    assert!(
+        child.wait().expect("sh").success(),
+        "wrote {}",
+        path.display()
+    );
+}
+
 /// A world-writable tool directory with a world-writable file and a script: only the mount can
 /// stop the slot writing to it.
 fn tool_dir(f: &Fixture) -> PathBuf {
     let dir = f.root.join("tool");
     fs::create_dir_all(dir.join("bin")).expect("tool dir");
     let script = dir.join("bin").join("hello");
-    fs::write(&script, "#!/bin/sh\necho tool-ran\n").expect("script");
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod script");
+    write_script(&script, "#!/bin/sh\necho tool-ran\n");
     fs::write(dir.join("data"), "tool-data").expect("data");
     fs::set_permissions(dir.join("data"), fs::Permissions::from_mode(0o666)).expect("chmod data");
     for d in [&dir, &dir.join("bin")] {

@@ -326,6 +326,30 @@ mod tests {
     use super::{AuthError, KEYRING_ENV_PASSED, keyring_command, legacy_token_from, token_from};
     use crate::Secret;
 
+    /// Writes `text` to `path` as an executable script from a child process, so this process never
+    /// holds a write descriptor to it. Another test thread's fork could inherit one, and the
+    /// script's exec would then fail with ETXTBSY until that child execs (RUN-37).
+    fn write_script(path: &std::path::Path, text: &str) {
+        use std::io::Write as _;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("sh");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(text.as_bytes())
+            .expect("write the script");
+        assert!(
+            child.wait().expect("sh").success(),
+            "wrote {}",
+            path.display()
+        );
+    }
+
     #[test]
     fn the_keyring_helper_gets_a_bare_environment() {
         let out = keyring_command("/usr/bin/env").output().expect("env runs");
@@ -449,21 +473,18 @@ mod tests {
     /// label and the attributes.
     #[test]
     fn a_stored_secret_goes_on_stdin_only() {
-        use std::os::unix::fs::PermissionsExt as _;
         let tmp = tempfile::tempdir().expect("tempdir");
         let script = tmp.path().join("secret-tool");
         let args = tmp.path().join("args");
         let stdin = tmp.path().join("stdin");
-        std::fs::write(
+        write_script(
             &script,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\n",
                 args.display(),
                 stdin.display()
             ),
-        )
-        .expect("script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        );
         let secret = Secret::new("refresh-token-0123456789");
         super::keyring_store_with(
             script.to_str().expect("utf-8"),
