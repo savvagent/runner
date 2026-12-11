@@ -449,6 +449,39 @@ fn a_run_replays_the_recorded_stream_and_ends_with_exit() {
 }
 
 #[test]
+fn a_result_with_an_authentication_error_rejects_the_credential() {
+    // As claude 2.1.341 ended every start while the subscription token was invalid (RUN-43).
+    let failed = json!({
+        "type": "result", "subtype": "success", "is_error": true,
+        "api_error_status": 401, "api_error_type": "authentication_error",
+        "terminal_reason": "api_error", "total_cost_usd": 0, "num_turns": 1,
+        "result": "Failed to authenticate. API Error: 401 OAuth access token is invalid.",
+    })
+    .to_string();
+    let s = setup();
+    let launcher = FakeLauncher::new(
+        &s.root(),
+        [
+            Script::Replay(fixture(RUN_FIXTURE)),
+            Script::Print(failed, 1),
+        ],
+    );
+    let adapter = s.adapter(Arc::clone(&launcher));
+
+    let ok = adapter.start(s.request("contract")).expect("start");
+    until_exit(ok.as_ref());
+    assert!(!ok.credential_rejected(), "a successful run");
+
+    let rejected = adapter.start(s.request("contract")).expect("start");
+    let events = until_exit(rejected.as_ref());
+    assert!(
+        matches!(events.last(), Some(AgentEvent::Exit { code: Some(1), .. })),
+        "{events:?}"
+    );
+    assert!(rejected.credential_rejected());
+}
+
+#[test]
 fn argv_is_pinned_and_carries_no_job_text_or_key() {
     let s = setup();
     let launcher = FakeLauncher::new(&s.root(), [Script::Replay(fixture(RUN_FIXTURE))]);

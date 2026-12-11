@@ -32,6 +32,7 @@ pub(crate) fn dispatch_kind(err: &DispatchError) -> &'static str {
         DispatchError::State(_) => "the claims state file failed",
         DispatchError::UnknownSlot(_) => "unknown slot",
         DispatchError::NotHeld(_) => "no claim is held",
+        DispatchError::ClaimingStopped => "claiming has stopped",
     }
 }
 

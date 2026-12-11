@@ -6,12 +6,13 @@
 mod common;
 
 use std::os::unix::fs::PermissionsExt as _;
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::{REPO, dispatcher, minutes};
 use savvagent_runner_mcp::keeper::RENEW_EVERY;
 use savvagent_runner_mcp::testkit::FakeTower;
-use savvagent_runner_mcp::{FailureKind, LostReason, Resolution};
+use savvagent_runner_mcp::{DispatchError, FailureKind, LostReason, Resolution};
 use serde_json::json;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -249,6 +250,79 @@ async fn fail_job_carries_the_generation_token_and_failure_kind() {
         fake.attempts_named("renew_claim").is_empty(),
         "no renewal after resolving"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn repend_hands_the_job_back_with_only_its_token() {
+    let fake = FakeTower::new();
+    fake.add_job("job-1", "RUN-1", REPO);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let d = dispatcher(
+        &fake,
+        &tmp.path().join("state"),
+        &tmp.path().join("runs"),
+        1,
+    )
+    .await;
+    let handle = d.next_claim(1).await.expect("claims");
+    let token = fake.claim_of("job-1").expect("claimed").token;
+
+    d.resolve(&handle.job, Resolution::Repend)
+        .await
+        .expect("re-pends the job");
+
+    let call = &fake.calls_named("repend_job")[0].args;
+    assert_eq!(call, &json!({"job": "job-1", "claimToken": token}));
+    assert_eq!(fake.job_status("job-1"), Some("pending"));
+    assert!(fake.failure_of("job-1").is_none());
+    assert!(d.state().record("job-1").is_none());
+    sleep(minutes(30)).await;
+    assert!(
+        fake.attempts_named("renew_claim").is_empty(),
+        "no renewal after re-pending"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dispatcher_that_stopped_claiming_claims_nothing_more() {
+    let fake = FakeTower::new();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let d = Arc::new(
+        dispatcher(
+            &fake,
+            &tmp.path().join("state"),
+            &tmp.path().join("runs"),
+            1,
+        )
+        .await,
+    );
+    // A slot waiting for work, with nothing ready.
+    let waiting = tokio::spawn({
+        let d = Arc::clone(&d);
+        async move { d.next_claim(1).await }
+    });
+    sleep(Duration::from_secs(5)).await;
+    assert!(!d.claiming_stopped());
+    assert!(d.stop_claiming(), "the first call");
+    assert!(!d.stop_claiming(), "only the first call says so");
+    // It wakes from its idle wait at once, not at the next poll.
+    let ended = timeout(Duration::from_secs(1), waiting)
+        .await
+        .expect("wakes")
+        .expect("joins");
+    assert!(
+        matches!(ended, Err(DispatchError::ClaimingStopped)),
+        "{ended:?}"
+    );
+
+    fake.add_job("job-1", "RUN-1", REPO);
+    let again = d.next_claim(1).await;
+    assert!(
+        matches!(again, Err(DispatchError::ClaimingStopped)),
+        "{again:?}"
+    );
+    assert!(fake.calls_named("claim_jobs").is_empty());
+    assert_eq!(fake.job_status("job-1"), Some("pending"));
 }
 
 #[tokio::test(start_paused = true)]

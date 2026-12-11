@@ -33,6 +33,10 @@
 //! 8. relays the response back until the upstream closes, and stops soon after the client goes
 //!    away (the sandbox's end shuts its connections down).
 //!
+//! A response whose status is 401 or 403 means the model API refused the credential (RUN-43): the
+//! proxy remembers it ([`ModelProxy::credential_rejected`]), reading only the status line, so the
+//! runner can stop taking work no job could finish. The response body is relayed, never read.
+//!
 //! At most [`MAX_IN_FLIGHT`] requests run at once per proxy; past that the agent gets a 429 and
 //! retries. The token is good for nothing but this proxy, which lives as long as the agent run
 //! that made it. Errors the proxy writes itself are fixed text; nothing it returns or logs
@@ -46,7 +50,7 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use savvagent_sandbox::LoopbackService;
@@ -125,6 +129,8 @@ pub struct ModelProxy {
     token: String,
     upstream: Upstream,
     in_flight: Arc<AtomicUsize>,
+    /// Set once the model API answers 401 or 403 (see the module docs).
+    rejected: AtomicBool,
 }
 
 /// One of [`MAX_IN_FLIGHT`], given back on drop.
@@ -194,6 +200,7 @@ impl ModelProxy {
                 config: Arc::new(config),
             },
             in_flight: Arc::new(AtomicUsize::new(0)),
+            rejected: AtomicBool::new(false),
         })
     }
 
@@ -204,12 +211,20 @@ impl ModelProxy {
             token: new_token().expect("token"),
             upstream: Upstream::Plain(addr),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            rejected: AtomicBool::new(false),
         }
     }
 
     /// The run's token: what the agent sends as its API key. It opens this proxy only.
     pub fn token(&self) -> &str {
         &self.token
+    }
+
+    /// Whether the model API has answered 401 or 403 to a request this proxy sent: it refused
+    /// the credential, so no request through any proxy with it can succeed until the operator
+    /// replaces it (RUN-43).
+    pub fn credential_rejected(&self) -> bool {
+        self.rejected.load(Ordering::SeqCst)
     }
 
     fn host(&self) -> &str {
@@ -307,7 +322,10 @@ impl ModelProxy {
         // response is over.
         let relayed = relay_response(&mut upstream, &socket, &mut client);
         let _ = socket.shutdown(Shutdown::Both);
-        if sent.is_err() && relayed == 0 {
+        if matches!(relayed.status, Some(401 | 403)) {
+            self.rejected.store(true, Ordering::SeqCst);
+        }
+        if sent.is_err() && relayed.bytes == 0 {
             return refuse(&mut client, Refusal::Unreachable);
         }
         let _ = client.shutdown(Shutdown::Both);
@@ -373,7 +391,29 @@ impl LoopbackService for ModelProxy {
 /// How often a response the API is slow to send checks that the client is still there.
 const LIVENESS_CHECK: Duration = Duration::from_secs(5);
 
-/// Copy the upstream's response to the client; returns how many bytes were relayed. It stops when
+/// What [`relay_response`] passed on.
+struct Relayed {
+    /// How many bytes reached the client (at least 1 once the copy was cut short).
+    bytes: u64,
+    /// The response's status code, when its status line could be read.
+    status: Option<u16>,
+}
+
+/// The length of `HTTP/1.1 401`: enough of a status line to read its code.
+const STATUS_PREFIX: usize = 12;
+
+/// The status code of a response that starts `head` (`HTTP/1.x NNN`), if it is one.
+fn status_code(head: &[u8]) -> Option<u16> {
+    let rest = head.strip_prefix(b"HTTP/1.")?;
+    let (&minor, rest) = rest.split_first()?;
+    let code = rest.strip_prefix(b" ")?.get(..3)?;
+    if !minor.is_ascii_digit() || !code.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(code).ok()?.parse().ok()
+}
+
+/// Copy the upstream's response to the client, noting its status code. It stops when
 /// the upstream ends, when the client goes away (checked every [`LIVENESS_CHECK`] while the API
 /// is silent, so a generation for a sandbox that is gone is cut off soon, not at its next byte),
 /// or after [`IDLE_TIMEOUT`] of silence.
@@ -381,14 +421,20 @@ fn relay_response(
     upstream: &mut dyn ReadWrite,
     socket: &TcpStream,
     client: &mut UnixStream,
-) -> u64 {
+) -> Relayed {
     let _ = socket.set_read_timeout(Some(LIVENESS_CHECK));
     let mut buf = [0u8; 16 * 1024];
     let mut total = 0u64;
     let mut silent = Duration::ZERO;
+    // The first bytes only, for the status line; the rest of the response is never kept.
+    let mut head: Vec<u8> = Vec::with_capacity(STATUS_PREFIX);
+    let relayed = |bytes: u64, head: &[u8]| Relayed {
+        bytes,
+        status: status_code(head),
+    };
     loop {
         let n = match upstream.read(&mut buf) {
-            Ok(0) => return total,
+            Ok(0) => return relayed(total, &head),
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e)
@@ -399,16 +445,18 @@ fn relay_response(
             {
                 silent += LIVENESS_CHECK;
                 if silent >= IDLE_TIMEOUT || client_gone(client) {
-                    return total.max(1);
+                    return relayed(total.max(1), &head);
                 }
                 continue;
             }
-            Err(_) => return total,
+            Err(_) => return relayed(total, &head),
         };
         silent = Duration::ZERO;
+        let room = STATUS_PREFIX.saturating_sub(head.len()).min(n);
+        head.extend_from_slice(&buf[..room]);
         if client.write_all(&buf[..n]).is_err() {
             // The client is gone (or the sandbox ended and cut it off): stop reading the answer.
-            return total.max(1);
+            return relayed(total.max(1), &head);
         }
         total += n as u64;
     }
@@ -918,6 +966,61 @@ mod tests {
         assert!(!got.contains("127.0.0.1:3129"), "{got}");
         assert!(got.ends_with("\r\n\r\n{\"a\":1}"), "{got}");
         assert_eq!(got.matches("x-api-key").count(), 1);
+    }
+
+    #[test]
+    fn an_upstream_401_or_403_marks_the_credential_rejected() {
+        const UNAUTHORIZED: &[u8] = b"HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\n\
+            connection: close\r\n\r\n{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\
+            \"message\":\"OAuth access token is invalid\"}}";
+        const FORBIDDEN: &[u8] = b"HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\r\n{}";
+        for answer in [UNAUTHORIZED, FORBIDDEN] {
+            let (addr, _rx) = fake_upstream(answer);
+            let p = proxy(addr);
+            assert!(!p.credential_rejected());
+            let out = send(&p, &post(&format!("x-api-key: {}", p.token()), "{}"));
+            // The answer still reaches the agent whole: it reports the error itself.
+            assert_eq!(out.as_bytes(), answer);
+            assert!(p.credential_rejected(), "{out}");
+        }
+    }
+
+    #[test]
+    fn other_answers_and_the_proxys_own_refusals_leave_the_credential_alone() {
+        for answer in [
+            OK,
+            b"HTTP/1.1 429 Too Many Requests\r\nconnection: close\r\n\r\n{}".as_slice(),
+            b"HTTP/1.1 500 Internal Server Error\r\nconnection: close\r\n\r\n{}",
+            b"HTTP/1.1 529 Overloaded\r\nconnection: close\r\n\r\n{}",
+            b"garbage, not HTTP 401",
+        ] {
+            let (addr, _rx) = fake_upstream(answer);
+            let p = proxy(addr);
+            let _ = send(&p, &post(&format!("x-api-key: {}", p.token()), "{}"));
+            assert!(
+                !p.credential_rejected(),
+                "{}",
+                String::from_utf8_lossy(answer)
+            );
+        }
+        // A request the proxy refuses itself (a wrong run token) never reaches the API.
+        let (addr, _rx) = fake_upstream(b"HTTP/1.1 401 Unauthorized\r\n\r\n");
+        let p = proxy(addr);
+        let out = send(&p, &post("x-api-key: savvagent-run-wrong", "{}"));
+        assert!(out.starts_with("HTTP/1.1 401"), "{out}");
+        assert!(!p.credential_rejected());
+    }
+
+    #[test]
+    fn a_status_code_is_read_from_the_status_line_only() {
+        assert_eq!(status_code(b"HTTP/1.1 401"), Some(401));
+        assert_eq!(status_code(b"HTTP/1.0 403 Forbidden"), Some(403));
+        assert_eq!(status_code(b"HTTP/1.1 200 OK"), Some(200));
+        assert_eq!(status_code(b"HTTP/1.1 40"), None);
+        assert_eq!(status_code(b"HTTP/2 401"), None);
+        assert_eq!(status_code(b"HTTP/1.1 4x1"), None);
+        assert_eq!(status_code(b"xHTTP/1.1 401"), None);
+        assert_eq!(status_code(b""), None);
     }
 
     #[test]
@@ -1469,6 +1572,8 @@ mod tests {
             !out.contains("runner's model proxy"),
             "the proxy answered itself: {out}"
         );
+        // RUN-43: the real API's refusal is what marks the credential rejected.
+        assert!(p.credential_rejected());
     }
 
     #[test]

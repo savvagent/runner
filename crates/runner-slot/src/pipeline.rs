@@ -51,6 +51,9 @@ pub(crate) enum Ended {
     },
     /// The claim was lost (or the runner is stopping): the run's phase is left to the async half.
     Lost,
+    /// Phase `failed`: the model API refused the runner's credential (RUN-43). The job did
+    /// nothing wrong: hand it back, and stop claiming work no job could finish.
+    CredentialRejected,
 }
 
 /// Sent to the async half: post the phase notes up to the first `at_len` timeline entries, with
@@ -160,6 +163,10 @@ fn capped_prefix(prefix: &str) -> String {
     cut
 }
 
+/// The reason on the phase note of a run whose agent the model API refused (RUN-43).
+pub(crate) const CREDENTIAL_REJECTED: &str =
+    "the model API refused the runner's credential; the job is handed back";
+
 /// The fixed texts `fail_job` gets for a runner failure, by source: the detail goes only to the
 /// log and the run record.
 fn runner_error(source: &str) -> String {
@@ -248,6 +255,24 @@ impl Pipeline {
             kind,
             error,
         }
+    }
+
+    /// The model API refused the credential: the run ends here, before any retry or verify (a
+    /// missing report would otherwise spend the job's retry on an agent that never ran).
+    fn credential_rejected(&self) -> Ended {
+        tracing::warn!(job = %self.job, "the model API refused the credential; ending the run");
+        let recorded = self.run.append_event(&serde_json::json!({
+            "kind": "slot",
+            "action": "credential_rejected",
+        }));
+        if let Err(err) = recorded {
+            tracing::warn!(job = %self.job, error = %err, "could not record the refusal");
+        }
+        if let Err(err) = self.enter(Phase::Failed) {
+            tracing::error!(job = %self.job, error = %err, "could not mark the run failed");
+        }
+        self.progress(Some(CREDENTIAL_REJECTED));
+        Ended::CredentialRejected
     }
 
     /// The runner escalated (budget, scope, retries exhausted): a decision for a person.
@@ -440,6 +465,11 @@ impl Pipeline {
                         return self.tool_error("supervise", &err);
                     }
                 };
+                // Before the outcome is acted on: a refused credential is no reason to retry,
+                // escalate or verify. A stopped run is the claim's or the runner's to end.
+                if !matches!(outcome, Outcome::Stopped { .. }) && agent.credential_rejected() {
+                    return self.credential_rejected();
+                }
                 match outcome {
                     Outcome::Exited { .. } => {}
                     Outcome::Retry { context, note } => {

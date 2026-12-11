@@ -10,6 +10,10 @@
 //!   become [`AgentEvent::ToolResult`].
 //! - `result`: the process's totals (`usage`, `total_cost_usd`) become one [`AgentEvent::Usage`].
 //!
+//! A `result` whose `api_error_status` is 401 or 403, or whose `api_error_type` is
+//! `authentication_error`, also says the model API refused the credential ([`rejects_credential`],
+//! RUN-43).
+//!
 //! Every other type (`system`, `rate_limit_event`, ...) and every unknown block is ignored, so a
 //! new event kind in a supported version doesn't break a run.
 
@@ -87,6 +91,21 @@ pub fn map_line(line: &str, at: OffsetDateTime) -> Option<Vec<AgentEvent>> {
         _ => {}
     }
     Some(events)
+}
+
+/// Whether `line` is a `result` saying the model API refused the credential: `api_error_status`
+/// 401 or 403, or `api_error_type` `authentication_error` (what claude 2.1.341 writes when the
+/// key or token is invalid). Only those two fields are read, never the error's text.
+pub fn rejects_credential(line: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    if value.get("type").and_then(Value::as_str) != Some("result") {
+        return false;
+    }
+    let status = value.get("api_error_status").and_then(Value::as_u64);
+    let kind = value.get("api_error_type").and_then(Value::as_str);
+    matches!(status, Some(401 | 403)) || kind == Some("authentication_error")
 }
 
 fn content_blocks(obj: &serde_json::Map<String, Value>) -> impl Iterator<Item = &Value> {
@@ -187,6 +206,31 @@ mod tests {
         assert_eq!(map_line("not json", at), None);
         assert_eq!(map_line("[1,2]", at), None);
         assert_eq!(map_line(r#"{"type":"rate_limit_event"}"#, at), Some(vec![]));
+    }
+
+    #[test]
+    fn an_authentication_error_result_rejects_the_credential() {
+        // The fields claude 2.1.341 wrote when the subscription token was invalid (RUN-43).
+        let invalid = json!({
+            "type": "result", "subtype": "success", "is_error": true,
+            "api_error_status": 401, "api_error_type": "authentication_error",
+            "terminal_reason": "api_error", "total_cost_usd": 0, "num_turns": 1,
+            "result": "Failed to authenticate. API Error: 401 OAuth access token is invalid.",
+        });
+        assert!(rejects_credential(&invalid.to_string()));
+        let forbidden = json!({"type": "result", "is_error": true, "api_error_status": 403});
+        assert!(rejects_credential(&forbidden.to_string()));
+        let by_type = json!({"type": "result", "api_error_type": "authentication_error"});
+        assert!(rejects_credential(&by_type.to_string()));
+
+        let success = json!({"type": "result", "is_error": false, "api_error_status": null});
+        let overloaded = json!({"type": "result", "is_error": true, "api_error_status": 529,
+            "api_error_type": "overloaded_error"});
+        let not_a_result = json!({"type": "assistant", "api_error_status": 401});
+        for line in [success, overloaded, not_a_result] {
+            assert!(!rejects_credential(&line.to_string()), "{line}");
+        }
+        assert!(!rejects_credential("not json \"api_error_status\":401"));
     }
 
     #[test]

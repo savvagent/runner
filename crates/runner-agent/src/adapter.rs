@@ -232,6 +232,12 @@ pub trait AgentRun: Send {
     /// Every event of the run, across resumes, in order. Each agent process ends with one
     /// [`AgentEvent::Exit`]. The channel stays open for the life of the run.
     fn events(&self) -> &Receiver<AgentEvent>;
+    /// Whether the model API refused the run's credential (a 401 or 403, RUN-43): no attempt of
+    /// any job can succeed until the operator replaces it. Read once the agent has exited. The
+    /// default never says so.
+    fn credential_rejected(&self) -> bool {
+        false
+    }
     /// Continue the same session with a new message, once the agent has exited. The message is
     /// sent as is: build any message holding text the runner didn't write with
     /// [`contract::resume_message`](crate::contract::resume_message).

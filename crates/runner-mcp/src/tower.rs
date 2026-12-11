@@ -352,6 +352,17 @@ impl TowerApi {
         Ok(out.job)
     }
 
+    /// `repend_job` for a claim this runner holds: the job goes back to pending, claimable by
+    /// anyone, with its attempt count kept (RUN-43). Only the job and the claim's token are sent:
+    /// the tool takes no `expectedAttempts`. The answer is not read beyond success.
+    pub async fn repend_job(&self, claim: &ClaimRef) -> Result<(), McpError> {
+        let args = json!({
+            "job": claim.job,
+            "claimToken": claim.claim_token.expose(),
+        });
+        self.client.call_tool("repend_job", args).await.map(drop)
+    }
+
     /// `fail_job` for a claim that came back without a token (Tower accepts that only for a
     /// claim that has none).
     pub async fn fail_job_without_token(
