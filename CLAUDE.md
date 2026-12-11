@@ -8,7 +8,8 @@ Savvagent only over the public MCP endpoint.
 ## Layout
 
 - `crates/savvagent-runner/`: the `savvagent-runner` binary crate: `run` (the host config in
-  `host_config.rs`, the wiring in `run.rs`) and the run-store readers `status`, `show`, `logs`.
+  `host_config.rs`, the wiring in `run.rs`, the redacted stderr log in `log.rs`) and the run-store
+  readers `status`, `show`, `logs`.
 - `crates/runner-config/`: `savvagent-runner-config`, the typed and validated
   `.savvagent/runner.toml`.
 - `crates/run-store/`: `savvagent-run-store`, the private per-job run record (0700/0600, phase

@@ -145,6 +145,14 @@ Then start it, for example under a systemd user service:
 savvagent-runner run
 ```
 
+The runner logs to stderr, one line per event (under systemd, the journal picks it up): why a
+claim was released, a renewal refused, a job failed. `SAVVAGENT_RUNNER_LOG` sets the level, in
+the `tracing` targets syntax (`warn`, or `warn,savvagent_runner_mcp=debug`); the default is
+`info`. Every log line and panic message goes through the run store's redactor after it is
+formatted, so none of the three secrets (or any other registered token or known token shape)
+reaches them, and control characters are escaped, so text from a job cannot break a line. The
+runner's own startup and shutdown messages (`savvagent-runner: ...`) never carry a secret.
+
 The runner reads the three secrets first and registers them with the run store's redactor, then
 builds every slot's sandbox and checks the `claude` version, and only then registers its agent
 identities with Savvagent, so a bad host fails before it claims anything. It needs

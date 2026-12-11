@@ -7,6 +7,7 @@
 
 mod commands;
 mod host_config;
+mod log;
 mod run;
 
 use std::io::{self, IsTerminal as _, Write as _};
