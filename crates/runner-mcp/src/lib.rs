@@ -7,16 +7,17 @@
 //!
 //! The unified MCP host is stateless (no `Mcp-Session-Id`). Tower derives the caller's session
 //! from the verified token alone: `client:<oauth client id>` for an OAuth client, otherwise
-//! `token:<token id>`. The runner authenticates with a bearer API token, so its session is the
-//! token's, and it is the same session after a restart as long as the token is the same. That is
-//! what lets a restarted runner renew, fail or resume the claims it held. Rotating the token
-//! starts a new session: claims held under the old one can no longer be acted on.
+//! `token:<token id>`. The runner signs in as an OAuth client ([`oauth`], RUN-36: Tracker refuses
+//! personal tokens), so its session is its client's, and it is the same session across access
+//! token refreshes and restarts. That is what lets a restarted runner renew, fail or resume the
+//! claims it held. A new client (a `login` that had to register again) starts a new session:
+//! claims held under the old one can no longer be acted on.
 //!
 //! # Secrets
 //!
-//! The API token is read from `SAVVAGENT_TOKEN` or the keyring ([`auth`]), never argv. Every
-//! token is a [`Secret`]: no `Display`, no `Serialize`, a redacted `Debug`. Claim tokens are
-//! written only to the 0600 state file ([`state`]).
+//! The refresh token is read from the keyring ([`auth`]), never argv; access tokens live in
+//! memory ([`oauth::Session`]). Every token is a [`Secret`]: no `Display`, no `Serialize`, a
+//! redacted `Debug`. Claim tokens are written only to the 0600 state file ([`state`]).
 
 pub mod auth;
 pub mod backoff;
