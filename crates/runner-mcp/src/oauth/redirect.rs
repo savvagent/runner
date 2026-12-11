@@ -225,7 +225,14 @@ impl LoopbackListener {
                             tokio::time::sleep(Duration::from_millis(50)).await;
                             continue;
                         };
-                        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                        while tasks.try_join_next().is_some() {}
+                        // All slots busy: wait a moment for one rather than drop the browser.
+                        let Ok(Ok(permit)) = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            Arc::clone(&slots).acquire_owned(),
+                        )
+                        .await
+                        else {
                             continue;
                         };
                         let (expect, tx) = (Arc::clone(&expect), tx.clone());

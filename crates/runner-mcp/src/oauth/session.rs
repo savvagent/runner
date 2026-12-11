@@ -48,7 +48,7 @@ fn refresh_at(now: Instant, lifetime: Option<Duration>) -> Option<Instant> {
 /// A refresh runs in its own task, which the caller only awaits: a caller that is dropped (a
 /// request raced against shutdown) cannot interrupt the exchange, the keyring write or the
 /// switch to the new tokens, so a rotated refresh token is never lost and a spent one never
-/// sent again.
+/// sent again. A session is used from within a tokio runtime.
 pub struct Session {
     inner: Arc<Inner>,
 }

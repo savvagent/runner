@@ -226,7 +226,12 @@ pub async fn login(
                 issuer: meta.issuer.to_string(),
                 resource: meta.resource.to_string(),
             })
-            .map_err(ctx("state directory"))?;
+            .map_err(|err| {
+                RunError::new(format!(
+                    "the refresh token was stored, but the client record was not ({err}); run \
+                     `savvagent-runner login` again"
+                ))
+            })?;
     }
     Ok(LoggedIn {
         issuer: meta.issuer.to_string(),
