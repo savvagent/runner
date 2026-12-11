@@ -256,6 +256,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 .collect(),
             egress: Vec::new(),
             expose: self.install_dir().into_iter().collect(),
+            expose_read_only: Vec::new(),
             services: Vec::new(),
         };
         let mut proc = self
@@ -333,6 +334,8 @@ impl AgentAdapter for ClaudeCodeAdapter {
             agent_home: req.agent_home,
             timeout: req.timeout,
             extra_egress: req.extra_egress,
+            extra_expose: req.extra_expose,
+            extra_env: req.extra_env,
             max_budget_usd: req.max_budget_usd,
             transcript,
             model,
@@ -435,6 +438,8 @@ pub struct ClaudeRun {
     agent_home: PathBuf,
     timeout: Duration,
     extra_egress: Vec<String>,
+    extra_expose: Vec<PathBuf>,
+    extra_env: Vec<(String, OsString)>,
     max_budget_usd: Option<f64>,
     transcript: Option<Arc<Transcript>>,
     /// The run's model endpoint: one token for every process of the run, gone with the run.
@@ -506,6 +511,16 @@ impl ClaudeRun {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), OsString::from(v))),
         );
+        // The repository's variables go first, and never replace one of the adapter's: a
+        // `CLAUDE_CONFIG_DIR` or `ANTHROPIC_BASE_URL` from configuration would move the agent's
+        // state or its model traffic.
+        let repo_env: Vec<(String, OsString)> = self
+            .extra_env
+            .iter()
+            .filter(|(name, _)| !env.iter().any(|(own, _)| own == name))
+            .cloned()
+            .collect();
+        env.splice(0..0, repo_env);
         let model: Arc<dyn savvagent_sandbox::LoopbackService> = self.model.clone();
         LaunchSpec {
             program: self.config.program.clone(),
@@ -515,6 +530,7 @@ impl ClaudeRun {
             env,
             egress: self.extra_egress.clone(),
             expose: self.install_dir.iter().cloned().collect(),
+            expose_read_only: self.extra_expose.clone(),
             services: vec![(MODEL_PORT, model)],
         }
     }

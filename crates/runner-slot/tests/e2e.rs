@@ -7,10 +7,12 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use common::*;
 use savvagent_run_store::Phase;
+use savvagent_runner_slot::{EnvValue, RepoSandbox};
 use serde_json::json;
 
 const DRAIN: Duration = Duration::from_millis(300);
@@ -42,6 +44,118 @@ fn evidence_kinds(host: &Host, key: &str) -> Vec<(String, String)> {
             )
         })
         .collect()
+}
+
+/// RUN-28 AC-1: a repository configured with an egress host, a read-only toolchain and variables
+/// gets all of them in its bootstrap and base gate (prepare), its quick gate (verify), its full
+/// gate (deliver) and its agent; `{job_cache}` resolves to the job's cache directory in each,
+/// which is not the agent's home.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn the_repos_egress_and_toolchain_reach_every_sandbox() {
+    let host = Host::new("");
+    let rustup = PathBuf::from("/opt/rustup");
+    let cargo_bin = PathBuf::from("/opt/cargo/bin");
+    *host.sandbox.lock().unwrap() = RepoSandbox {
+        egress: vec!["index.crates.io".into(), "static.crates.io".into()],
+        expose: vec![rustup.clone(), cargo_bin.clone()],
+        path: vec![cargo_bin.clone()],
+        env: vec![
+            (
+                "RUSTUP_HOME".into(),
+                EnvValue::Literal("/opt/rustup".into()),
+            ),
+            ("CARGO_HOME".into(), EnvValue::InJobCache("cargo".into())),
+        ],
+    };
+    host.add_job("job-1", "RUN-42");
+    host.adapter.script("job-1", [Script::delivers()]);
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("awaiting-deploy")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+    assert_eq!(host.phase("job-1"), Phase::Done);
+
+    let job_cache = host.workshop.home_root().join("job-1.cache");
+    let cargo_home = job_cache.join("cargo").display().to_string();
+    let commands = host.workshop.commands.lock().unwrap().clone();
+    let phases: Vec<&str> = commands.iter().map(|(phase, _)| *phase).collect();
+    assert_eq!(phases, ["prepare", "gate", "full"]);
+    for (phase, command) in &commands {
+        assert!(command.egress.allows("index.crates.io", 443), "{phase}");
+        assert!(command.egress.allows("static.crates.io", 443), "{phase}");
+        assert!(!command.egress.allows("github.com", 443), "{phase}");
+        assert_eq!(
+            command.expose_read_only,
+            [rustup.clone(), cargo_bin.clone()],
+            "{phase}"
+        );
+        assert!(command.expose.is_empty(), "{phase}: nothing writable");
+        let env = format!("{:?}", command.env);
+        for name in ["PATH", "RUSTUP_HOME", "CARGO_HOME"] {
+            assert!(env.contains(name), "{phase}: {name} in {env}");
+        }
+    }
+
+    let sandboxes = host.adapter.sandboxes.lock().unwrap().clone();
+    assert_eq!(sandboxes.len(), 1);
+    let (egress, expose, env) = &sandboxes[0];
+    assert_eq!(egress, &["index.crates.io", "static.crates.io"]);
+    assert_eq!(expose, &[rustup.clone(), cargo_bin.clone()]);
+    let env: Vec<(String, String)> = env
+        .iter()
+        .map(|(n, v)| (n.clone(), v.to_string_lossy().into_owned()))
+        .collect();
+    assert_eq!(
+        env,
+        [
+            (
+                "PATH".to_owned(),
+                format!("/opt/cargo/bin:{}", savvagent_sandbox::DEFAULT_PATH)
+            ),
+            ("RUSTUP_HOME".to_owned(), "/opt/rustup".to_owned()),
+            ("CARGO_HOME".to_owned(), cargo_home),
+        ]
+    );
+    // The cache was made before prepare, so the bootstrap can use it; the agent's home after,
+    // so no repository command saw it; both are removed with the job.
+    let events = host.workshop.events.lock().unwrap().clone();
+    let at = |e: &str| events.iter().position(|x| x == e);
+    assert!(
+        at("job_cache:job-1").expect("cache made") < at("prepare").expect("prepared"),
+        "{events:?}"
+    );
+    assert!(
+        at("prepare").expect("prepared") < at("agent_home:job-1").expect("home made"),
+        "{events:?}"
+    );
+    assert_eq!(*host.workshop.caches_released.lock().unwrap(), [job_cache]);
+    assert_eq!(host.workshop.homes_released.lock().unwrap().len(), 1);
+}
+
+/// RUN-28: with no sandbox settings (the default), no command gets egress or an exposure.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_repo_without_sandbox_settings_gets_no_egress() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-42");
+    host.adapter.script("job-1", [Script::delivers()]);
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("awaiting-deploy")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+    for (phase, command) in host.workshop.commands.lock().unwrap().iter() {
+        assert!(command.egress.is_empty(), "{phase}");
+        assert!(command.expose_read_only.is_empty(), "{phase}");
+    }
+    let sandboxes = host.adapter.sandboxes.lock().unwrap().clone();
+    assert!(
+        sandboxes
+            .iter()
+            .all(|(e, x, v)| e.is_empty() && x.is_empty() && v.is_empty())
+    );
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -655,7 +769,16 @@ async fn every_slot_home_is_swept_once_before_any_job_starts() {
     assert!(!stale.exists());
     assert!(!host.workshop.home_root().join("stray-file").exists());
     let events = host.workshop.events.lock().unwrap().clone();
-    assert_eq!(events, ["sweep", "sweep", "agent_home:job-1"]);
+    assert_eq!(
+        events,
+        [
+            "sweep",
+            "sweep",
+            "job_cache:job-1",
+            "prepare",
+            "agent_home:job-1"
+        ]
+    );
     host.assert_resolved_once("job-1", "RUN-63");
 }
 
@@ -680,6 +803,7 @@ async fn the_home_of_an_agent_that_could_not_be_stopped_is_left_for_the_next_swe
     // SIGKILL failed, so the process may be running: its home is not removed under it.
     assert_eq!(host.adapter.log("job-1").names(), ["terminate", "stop"]);
     assert!(host.workshop.homes_released.lock().unwrap().is_empty());
+    assert!(host.workshop.caches_released.lock().unwrap().is_empty());
     let home = host.workshop.home_root().join("job-1");
     assert!(home.is_dir(), "the home was left");
     host.assert_not_resolved("job-1", "RUN-64");

@@ -19,8 +19,10 @@ use savvagent_runner_supervisor::Handoff;
 use savvagent_runner_verify::{ExecutorSandbox, GateSandbox};
 use savvagent_sandbox::Executor;
 
-/// What [`Workshop::prepare`] is asked: [`PrepareRequest`] without the sandbox command, which
-/// the workshop owns.
+use crate::sandbox::RepoSandbox;
+
+/// What [`Workshop::prepare`] is asked: [`PrepareRequest`], with the job's own sandbox command
+/// (the workshop owns only the executor).
 #[derive(Debug, Clone, Copy)]
 pub struct PrepareInputs<'a> {
     /// The runner's clone of the repository.
@@ -30,6 +32,9 @@ pub struct PrepareInputs<'a> {
     /// Where to create the worktree: absolute, not yet existing, in an existing directory.
     pub worktree: &'a Path,
     pub branch: BranchInputs<'a>,
+    /// The environment, egress and read-only directories of the bootstrap and the gate: the
+    /// repository's, from [`RepoSandbox::command`](crate::RepoSandbox::command).
+    pub command: &'a SandboxCommand,
     /// The job's run record.
     pub run: &'a Run,
 }
@@ -52,13 +57,18 @@ pub trait Workshop: Send + Sync {
     fn discard(&self, repo: &Path, worktree: &Path, branch: &str) -> Result<(), PrepareError>;
     /// Moves the worktree between the slot and the runner.
     fn handoff(&self) -> Arc<dyn Handoff>;
-    /// The quick gate and evidence commands, for verify.
-    fn gate_sandbox(&self) -> Box<dyn GateSandbox + '_>;
-    /// `gate.full`, for deliver.
-    fn full_gate(&self) -> Box<dyn FullGate + '_>;
+    /// The quick gate and evidence commands, for verify, run with `command`.
+    fn gate_sandbox<'a>(&'a self, command: &'a SandboxCommand) -> Box<dyn GateSandbox + 'a>;
+    /// `gate.full`, for deliver, run with `command`.
+    fn full_gate<'a>(&'a self, command: &'a SandboxCommand) -> Box<dyn FullGate + 'a>;
     /// A fresh, empty agent home for `run`'s job, owned by the slot: where the agent keeps its
     /// configuration and sessions. Any leftover of an earlier job of the same id is replaced.
     fn agent_home(&self, run: &Run) -> Result<PathBuf, HomeError>;
+    /// A fresh, empty directory for `run`'s job, owned by the slot, for the repository's tool
+    /// caches (a `{job_cache}` variable of the host configuration). Made before the bootstrap,
+    /// so it is not the agent home: the repository's commands must not seed the agent's
+    /// configuration. Removed with [`Workshop::release_agent_home`].
+    fn job_cache(&self, run: &Run) -> Result<PathBuf, HomeError>;
     /// Removes `home` (made by [`Workshop::agent_home`]) at the end of the job.
     fn release_agent_home(&self, home: &Path) -> Result<(), HomeError>;
     /// Takes back and removes everything under the slot's home: what an earlier runner (or a
@@ -70,17 +80,28 @@ pub trait Workshop: Send + Sync {
 /// The real [`Workshop`]: the slot's sandbox [`Executor`].
 pub struct ExecutorWorkshop {
     exec: Arc<Executor>,
-    command: SandboxCommand,
 }
 
 impl ExecutorWorkshop {
-    /// `command` is the environment, egress and exposed directories every repo command gets.
-    pub fn new(exec: Arc<Executor>, command: SandboxCommand) -> Self {
-        Self { exec, command }
+    /// What each repo command gets besides the executor comes with the call: it is the job's
+    /// repository's.
+    pub fn new(exec: Arc<Executor>) -> Self {
+        Self { exec }
     }
 
     pub fn executor(&self) -> &Arc<Executor> {
         &self.exec
+    }
+
+    /// `name` under the slot's home, empty and owned by the slot; any leftover is replaced.
+    fn fresh_slot_dir(&self, name: &str) -> Result<PathBuf, HomeError> {
+        let dir = self.exec.config().slot_home.join(name);
+        if std::fs::symlink_metadata(&dir).is_ok() {
+            self.release_agent_home(&dir)?;
+        }
+        std::fs::create_dir_all(&dir)?;
+        self.exec.prepare_home(&dir)?;
+        Ok(dir)
     }
 }
 
@@ -94,7 +115,7 @@ impl Workshop for ExecutorWorkshop {
                 default_branch: req.default_branch,
                 worktree: req.worktree,
                 branch: req.branch,
-                command: &self.command,
+                command: req.command,
                 run: req.run,
             },
         )
@@ -108,29 +129,28 @@ impl Workshop for ExecutorWorkshop {
         self.exec.clone()
     }
 
-    fn gate_sandbox(&self) -> Box<dyn GateSandbox + '_> {
+    fn gate_sandbox<'a>(&'a self, command: &'a SandboxCommand) -> Box<dyn GateSandbox + 'a> {
         Box::new(ExecutorSandbox {
             exec: &self.exec,
-            command: &self.command,
+            command,
         })
     }
 
-    fn full_gate(&self) -> Box<dyn FullGate + '_> {
+    fn full_gate<'a>(&'a self, command: &'a SandboxCommand) -> Box<dyn FullGate + 'a> {
         Box::new(ExecutorFullGate {
             exec: &self.exec,
-            command: &self.command,
+            command,
         })
     }
 
     /// `<slot home>/<job>`, handed to the slot: under the slot's home, so the sandbox sees it.
     fn agent_home(&self, run: &Run) -> Result<PathBuf, HomeError> {
-        let home = self.exec.config().slot_home.join(run.job());
-        if std::fs::symlink_metadata(&home).is_ok() {
-            self.release_agent_home(&home)?;
-        }
-        std::fs::create_dir_all(&home)?;
-        self.exec.prepare_home(&home)?;
-        Ok(home)
+        self.fresh_slot_dir(run.job())
+    }
+
+    /// `<job>.cache`: a job id is `[A-Za-z0-9][A-Za-z0-9_-]*`, so it never names an agent home.
+    fn job_cache(&self, run: &Run) -> Result<PathBuf, HomeError> {
+        self.fresh_slot_dir(&format!("{}.cache", run.job()))
     }
 
     fn release_agent_home(&self, home: &Path) -> Result<(), HomeError> {
@@ -192,6 +212,9 @@ pub struct RepoTools {
     pub default_branch: String,
     pub pusher: Arc<dyn Pusher>,
     pub forge: Arc<dyn Forge>,
+    /// Egress, read-only directories and variables for every command of this repository's jobs
+    /// (bootstrap, gates, evidence and the agent), from the operator's host configuration.
+    pub sandbox: RepoSandbox,
 }
 
 impl std::fmt::Debug for RepoTools {
@@ -201,6 +224,7 @@ impl std::fmt::Debug for RepoTools {
             .field("clone", &self.clone)
             .field("remote", &self.remote)
             .field("default_branch", &self.default_branch)
+            .field("sandbox", &self.sandbox)
             .finish_non_exhaustive()
     }
 }

@@ -82,6 +82,8 @@ fn live_claude_reads_a_file_in_the_sandbox() {
             contract: "Read note.txt with the Read tool and reply with its first line only.".into(),
             timeout: Duration::from_secs(180),
             extra_egress: vec![],
+            extra_expose: vec![],
+            extra_env: vec![],
             max_budget_usd: Some(0.5),
             transcript: None,
         })
@@ -166,6 +168,8 @@ fn live_the_model_api_is_reached_through_the_runner() {
             contract: "Reply with the word ok.".into(),
             timeout: Duration::from_secs(180),
             extra_egress: vec![],
+            extra_expose: vec![],
+            extra_env: vec![],
             max_budget_usd: Some(0.05),
             transcript: Some(job.clone()),
         })

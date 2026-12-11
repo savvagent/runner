@@ -60,9 +60,11 @@ pub mod notes;
 mod pipeline;
 mod review;
 mod runner;
+pub mod sandbox;
 pub mod seams;
 
 pub use job::{JobEnd, JobEnv, RunnerSettings, run_job};
 pub use review::{MAX_REVIEW_FAILURES, RETRY_WAIT, ReviewTask};
 pub use runner::{CLAIM_RETRY_WAIT, Runner, RunnerError};
+pub use sandbox::{EnvValue, RepoSandbox};
 pub use seams::{ExecutorWorkshop, HomeError, PrepareInputs, RepoTools, SlotTools, Workshop};

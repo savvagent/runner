@@ -57,12 +57,8 @@ pub struct SandboxConfig {
 impl SandboxConfig {
     pub fn new(slot: SlotIds, slot_home: PathBuf, helper: PathBuf, runtime_dir: PathBuf) -> Self {
         let mut hide = vec![PathBuf::from("/run")];
-        // The passwd entry first: `$HOME` may be unset or point elsewhere, and a home left
-        // visible must not depend on the runner's environment.
-        let uid = rustix::process::getuid().as_raw();
-        let homes = [passwd_home(uid), process_env("HOME").map(PathBuf::from)];
-        for home in homes.into_iter().flatten() {
-            if home.is_absolute() && home != Path::new("/") && !hide.contains(&home) {
+        for home in runner_homes() {
+            if !hide.contains(&home) {
                 hide.insert(0, home);
             }
         }
@@ -95,6 +91,7 @@ pub struct ExecRequest {
     env: EnvPolicy,
     egress: EgressAllowlist,
     expose: Vec<PathBuf>,
+    expose_read_only: Vec<PathBuf>,
     stdin: Option<Vec<u8>>,
     parent_env: Option<HashMap<String, OsString>>,
     services: Vec<(u16, Arc<dyn LoopbackService>)>,
@@ -112,6 +109,7 @@ impl ExecRequest {
             env: EnvPolicy::new(),
             egress: EgressAllowlist::new(),
             expose: Vec::new(),
+            expose_read_only: Vec::new(),
             stdin: None,
             parent_env: None,
             services: Vec::new(),
@@ -142,6 +140,14 @@ impl ExecRequest {
     /// path (a toolchain under the runner's home, say). Unix permissions still apply.
     pub fn expose(mut self, dir: impl Into<PathBuf>) -> Self {
         self.expose.push(dir.into());
+        self
+    }
+
+    /// Make a directory visible in the sandbox at the same path, read-only (a toolchain under the
+    /// runner's home, say): mounted read-only, nosuid and nodev, without any mount nested inside
+    /// it. Every component must be a real directory (no symlink), as for [`ExecRequest::expose`].
+    pub fn expose_read_only(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.expose_read_only.push(dir.into());
         self
     }
 
@@ -177,6 +183,7 @@ impl std::fmt::Debug for ExecRequest {
             .field("env", &self.env)
             .field("egress", &self.egress)
             .field("expose", &self.expose)
+            .field("expose_read_only", &self.expose_read_only)
             .field("stdin_bytes", &self.stdin.as_ref().map(Vec::len))
             .field(
                 "service_ports",
@@ -240,6 +247,24 @@ fn find_tool(name: &str) -> Result<PathBuf> {
                 "{name} is not installed in /usr/bin, /bin, /usr/sbin or /sbin"
             ))
         })
+}
+
+/// The runner's homes, which [`SandboxConfig::new`] hides: the one in `/etc/passwd` and `$HOME`
+/// when it differs, each absolute and not `/`. The passwd entry first: `$HOME` may be unset or
+/// point elsewhere, and a home left visible must not depend on the runner's environment. A
+/// check of what may be exposed must cover every one of them.
+pub fn runner_homes() -> Vec<PathBuf> {
+    let uid = rustix::process::getuid().as_raw();
+    let mut homes = Vec::new();
+    for home in [passwd_home(uid), process_env("HOME").map(PathBuf::from)]
+        .into_iter()
+        .flatten()
+    {
+        if home.is_absolute() && home != Path::new("/") && !homes.contains(&home) {
+            homes.push(home);
+        }
+    }
+    homes
 }
 
 /// An absolute path to a directory with no symlink anywhere in it. The helper checks again right
@@ -434,8 +459,20 @@ impl Executor {
     /// [`SandboxedChild`]. The timeout runs from now; dropping the child kills the sandbox.
     pub fn spawn(&self, req: &ExecRequest) -> Result<SandboxedChild> {
         absolute_dir("cwd", &req.cwd)?;
-        for dir in &req.expose {
+        for dir in req.expose.iter().chain(&req.expose_read_only) {
             absolute_dir("exposed path", dir)?;
+        }
+        // Mounting it back would undo the hiding of everything under a hidden directory.
+        if let Some(dir) = req.expose_read_only.iter().find(|dir| {
+            self.config
+                .hide
+                .iter()
+                .any(|hidden| hidden.starts_with(dir))
+        }) {
+            return Err(Error::Invalid(format!(
+                "a read-only exposure must not contain a hidden directory: {}",
+                dir.display()
+            )));
         }
         absolute_dir("slot_home", &self.config.slot_home)?;
         if req.program.is_empty() {
@@ -502,8 +539,14 @@ impl Executor {
         let mut exposed: Vec<&Path> = vec![&req.cwd, &self.config.slot_home];
         exposed.extend(req.expose.iter().map(PathBuf::as_path));
         exposed.dedup();
-        for p in exposed {
+        for p in &exposed {
             cmd.arg("--expose").arg(p);
+        }
+        // A path exposed writable as well (the cwd, the slot's home) stays writable.
+        for p in &req.expose_read_only {
+            if !exposed.contains(&p.as_path()) {
+                cmd.arg("--expose-ro").arg(p);
+            }
         }
         cmd.arg("--cwd").arg(&req.cwd);
         cmd.arg("--").arg(&req.program).args(&req.args);

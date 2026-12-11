@@ -1,0 +1,35 @@
+# The runner's own jobs: what `savvagent-runner run` does when it takes work on this repository.
+#
+# The commands run in the runner's sandbox, which needs the operator's host configuration to
+# expose the Rust toolchain and allow crates.io (README, "Running the runner on this
+# repository"). Two things differ from `just ci`:
+#
+# - The sandbox has no nested user namespaces, so the tests that start real sandboxes (the
+#   savvagent-sandbox, runner-prepare and runner-verify integration tests) cannot run inside it.
+#   The gates run every other test; CI runs all of them on the pull request.
+# - cargo-deny is left to CI: it fetches the advisory database from github.com, which the
+#   sandbox does not reach. CI's `deny` check gates every pull request, and a person merges.
+#
+# The sandbox points the proxy variables at its egress proxy, which carries HTTPS only. The tests
+# that talk plain HTTP to a server they start on loopback (runner-mcp's) reach it directly, so
+# loopback is exempted for the test runs.
+
+bootstrap = []
+
+[gate]
+quick = "export NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 && cargo test --locked --workspace --exclude savvagent-sandbox --exclude savvagent-runner-prepare --exclude savvagent-runner-verify && cargo test --locked -p savvagent-sandbox --lib --bins && cargo test --locked -p savvagent-runner-prepare --lib && cargo test --locked -p savvagent-runner-verify --lib --test verify"
+full = "export NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 && cargo fmt --all --check && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo test --locked --workspace --exclude savvagent-sandbox --exclude savvagent-runner-prepare --exclude savvagent-runner-verify && cargo test --locked -p savvagent-sandbox --lib --bins && cargo test --locked -p savvagent-runner-prepare --lib && cargo test --locked -p savvagent-runner-verify --lib --test verify"
+quick_timeout_minutes = 30
+full_timeout_minutes = 45
+
+[scope]
+allow = ["crates/**", "README.md", "CLAUDE.md", "Cargo.toml", "Cargo.lock", "justfile"]
+# CI, this file, the dependency policy and the pinned toolchain are a person's to change.
+deny = [".github/**", ".savvagent/**", "deny.toml", "rust-toolchain.toml"]
+
+[budget]
+per_job_usd = 15
+
+[handoff]
+merge = "human"
+after_merge = "close"

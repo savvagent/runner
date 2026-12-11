@@ -85,6 +85,8 @@ struct Cleanup<'a> {
     pipeline: &'a Pipeline,
     worktree: Option<(PathBuf, String)>,
     home: Option<PathBuf>,
+    /// The job's cache directory (`{job_cache}`), removed like the home.
+    cache: Option<PathBuf>,
     /// Set when an agent could not be stopped (its process may be running): its home is left
     /// where it is, for the next start's sweep, because removing it under a live process would
     /// let it keep (or recreate) what it can reach.
@@ -99,6 +101,7 @@ impl<'a> Cleanup<'a> {
             pipeline,
             worktree: None,
             home: None,
+            cache: None,
             stop_failed: Arc::new(AtomicBool::new(false)),
             keep_worktree: false,
         }
@@ -118,6 +121,13 @@ impl Drop for Cleanup<'_> {
             } else if let Err(err) = workshop.release_agent_home(&home) {
                 tracing::warn!(job = %pipeline.job, error = %err, "could not remove the agent's home");
             }
+        }
+        // The agent can write the cache too, so it stays with the home when the agent may live.
+        if let Some(cache) = self.cache.take()
+            && !self.stop_failed.load(Ordering::SeqCst)
+            && let Err(err) = workshop.release_agent_home(&cache)
+        {
+            tracing::warn!(job = %pipeline.job, error = %err, "could not remove the job's cache");
         }
         if !self.keep_worktree
             && let Some((worktree, branch)) = self.worktree.take()
@@ -302,6 +312,19 @@ impl Pipeline {
         if self.lost() {
             return Ended::Lost;
         }
+        // The job's cache first: the repository's commands may keep a tool's cache in it (a
+        // `{job_cache}` variable of the host configuration), from the bootstrap on.
+        let cache = match workshop.job_cache(run) {
+            Ok(cache) => cache,
+            Err(err) => return self.tool_error("prepare", &err),
+        };
+        cleanup.cache = Some(cache.clone());
+        // One command for every repository command of the job: bootstrap, gates, evidence. The
+        // host configuration checked the egress rules at startup, so this fails only on a bug.
+        let command = match self.repo.sandbox.command(&cache) {
+            Ok(command) => command,
+            Err(err) => return self.tool_error("prepare", &err),
+        };
         let slug = attempt_slug(&branch_slug(&info.title), self.attempts);
         let worktree = run.dir().join("wt");
         let prepared = match workshop.prepare(&PrepareInputs {
@@ -314,6 +337,7 @@ impl Pipeline {
                 issue: &info.key,
                 slug: &slug,
             },
+            command: &command,
             run,
         }) {
             Ok(prepared) => prepared,
@@ -347,12 +371,12 @@ impl Pipeline {
             Ok(tree) => tree,
             Err(err) => return self.tool_error("prepare", &err),
         };
+        // After the bootstrap, so no repository command has seen it: the agent starts empty.
         let home = match workshop.agent_home(run) {
             Ok(home) => home,
             Err(err) => return self.tool_error("prepare", &err),
         };
         cleanup.home = Some(home.clone());
-
         if let Err(err) = self.enter(Phase::Working) {
             return self.tool_error("prepare", &err);
         }
@@ -393,7 +417,9 @@ impl Pipeline {
                 agent_home: home.clone(),
                 contract,
                 timeout: ledger.remaining_time(now).max(Duration::from_secs(1)),
-                extra_egress: Vec::new(),
+                extra_egress: self.repo.sandbox.egress.clone(),
+                extra_expose: self.repo.sandbox.expose.clone(),
+                extra_env: self.repo.sandbox.env(&cache),
                 max_budget_usd: ledger.remaining_usd(),
                 transcript: Some(run.clone()),
             };
@@ -434,7 +460,7 @@ impl Pipeline {
                     return self.tool_error("verify", &err);
                 }
                 self.progress(None);
-                let mut sandbox = workshop.gate_sandbox();
+                let mut sandbox = workshop.gate_sandbox(&command);
                 let verdict = verifier.verify(&mut VerifyContext {
                     run,
                     config,
@@ -498,7 +524,7 @@ impl Pipeline {
                     return self.tool_error("deliver", &err);
                 }
                 self.progress(None);
-                let mut gate = workshop.full_gate();
+                let mut gate = workshop.full_gate(&command);
                 let step = deliver(
                     &mut DeliverContext {
                         run,
