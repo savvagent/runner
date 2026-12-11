@@ -3,9 +3,10 @@
 //! [`Runner`](savvagent_runner_slot::Runner) until SIGINT or SIGTERM.
 //!
 //! The order matters. The secrets are read first and registered with the run store's redactor
-//! before any run exists, and the log (see [`crate::log`]) is installed only then; everything that can be checked on this machine (directories, sandbox
-//! host setup, the `claude` version) is built before the first call to Savvagent, so a bad host
-//! fails without registering agent identities.
+//! before any run exists, and the log (see [`crate::log`]) is installed only then; everything
+//! that can be checked on this machine (directories, sandbox host setup, the `claude` version) is
+//! built before the first call to Savvagent, so a bad host fails without registering agent
+//! identities.
 
 use std::fmt::Display;
 use std::fs::{DirBuilder, Permissions};
@@ -57,14 +58,8 @@ impl Display for RunError {
 
 impl std::error::Error for RunError {}
 
-impl RunError {
-    pub fn new(reason: impl Into<String>) -> Self {
-        Self(reason.into())
-    }
-}
-
 /// An error mapper that says what was being done.
-fn ctx<E: Display>(what: impl Display) -> impl FnOnce(E) -> RunError {
+pub(crate) fn ctx<E: Display>(what: impl Display) -> impl FnOnce(E) -> RunError {
     move |err| RunError(format!("{what}: {err}"))
 }
 

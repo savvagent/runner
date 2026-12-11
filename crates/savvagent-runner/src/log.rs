@@ -7,6 +7,9 @@
 //! are then escaped, so text from a job (an error carrying agent or forge output) stays on one
 //! line and cannot forge another log line or drive the terminal.
 //!
+//! A panic message goes through the same redaction: [`install`] replaces the default panic hook,
+//! which would print the payload (an `expect` message, an error's `Debug`) to stderr as is.
+//!
 //! The level filter is `SAVVAGENT_RUNNER_LOG`, in the `tracing` targets syntax
 //! (`warn,savvagent_runner_mcp=debug`); unset or blank it is `info`.
 
@@ -20,7 +23,7 @@ use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::{Layer as _, fmt};
 
-use crate::run::RunError;
+use crate::run::{RunError, ctx};
 
 /// The environment variable holding the level filter.
 pub const FILTER_VAR: &str = "SAVVAGENT_RUNNER_LOG";
@@ -28,31 +31,42 @@ pub const FILTER_VAR: &str = "SAVVAGENT_RUNNER_LOG";
 /// The filter when [`FILTER_VAR`] is unset or blank.
 const DEFAULT_FILTER: &str = "info";
 
-/// Installs the log as the process-wide subscriber, writing to stderr through `store`'s
-/// redactor. Call it once the secrets are registered with `store`: every event from then on is
-/// redacted of them (and of any registered later, since the redactor is shared).
-pub fn install(store: &RunStore) -> Result<(), RunError> {
-    let filter = filter(std::env::var(FILTER_VAR).ok().as_deref())?;
-    tracing::subscriber::set_global_default(subscriber(store, filter, io::stderr))
-        .map_err(|err| RunError::new(format!("cannot install the log: {err}")))
+/// Installs the log as the process-wide subscriber, and a panic hook, both writing to stderr
+/// through `store`'s redactor. Call it once the secrets are registered with `store`: every event
+/// and panic message from then on is redacted of them (and of any registered later, since the
+/// redactor is shared).
+pub(crate) fn install(store: &RunStore) -> Result<(), RunError> {
+    let targets = filter(std::env::var(FILTER_VAR).ok().as_deref())?;
+    tracing::subscriber::set_global_default(subscriber(store, targets, io::stderr))
+        .map_err(ctx("cannot install the log"))?;
+    let store = store.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        let line = render(&store, format!("savvagent-runner: {info}").as_bytes());
+        // As in `EventWriter`: nowhere left to report a failed write.
+        let _ = io::stderr().write_all(line.as_bytes());
+    }));
+    Ok(())
 }
 
-/// The filter `value` (the [`FILTER_VAR`] value, if set) describes.
-pub fn filter(value: Option<&str>) -> Result<Targets, RunError> {
+/// The filter `value` (the [`FILTER_VAR`] value, if set) describes. The error never echoes the
+/// value: `Targets`' parse errors are fixed texts.
+pub(crate) fn filter(value: Option<&str>) -> Result<Targets, RunError> {
     let value = value
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .unwrap_or(DEFAULT_FILTER);
-    Targets::from_str(value).map_err(|err| {
-        RunError::new(format!(
-            "{FILTER_VAR} is not a valid filter (for example `warn,savvagent_runner_mcp=debug`): {err}"
-        ))
-    })
+    Targets::from_str(value).map_err(ctx(format!(
+        "{FILTER_VAR} is not a valid filter (for example `warn,savvagent_runner_mcp=debug`)"
+    )))
 }
 
-/// The log's subscriber: `filter`, then the fmt layer writing each event, redacted by `store`, to
+/// The log's subscriber: `targets`, then the fmt layer writing each event, redacted by `store`, to
 /// a writer from `sink`.
-pub fn subscriber<M>(store: &RunStore, filter: Targets, sink: M) -> impl Subscriber + Send + Sync
+pub(crate) fn subscriber<M>(
+    store: &RunStore,
+    targets: Targets,
+    sink: M,
+) -> impl Subscriber + Send + Sync
 where
     M: for<'w> MakeWriter<'w> + Send + Sync + 'static,
 {
@@ -60,7 +74,7 @@ where
         store: store.clone(),
         sink,
     };
-    tracing_subscriber::registry().with(fmt::layer().with_writer(writer).with_filter(filter))
+    tracing_subscriber::registry().with(fmt::layer().with_writer(writer).with_filter(targets))
 }
 
 /// A [`MakeWriter`] whose writers hold an event's bytes until they are dropped, then write them
@@ -132,14 +146,21 @@ mod tests {
 
     const SECRET: &str = "fake-registered-secret-0042";
 
-    /// A sink collecting everything written to it.
+    /// A sink keeping every `write` call's bytes apart, to show an event is written whole.
     #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
+    struct Captured(Arc<Mutex<Vec<Vec<u8>>>>);
 
     impl Captured {
+        fn writes(&self) -> Vec<String> {
+            let writes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            writes
+                .iter()
+                .map(|w| String::from_utf8(w.clone()).expect("the log is UTF-8"))
+                .collect()
+        }
+
         fn text(&self) -> String {
-            let bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            String::from_utf8(bytes.clone()).expect("the log is UTF-8")
+            self.writes().concat()
         }
     }
 
@@ -148,7 +169,7 @@ mod tests {
             self.0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .extend_from_slice(bytes);
+                .push(bytes.to_vec());
             Ok(bytes.len())
         }
 
@@ -165,20 +186,28 @@ mod tests {
         }
     }
 
-    /// What the log writes for `events`, with [`SECRET`] registered and the filter `filter_value`.
-    fn logged(filter_value: Option<&str>, events: impl FnOnce()) -> String {
+    /// The sink holding what the log wrote for `events`, run with [`SECRET`] registered with the
+    /// store they get and the filter `filter_value`.
+    fn logged_to(filter_value: Option<&str>, events: impl FnOnce(&RunStore)) -> Captured {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = RunStore::open(tmp.path().join("runs"));
         assert!(store.register_secret(SECRET));
         let sink = Captured::default();
-        let filter = filter(filter_value).expect("filter");
-        tracing::subscriber::with_default(subscriber(&store, filter, sink.clone()), events);
-        sink.text()
+        let targets = filter(filter_value).expect("filter");
+        tracing::subscriber::with_default(subscriber(&store, targets, sink.clone()), || {
+            events(&store);
+        });
+        sink
+    }
+
+    /// What the log wrote for `events`.
+    fn logged(filter_value: Option<&str>, events: impl FnOnce()) -> String {
+        logged_to(filter_value, |_| events()).text()
     }
 
     #[test]
     fn a_registered_secret_is_redacted_from_fields_message_and_spans() {
-        let text = logged(None, || {
+        let sink = logged_to(None, |_| {
             let span = tracing::info_span!("slot", token = SECRET);
             let _entered = span.enter();
             tracing::warn!(
@@ -190,6 +219,7 @@ mod tests {
             );
             tracing::error!(target: "savvagent_runner_slot::pipeline", "gave up on {SECRET}");
         });
+        let text = sink.text();
         assert!(!text.contains(SECRET), "{text}");
         assert!(!text.contains("fake-registered"), "{text}");
         // Field, message, span field, debug field: four redactions in the warn line.
@@ -207,7 +237,13 @@ mod tests {
             .find(|l| l.contains("ERROR"))
             .expect("error line");
         assert!(error.contains("gave up on [REDACTED]"), "{error}");
-        assert_eq!(text.lines().count(), 2, "{text}");
+        // One write per event, each a whole line: a secret is never split across writes.
+        let writes = sink.writes();
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        for write in &writes {
+            assert_eq!(write.matches('\n').count(), 1, "{write:?}");
+            assert!(write.ends_with('\n'), "{write:?}");
+        }
     }
 
     #[test]
@@ -224,31 +260,38 @@ mod tests {
 
     #[test]
     fn a_secret_registered_after_install_is_redacted() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let store = RunStore::open(tmp.path().join("runs"));
-        let sink = Captured::default();
-        let filter = filter(None).expect("filter");
-        tracing::subscriber::with_default(subscriber(&store, filter, sink.clone()), || {
+        let text = logged_to(None, |store| {
             assert!(store.register_secret("renewed-claim-token-0099"));
             tracing::warn!(token = "renewed-claim-token-0099", "renewed");
-        });
-        let text = sink.text();
+        })
+        .text();
         assert!(!text.contains("renewed-claim-token-0099"), "{text}");
         assert!(text.contains("token=\"[REDACTED]\""), "{text}");
     }
 
     #[test]
     fn an_event_stays_on_one_line() {
+        // `%` fields and the message are written raw by the formatter (a `&str` field would be
+        // `Debug`-escaped already), so these exercise the escaping.
         let text = logged(None, || {
             tracing::warn!(
-                error = "line one\nERROR forged line\u{1b}[2J\u{202e}",
-                "bad output"
+                error = %"line one\nERROR forged line\u{1b}[2J\u{202e}",
+                "bad output\nERROR forged message"
             );
         });
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(text.ends_with('\n'), "{text:?}");
         assert!(!text.contains('\u{1b}'), "{text:?}");
         assert!(!text.contains('\u{202e}'), "{text:?}");
+        assert!(text.contains("line one\\nERROR forged line"), "{text}");
+        assert!(text.contains("bad output\\nERROR forged message"), "{text}");
+    }
+
+    #[test]
+    fn a_secret_is_redacted_before_escaping() {
+        let text = logged(None, || tracing::warn!("{SECRET}\n{SECRET}"));
+        assert!(!text.contains("fake-registered"), "{text}");
+        assert!(text.contains("[REDACTED]\\n[REDACTED]"), "{text}");
     }
 
     #[test]
@@ -280,5 +323,17 @@ mod tests {
     fn a_bad_filter_is_refused_naming_the_variable() {
         let err = filter(Some("warn,=[")).expect_err("bad filter");
         assert!(err.to_string().contains(FILTER_VAR), "{err}");
+    }
+
+    #[test]
+    fn a_panic_message_is_rendered_redacted_on_one_line() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = RunStore::open(tmp.path().join("runs"));
+        assert!(store.register_secret(SECRET));
+        let line = render(
+            &store,
+            format!("panicked at x.rs:1:1:\nbad {SECRET}").as_bytes(),
+        );
+        assert_eq!(line, "panicked at x.rs:1:1:\\nbad [REDACTED]\n");
     }
 }
