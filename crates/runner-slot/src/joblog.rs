@@ -55,6 +55,9 @@ pub const MAX_TAIL_BYTES: usize = 64 * 1024;
 /// How much of the end of each output file is read (and redacted) to cut its tail from: a few
 /// times the tail, so redaction leaves enough, and small enough to redact quickly.
 pub const READ_WINDOW: u64 = 256 * 1024;
+/// The most a read that starts mid-line drops of that line: more than any token is long, so no
+/// token cut by the read's start reaches the redactor half-seen.
+const SECRET_MARGIN: usize = 4096;
 /// How long building the tail (reading and redacting the files) may take.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Tower's limits: entries per call, detector hits per entry, note characters.
@@ -346,7 +349,8 @@ fn output_files(dir: &Path, since: SystemTime) -> Vec<(String, PathBuf)> {
 }
 
 /// The last `window` bytes of the regular file at `path`, from the first whole line when that
-/// is not the file's start (so nothing cut by the read's start reaches the redactor half-seen).
+/// is not the file's start (or, from a line longer than that, without its first
+/// [`SECRET_MARGIN`] bytes), so nothing cut by the read's start reaches the redactor half-seen.
 /// Opened without following a symlink or blocking on a FIFO; anything but a regular file is
 /// refused.
 fn read_end(path: &Path, window: u64) -> std::io::Result<Vec<u8>> {
@@ -366,11 +370,15 @@ fn read_end(path: &Path, window: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(window).read_to_end(&mut bytes)?;
     if start > 0 {
-        let first_line = bytes
+        // The cut line is dropped, but never more than `SECRET_MARGIN` of it: a window inside
+        // one long line (a large tool result) keeps that line's end.
+        let cut = bytes
             .iter()
             .position(|b| *b == b'\n')
-            .map_or(bytes.len(), |i| i + 1);
-        bytes.drain(..first_line);
+            .map_or(SECRET_MARGIN, |i| i + 1)
+            .min(SECRET_MARGIN)
+            .min(bytes.len());
+        bytes.drain(..cut);
     }
     Ok(bytes)
 }
@@ -732,8 +740,10 @@ mod tests {
         let window = usize::try_from(READ_WINDOW).unwrap();
         let body = format!("{}\n", "y".repeat(window - 10));
         std::fs::write(&path, format!("{secret}{body}")).unwrap();
-        // Its only newline ends the file, so nothing whole is left after the cut line.
-        assert!(read_end(&path, READ_WINDOW).unwrap().is_empty());
+        // Its only newline ends the file: the read is one long line, kept but for its start.
+        let read = read_end(&path, READ_WINDOW).unwrap();
+        assert_eq!(read.len(), window - SECRET_MARGIN);
+        assert!(!String::from_utf8(read).unwrap().contains("WX"));
         std::fs::write(
             &path,
             format!("head\n{secret}\nzz\n{}", "q".repeat(window - 8)),
