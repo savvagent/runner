@@ -5,8 +5,9 @@ agent (Claude Code first) on each one in a sandbox. The coordination protocol, v
 decision that a job is done and the delivery of its pull request are owned by the runner's code,
 not by the model. It talks to Savvagent only over the public MCP endpoint.
 
-v1 is complete on `main` (see [Status](#status)). `savvagent-runner run` is the long-running
-worker (see [Running the runner](#running-the-runner)); the other commands read its run store:
+v1 is complete on `main` (see [Status](#status)). `savvagent-runner init`, run inside a
+repository's checkout, sets a host up for it; `savvagent-runner run` is the long-running worker
+(see [Running the runner](#running-the-runner)); the other commands read its run store:
 
 ```sh
 savvagent-runner status          # one line per job: issue, phase, elapsed, retries, cost
@@ -57,8 +58,77 @@ or, with [just](https://github.com/casey/just), `just ci`. The dependency check 
 On a signal it stops claiming, stops its agents and exits; jobs it was working are failed
 (`OTHER`: runner restarted) the next time it starts, and jobs in review are watched again.
 
-An operator needs the following. None of it is a file in this repository, and no secret ever goes
-on a command line.
+### Setting up a host with `init`
+
+Run `init` inside a checkout of the repository the runner should work, as the user the runner
+runs as, with the runner stopped:
+
+```sh
+cd ~/src/runner
+savvagent-runner init               # signs in to Savvagent in the browser when needed
+savvagent-runner init --no-browser  # or paste the redirect URL back
+savvagent-runner run                # works this repository's jobs
+```
+
+It needs `gh` signed in to github.com (`gh auth login`) and a git commit identity
+(`user.name`, `user.email`). In order, it:
+
+1. finds the checkout and its `origin` on github.com (`https://`, `git@github.com:` or
+   `ssh://` form; the URL itself is never printed or sent: Savvagent is asked about
+   `https://github.com/<owner>/<name>.git`);
+2. stores the **GitHub token** from `gh auth token` (read from gh's stdout) in the keyring when it
+   has no `github-token` entry, and asks for the **Anthropic API key** with echo off when neither
+   the keyring nor `ANTHROPIC_API_KEY` has one. Each goes to the keyring through `secret-tool`'s
+   stdin and is registered with the run store's redactor first; with no terminal it does not
+   prompt and prints the `secret-tool store` command instead. gh's token is the operator's own
+   login, broader than the fine-grained token below; to use a narrower one, store it over the
+   keyring entry with `secret-tool store` (see [Manual setup](#manual-setup-reference));
+3. signs in to Savvagent (the sign-in `login` runs) when there is no usable session for the
+   endpoint, checks that the token has all six scopes the runner needs (naming each missing one,
+   and signing in once more if an old session lacks some), and resolves the repository's slug and
+   trunk with `resolve_repo`;
+4. for a repository not yet configured: finds `claude` (the one on `PATH`, its symlink resolved,
+   when it is the supported version, else `~/.local/share/claude/versions/<supported>`), `gh` and
+   the `savvagent-sandbox-helper` next to the running binary (warning when it is inside a cargo
+   `target/` directory, which `cargo clean` empties), takes `[commit]` from git, makes the
+   **runner's clone** at `$XDG_DATA_HOME/savvagent-runner/clones/<slug>` (by default
+   `~/.local/share/savvagent-runner/clones/<slug>`) with `credential.helper = !<gh> auth
+   git-credential` in its own `.git/config`, and writes `config.toml` with `slots = 1` (or adds a
+   `[[repos]]` entry to the existing one, keeping its text). A Rust repository (`Cargo.toml` or a
+   `rust-toolchain` file at its top) whose runner has `~/.rustup` and `~/.cargo/bin` also gets the
+   [toolchain grant](#a-repositorys-network-and-toolchain). What it writes is checked by the same
+   validation `run` uses first;
+5. checks what `run` will need, whether or not it wrote anything: a dry-run push from the clone
+   in delivery's git environment, every [sandbox host prerequisite](#sandbox-host-setup) (each
+   unmet one named with its fix), and that the `claude` the slots run is the supported version and
+   readable by the slot's uid (every directory above it searchable by other users).
+
+It exits non-zero and lists everything to fix when any check fails. Running it again is safe: a
+repository already configured is left as it is (configuration and clone), and only the checks
+run, so it doubles as a host check.
+
+Delivery's git runs with `HOME` only: no global configuration and no D-Bus. gh 2.40 and later
+keep their token in the system keyring, which that environment cannot reach, so on most hosts
+the first dry-run push fails until gh's login is somewhere git can read it: sign gh in with
+`gh auth login --insecure-storage` (the token is then in `~/.config/gh/hosts.yml`, readable by the
+runner's user only), or give the clone an SSH remote whose key is in the runner's `ssh-agent`.
+`init` says so when the check fails.
+
+The default Claude Code install sits under `~/.local/share/claude/`, in directories only their
+owner can enter, so a slot cannot run it: `init` names the closed directory. Copy the supported
+version somewhere every user can read (`sudo install -D -m 0755
+~/.local/share/claude/versions/<version> /opt/claude/<version>/claude`) and set `claude` to the
+copy.
+
+`run` takes jobs only from the configured repository whose checkout (or runner clone) it is started
+in; `run --all` takes them from every configured repository, in order. Started anywhere else
+without `--all`, it refuses, naming `--all` and `init`. A job in review for another repository,
+recovered after a restart, is still watched either way.
+
+### Manual setup (reference)
+
+What `init` sets up, for doing it by hand or checking its work. None of it is a file in this
+repository, and no secret ever goes on a command line.
 
 1. **A Savvagent sign-in.** Tracker refuses personal API tokens, so the runner signs in with
    Savvagent's OAuth, once per host: `savvagent-runner login` (see
@@ -144,10 +214,12 @@ clone = "/srv/savvagent-runner/clones/runner"
 # trunk = "main"
 ```
 
-Then start it, for example under a systemd user service:
+Then start it, for example under a systemd user service (with `WorkingDirectory=` in the
+repository's checkout or runner clone, or with `--all`):
 
 ```sh
-savvagent-runner run
+savvagent-runner run         # the repository of the current directory
+savvagent-runner run --all   # every configured repository
 ```
 
 The runner logs to stderr, one line per event (under systemd, the journal picks it up): why a
@@ -588,7 +660,7 @@ nothing in CI talks to a real Savvagent, GitHub or model endpoint.
 
 | Area | Directory under `crates/` |
 |---|---|
-| Config, run store, `status`/`show`/`logs` | `runner-config`, `run-store`, `savvagent-runner` |
+| Config, run store, `init`, `status`/`show`/`logs` | `runner-config`, `run-store`, `savvagent-runner` |
 | Sandbox (slot uids, namespaces, egress allowlist, limits) | `savvagent-sandbox` |
 | MCP client, dispatcher, claim keeper, restart recovery | `runner-mcp` |
 | Worktree prepare and base-commit blame | `runner-prepare` |
