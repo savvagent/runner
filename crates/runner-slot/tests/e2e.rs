@@ -229,16 +229,23 @@ async fn gate_failed() {
     host.adapter.script("job-1", [Script::delivers()]);
     host.workshop.full_exits.lock().unwrap().push_back(1);
     let running = host.start(1, DRAIN).await;
-    pump!(host, ["job-1"], MINUTE, {
+    // The tail goes up after `fail_job`, built on a blocking thread under a 30 s timeout of the
+    // paused clock. A minute per round could fire that timeout before a slow build ends (a
+    // loaded machine), so the job is pumped a second at a time, and the clock stands still
+    // while the tail is awaited.
+    pump!(host, ["job-1"], SECOND, {
         host.fake.job_status("job-1") == Some("failed")
             && !host.workshop.discarded.lock().unwrap().is_empty()
-            // The tail goes up after `fail_job`.
-            && host
-                .fake
-                .job_logs("job-1")
-                .iter()
-                .any(|args| args["tails"].as_array().is_some_and(|t| !t.is_empty()))
     });
+    pump!(
+        host,
+        ["job-1"],
+        Duration::ZERO,
+        host.fake
+            .job_logs("job-1")
+            .iter()
+            .any(|args| args["tails"].as_array().is_some_and(|t| !t.is_empty()))
+    );
     running.stop().await;
 
     let (kind, error) = host.fake.failure_of("job-1").unwrap();
