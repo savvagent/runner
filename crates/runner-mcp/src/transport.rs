@@ -3,7 +3,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -32,6 +32,31 @@ pub enum TransportError {
     /// The answer was not a JSON-RPC message.
     #[error("the MCP endpoint sent an unreadable answer: {0}")]
     Protocol(String),
+    /// The runner's Savvagent session has ended (its refresh token was refused, or a rotated one
+    /// could not be kept): nothing works until `savvagent-runner login` is run again.
+    #[error("{0}")]
+    LoginRequired(String),
+}
+
+/// Where a request's bearer token comes from.
+pub trait Credentials: Send + Sync {
+    /// The token to send now.
+    fn bearer(&self) -> BoxFuture<'_, Result<Secret, TransportError>>;
+
+    /// `rejected` was refused with a 401. `Ok(true)` when a different token is now available and
+    /// the request may be sent once more; `Ok(false)` when there is none.
+    fn rejected<'a>(&'a self, rejected: &'a Secret) -> BoxFuture<'a, Result<bool, TransportError>>;
+}
+
+/// A fixed token: never refreshed.
+impl Credentials for Secret {
+    fn bearer(&self) -> BoxFuture<'_, Result<Secret, TransportError>> {
+        Box::pin(std::future::ready(Ok(self.clone())))
+    }
+
+    fn rejected<'a>(&'a self, _: &'a Secret) -> BoxFuture<'a, Result<bool, TransportError>> {
+        Box::pin(std::future::ready(Ok(false)))
+    }
 }
 
 /// Carries one JSON-RPC message to the server and returns its answer: `Some(response)` for a
@@ -44,11 +69,12 @@ pub trait Transport: Send + Sync {
 }
 
 /// MCP Streamable HTTP: each message is a POST with the bearer token; the answer is JSON or an
-/// SSE stream carrying it.
+/// SSE stream carrying it. A 401 is answered once: when the [`Credentials`] have a newer token,
+/// the message is sent again with it (a refused request was not acted on).
 pub struct HttpTransport {
     client: reqwest::Client,
     endpoint: reqwest::Url,
-    token: Secret,
+    credentials: Arc<dyn Credentials>,
     protocol_version: Mutex<Option<String>>,
     session_id: Mutex<Option<String>>,
 }
@@ -66,6 +92,14 @@ impl HttpTransport {
     /// refused except to a loopback address (tests), so the token never crosses a network in
     /// the clear. Redirects are not followed: the token goes to the named endpoint only.
     pub fn new(endpoint: &str, token: Secret) -> Result<Self, TransportError> {
+        Self::with_credentials(endpoint, Arc::new(token))
+    }
+
+    /// A transport whose bearer token comes from `credentials` (the runner's OAuth session).
+    pub fn with_credentials(
+        endpoint: &str,
+        credentials: Arc<dyn Credentials>,
+    ) -> Result<Self, TransportError> {
         let endpoint = check_endpoint(endpoint)?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -77,7 +111,7 @@ impl HttpTransport {
         Ok(Self {
             client,
             endpoint,
-            token,
+            credentials,
             protocol_version: Mutex::new(None),
             session_id: Mutex::new(None),
         })
@@ -87,6 +121,20 @@ impl HttpTransport {
         let id = message.get("id").cloned();
         let body = serde_json::to_vec(&message)
             .map_err(|err| TransportError::Protocol(err.to_string()))?;
+        let token = self.credentials.bearer().await?;
+        let mut response = self.send_once(&body, &token).await?;
+        if response.status().as_u16() == 401 && self.credentials.rejected(&token).await? {
+            let token = self.credentials.bearer().await?;
+            response = self.send_once(&body, &token).await?;
+        }
+        self.read_answer(response, id).await
+    }
+
+    async fn send_once(
+        &self,
+        body: &[u8],
+        token: &Secret,
+    ) -> Result<reqwest::Response, TransportError> {
         let mut request = self
             .client
             .post(self.endpoint.clone())
@@ -95,15 +143,22 @@ impl HttpTransport {
                 reqwest::header::ACCEPT,
                 "application/json, text/event-stream",
             )
-            .bearer_auth(self.token.expose())
-            .body(body);
+            .bearer_auth(token.expose())
+            .body(body.to_vec());
         if let Some(version) = lock(&self.protocol_version).clone() {
             request = request.header("MCP-Protocol-Version", version);
         }
         if let Some(session) = lock(&self.session_id).clone() {
             request = request.header("Mcp-Session-Id", session);
         }
-        let mut response = request.send().await.map_err(unreachable)?;
+        request.send().await.map_err(unreachable)
+    }
+
+    async fn read_answer(
+        &self,
+        mut response: reqwest::Response,
+        id: Option<Value>,
+    ) -> Result<Option<Value>, TransportError> {
         let status = response.status().as_u16();
         match status {
             200..=299 => {}

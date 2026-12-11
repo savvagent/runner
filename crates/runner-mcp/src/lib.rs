@@ -37,4 +37,4 @@ pub use keeper::{ClaimKeeper, LostReason, LostSignal};
 pub use recovery::{RecoveryReport, recover};
 pub use secret::Secret;
 pub use tower::{AwaitDeploy, ClaimRef, FailureKind, TowerApi};
-pub use transport::{HttpTransport, Transport, TransportError};
+pub use transport::{Credentials, HttpTransport, Transport, TransportError};
