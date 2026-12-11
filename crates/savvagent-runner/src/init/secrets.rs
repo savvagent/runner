@@ -1,6 +1,7 @@
 //! The two secrets `init` can put in the keyring (RUN-34 AC-3): the GitHub token, taken from
-//! `gh auth token` when the keyring has none, and the Anthropic API key, read from a prompt with
-//! echo off when neither the keyring nor `ANTHROPIC_API_KEY` has one. A secret only ever travels
+//! `gh auth token` when the keyring has none, and the model credential, read from a prompt with
+//! echo off when neither an Anthropic API key nor a Claude subscription token (RUN-35, RUN-41) is
+//! in the keyring or the environment. A secret only ever travels
 //! through a pipe (gh's stdout, `secret-tool`'s stdin) or the terminal; it is registered with the
 //! run store's redactor before anything else is done with it, and never printed.
 
@@ -10,9 +11,12 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use savvagent_runner_agent::ApiKey;
+use savvagent_runner_agent::{ApiKey, OAuthToken};
 use savvagent_runner_mcp::Secret;
-use savvagent_runner_mcp::auth::{self, ANTHROPIC_KEY_KIND, GITHUB_TOKEN_KIND};
+use savvagent_runner_mcp::auth::{
+    self, ANTHROPIC_KEY_ENV, ANTHROPIC_KEY_KIND, CLAUDE_OAUTH_TOKEN_ENV, CLAUDE_OAUTH_TOKEN_KIND,
+    GITHUB_TOKEN_KIND,
+};
 use savvagent_runner_mcp::oauth::SecretSink;
 
 use super::Problem;
@@ -127,53 +131,110 @@ pub fn ensure_github_token(
     ))
 }
 
-/// The Anthropic API key: kept when the keyring has one; left where it is when only
-/// `ANTHROPIC_API_KEY` is set (`env_set`); else read with `prompt` (`None`: no terminal to ask
-/// on) and stored.
-pub fn ensure_anthropic_key(
+/// Which model credentials the runner's environment sets (non-blank), as `run` would read them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ModelEnv {
+    /// `ANTHROPIC_API_KEY`.
+    pub api_key: bool,
+    /// `CLAUDE_CODE_OAUTH_TOKEN`.
+    pub oauth_token: bool,
+}
+
+impl ModelEnv {
+    /// From the process environment.
+    pub fn from_env() -> Self {
+        let set = |name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty());
+        Self {
+            api_key: set(ANTHROPIC_KEY_ENV),
+            oauth_token: set(CLAUDE_OAUTH_TOKEN_ENV),
+        }
+    }
+}
+
+/// What a subscription token from `claude setup-token` starts with; anything else entered at the
+/// prompt is taken for an API key.
+const OAUTH_TOKEN_PREFIX: &str = "sk-ant-oat";
+
+/// The prompt's label.
+pub const MODEL_PROMPT: &str =
+    "Anthropic API key, or a Claude subscription token from `claude setup-token`,";
+
+/// The model credential `run` will use, in `run`'s order (RUN-35): an API key in the keyring or
+/// the environment, else a subscription token in the keyring or the environment, each left where
+/// it is. With neither, one is read with `prompt` (`None`: no terminal to ask on) and stored as
+/// what it is: a value starting [`OAUTH_TOKEN_PREFIX`] as a subscription token, anything else as
+/// an API key, after the check `run` applies to that kind. Returns what was done, for the report.
+pub fn ensure_model_credential(
     keyring: &dyn Keyring,
     sink: &SecretSink,
-    env_set: bool,
+    env: ModelEnv,
     prompt: impl FnOnce() -> io::Result<Option<String>>,
 ) -> Result<String, Problem> {
     if keyring.has(ANTHROPIC_KEY_KIND).map_err(keyring_problem)? {
-        return Ok("Anthropic API key: already in the keyring".to_owned());
+        return Ok("model credential: an Anthropic API key, already in the keyring".to_owned());
     }
-    if env_set {
+    if env.api_key {
         return Ok(format!(
-            "Anthropic API key: ANTHROPIC_API_KEY is set, so `run` reads it there (the keyring \
-             keeps it out of the process environment: `secret-tool store \
+            "model credential: {ANTHROPIC_KEY_ENV} is set, so `run` uses that API key (the \
+             keyring keeps it out of the process environment: `secret-tool store \
              --label=savvagent-runner service savvagent-runner kind {ANTHROPIC_KEY_KIND}`)"
         ));
     }
+    if keyring
+        .has(CLAUDE_OAUTH_TOKEN_KIND)
+        .map_err(keyring_problem)?
+    {
+        return Ok(
+            "model credential: a Claude subscription token, already in the keyring \
+                   (`run` uses it while no API key is set; a subscription has no spend cap)"
+                .to_owned(),
+        );
+    }
+    if env.oauth_token {
+        return Ok(format!(
+            "model credential: {CLAUDE_OAUTH_TOKEN_ENV} is set, so `run` uses that Claude \
+             subscription token while no API key is set (the keyring keeps it out of the \
+             process environment: `secret-tool store --label=savvagent-runner service \
+             savvagent-runner kind {CLAUDE_OAUTH_TOKEN_KIND}`)"
+        ));
+    }
     let manual = format!(
-        "store it with `secret-tool store --label=savvagent-runner service savvagent-runner kind \
-         {ANTHROPIC_KEY_KIND}` (it prompts for the value), or run `savvagent-runner init` in a \
-         terminal"
+        "store an Anthropic API key with `secret-tool store --label=savvagent-runner service \
+         savvagent-runner kind {ANTHROPIC_KEY_KIND}`, or a Claude subscription token from \
+         `claude setup-token` with `secret-tool store --label=savvagent-runner service \
+         savvagent-runner kind {CLAUDE_OAUTH_TOKEN_KIND}` (each prompts for the value), or run \
+         `savvagent-runner init` in a terminal"
     );
     let typed = prompt()
         .map_err(|err| Problem {
-            what: format!("cannot read the Anthropic API key: {err}"),
+            what: format!("cannot read the model credential: {err}"),
             fix: manual.clone(),
         })?
         .ok_or_else(|| Problem {
-            what: "no Anthropic API key, and no terminal to ask for one on".to_owned(),
+            what: "no Anthropic API key or Claude subscription token, and no terminal to ask \
+                   for one on"
+                .to_owned(),
             fix: manual.clone(),
         })?;
-    let key = Secret::new(typed.trim());
-    if ApiKey::new(key.expose()).is_err() {
+    let value = Secret::new(typed.trim());
+    let (what, kind, valid) = if value.expose().starts_with(OAUTH_TOKEN_PREFIX) {
+        let ok = OAuthToken::new(value.expose()).is_ok();
+        ("Claude subscription token", CLAUDE_OAUTH_TOKEN_KIND, ok)
+    } else {
+        let ok = ApiKey::new(value.expose()).is_ok();
+        ("Anthropic API key", ANTHROPIC_KEY_KIND, ok)
+    };
+    if !valid {
         return Err(Problem {
-            what: "the Anthropic API key entered is empty or has control characters".to_owned(),
+            what: format!("the {what} entered is empty or has characters it can't hold"),
             fix: manual,
         });
     }
-    guard(sink, "Anthropic API key", &key)?;
-    keyring
-        .store(ANTHROPIC_KEY_KIND, &key)
-        .map_err(keyring_problem)?;
+    guard(sink, what, &value)?;
+    keyring.store(kind, &value).map_err(keyring_problem)?;
     Ok(format!(
-        "Anthropic API key: stored in the keyring (service savvagent-runner kind \
-         {ANTHROPIC_KEY_KIND})"
+        "model credential: stored the {what} in the keyring (service savvagent-runner kind \
+         {kind})"
     ))
 }
 
@@ -306,49 +367,145 @@ mod tests {
         assert!(err.fix.contains("unlock"), "{}", err.fix);
     }
 
-    /// RUN-34 AC-3: the key is prompted for only when missing everywhere.
+    fn env(api_key: bool, oauth_token: bool) -> ModelEnv {
+        ModelEnv {
+            api_key,
+            oauth_token,
+        }
+    }
+
+    /// RUN-41 AC-2: an API key in the keyring or the environment wins, as in `run`, whether or
+    /// not a subscription token is also there, and nothing is asked or stored.
     #[test]
-    fn the_anthropic_key_is_prompted_for_only_when_missing() {
-        let (sink, seen) = sink();
+    fn an_api_key_anywhere_is_kept_without_a_prompt() {
+        let (sink, _) = sink();
+        for present in [
+            vec![ANTHROPIC_KEY_KIND],
+            vec![ANTHROPIC_KEY_KIND, CLAUDE_OAUTH_TOKEN_KIND],
+        ] {
+            let keyring = Fake {
+                present,
+                ..Fake::default()
+            };
+            let done = ensure_model_credential(&keyring, &sink, env(false, true), || {
+                panic!("not prompted")
+            })
+            .expect("present");
+            assert!(done.contains("API key, already in the keyring"), "{done}");
+            assert!(keyring.stored.borrow().is_empty());
+        }
+        for present in [vec![], vec![CLAUDE_OAUTH_TOKEN_KIND]] {
+            let keyring = Fake {
+                present,
+                ..Fake::default()
+            };
+            let done = ensure_model_credential(&keyring, &sink, env(true, true), || {
+                panic!("not prompted")
+            })
+            .expect("env");
+            assert!(done.contains("ANTHROPIC_API_KEY is set"), "{done}");
+            assert!(keyring.stored.borrow().is_empty());
+        }
+    }
+
+    /// RUN-41 AC-1: with no API key, a subscription token in the keyring or the environment is
+    /// what `run` will use, and init says so without asking.
+    #[test]
+    fn a_subscription_token_is_kept_without_a_prompt() {
+        let (sink, _) = sink();
         let keyring = Fake {
-            present: vec![ANTHROPIC_KEY_KIND],
+            present: vec![CLAUDE_OAUTH_TOKEN_KIND],
             ..Fake::default()
         };
-        let done = ensure_anthropic_key(&keyring, &sink, false, || panic!("not prompted"))
-            .expect("present");
-        assert!(done.contains("already in the keyring"), "{done}");
-
+        let done = ensure_model_credential(&keyring, &sink, env(false, false), || {
+            panic!("not prompted")
+        })
+        .expect("keyring");
+        assert!(
+            done.contains("Claude subscription token, already in the keyring"),
+            "{done}"
+        );
+        assert!(done.contains("no spend cap"), "{done}");
         let empty = Fake::default();
         let done =
-            ensure_anthropic_key(&empty, &sink, true, || panic!("not prompted")).expect("env");
-        assert!(done.contains("ANTHROPIC_API_KEY is set"), "{done}");
+            ensure_model_credential(&empty, &sink, env(false, true), || panic!("not prompted"))
+                .expect("env");
+        assert!(done.contains("CLAUDE_CODE_OAUTH_TOKEN is set"), "{done}");
         assert!(empty.stored.borrow().is_empty());
+    }
 
-        let done = ensure_anthropic_key(&empty, &sink, false, || {
-            Ok(Some("sk-ant-fake-key-0123456789\n".into()))
-        })
-        .expect("prompted");
-        assert!(!done.contains("sk-ant"), "{done}");
-        assert_eq!(
-            empty.stored.borrow().as_slice(),
-            [(
-                ANTHROPIC_KEY_KIND.to_owned(),
-                "sk-ant-fake-key-0123456789".to_owned()
-            )]
-        );
-        assert!(
-            seen.lock()
-                .expect("lock")
-                .contains(&"sk-ant-fake-key-0123456789".to_owned())
-        );
+    /// RUN-41 AC-3 and AC-4: with neither, what is typed is stored as what it is, registered
+    /// with the redactor first and never echoed in the report.
+    #[test]
+    fn the_prompt_stores_a_key_or_a_subscription_token_as_what_it_is() {
+        for (typed, kind) in [
+            ("sk-ant-api03-fake-key-0123456789\n", ANTHROPIC_KEY_KIND),
+            (
+                "sk-ant-oat01-fake-token-0123456789\n",
+                CLAUDE_OAUTH_TOKEN_KIND,
+            ),
+        ] {
+            let (sink, seen) = sink();
+            let keyring = Fake::default();
+            let done = ensure_model_credential(&keyring, &sink, env(false, false), || {
+                Ok(Some(typed.into()))
+            })
+            .expect("stored");
+            let value = typed.trim();
+            assert!(!done.contains("sk-ant"), "{done}");
+            assert!(done.contains(kind), "{done}");
+            assert_eq!(
+                keyring.stored.borrow().as_slice(),
+                [(kind.to_owned(), value.to_owned())]
+            );
+            assert_eq!(seen.lock().expect("lock").as_slice(), [value]);
+        }
+    }
 
+    /// RUN-41 AC-3: bad input and no terminal are refused, storing nothing, and the fix names
+    /// both ways to store a credential.
+    #[test]
+    fn bad_input_or_no_terminal_stores_nothing_and_names_both_options() {
+        let (sink, _) = sink();
         let none = Fake::default();
-        let err = ensure_anthropic_key(&none, &sink, false, || Ok(None)).expect_err("no tty");
-        assert!(err.fix.contains("secret-tool store"), "{}", err.fix);
-        let err = ensure_anthropic_key(&none, &sink, false, || Ok(Some("  \n".into())))
-            .expect_err("blank");
-        assert!(err.what.contains("empty"), "{}", err.what);
-        assert!(none.stored.borrow().is_empty());
+        let err = ensure_model_credential(&none, &sink, env(false, false), || Ok(None))
+            .expect_err("no tty");
+        for needle in [
+            "kind anthropic-api-key",
+            "kind claude-oauth-token",
+            "claude setup-token",
+        ] {
+            assert!(err.fix.contains(needle), "{needle}: {}", err.fix);
+        }
+        assert!(err.what.contains("no terminal"), "{}", err.what);
+        for (typed, what) in [
+            ("  \n", "Anthropic API key"),
+            ("sk-ant-oat01 with a space\n", "Claude subscription token"),
+            (
+                "sk-ant-oat01-\u{201c}quoted\u{201d}\n",
+                "Claude subscription token",
+            ),
+        ] {
+            let err =
+                ensure_model_credential(&none, &sink, env(false, false), || Ok(Some(typed.into())))
+                    .expect_err("refused");
+            assert!(err.what.contains(what), "{typed:?}: {}", err.what);
+            assert!(!err.what.contains("sk-ant"), "{}", err.what);
+        }
+        let short = Fake::default();
+        let err = ensure_model_credential(&short, &sink, env(false, false), || {
+            Ok(Some("sk-ant\n".into()))
+        })
+        .expect_err("short");
+        assert!(err.what.contains("too short"), "{}", err.what);
+        assert!(none.stored.borrow().is_empty() && short.stored.borrow().is_empty());
+        let locked = Fake {
+            locked: true,
+            ..Fake::default()
+        };
+        let err = ensure_model_credential(&locked, &sink, env(true, true), || panic!("not asked"))
+            .expect_err("locked");
+        assert!(err.fix.contains("unlock"), "{}", err.fix);
     }
 
     #[test]

@@ -2,8 +2,8 @@
 //! run in, with no hand-written configuration.
 //!
 //! In order: find the checkout and its GitHub `owner/name`; put the GitHub token (from
-//! `gh auth token`) and the Anthropic API key (asked for, echo off) in the keyring when it has
-//! none, each registered with the run store's redactor before the log is installed; sign in to
+//! `gh auth token`) and the model credential (an Anthropic API key or a Claude subscription
+//! token, asked for with echo off) in the keyring when it has none, each registered with the run store's redactor before the log is installed; sign in to
 //! Savvagent when there is no usable session (the same OAuth sign-in `login` runs), check the
 //! token's scopes and resolve the repository; then, for a repository not yet configured,
 //! discover `claude`, `gh`, the sandbox helper and the commit identity, make the runner's clone
@@ -572,9 +572,8 @@ pub fn run(
         Ok(done) => say(&done),
         Err(problem) => problems.push(problem),
     }
-    let env_key = std::env::var(auth::ANTHROPIC_KEY_ENV).is_ok_and(|v| !v.trim().is_empty());
-    match secrets::ensure_anthropic_key(&keyring, &sink, env_key, || {
-        secrets::prompt_hidden("Anthropic API key for the runner")
+    match secrets::ensure_model_credential(&keyring, &sink, secrets::ModelEnv::from_env(), || {
+        secrets::prompt_hidden(secrets::MODEL_PROMPT)
     }) {
         Ok(done) => say(&done),
         Err(problem) => problems.push(problem),

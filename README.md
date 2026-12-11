@@ -77,10 +77,15 @@ It needs `gh` signed in to github.com (`gh auth login`) and a git commit identit
    `ssh://` form; the URL itself is never printed or sent: Savvagent is asked about
    `https://github.com/<owner>/<name>.git`);
 2. stores the **GitHub token** from `gh auth token` (read from gh's stdout) in the keyring when it
-   has no `github-token` entry, and asks for the **Anthropic API key** with echo off when neither
-   the keyring nor `ANTHROPIC_API_KEY` has one. Each goes to the keyring through `secret-tool`'s
-   stdin and is registered with the run store's redactor first; with no terminal it does not
-   prompt and prints the `secret-tool store` command instead. gh's token is the operator's own
+   has no `github-token` entry, and makes sure there is a **model credential**, in the order
+   `run` reads them: an Anthropic API key (keyring `anthropic-api-key` or `ANTHROPIC_API_KEY`),
+   else a Claude subscription token (keyring `claude-oauth-token` or `CLAUDE_CODE_OAUTH_TOKEN`),
+   each left where it is. With neither, it asks with echo off for one or the other: paste an API
+   key, or the token `claude setup-token` prints (one starting `sk-ant-oat` is stored as the
+   subscription token, anything else as the API key). On a subscription, run `claude
+   setup-token` before `init`. Each secret goes to the keyring through `secret-tool`'s stdin and
+   is registered with the run store's redactor first; with no terminal it does not prompt and
+   prints the `secret-tool store` commands instead. gh's token is the operator's own
    login, broader than the fine-grained token below; to use a narrower one, store it over the
    keyring entry with `secret-tool store` (see [Manual setup](#manual-setup-reference));
 3. signs in to Savvagent (the sign-in `login` runs) when there is no usable session for the
