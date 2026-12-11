@@ -1668,6 +1668,22 @@ mod tests {
         assert_eq!(p.check_credential(), CredentialCheck::Rejected);
     }
 
+    /// RUN-43: the runner's own check with a subscription token: an invalid one is refused, and
+    /// a valid one (from `SAVVAGENT_LIVE_OAUTH_TOKEN`, when set) is taken.
+    #[test]
+    #[ignore = "live: reaches api.anthropic.com; set SAVVAGENT_LIVE_OAUTH_TOKEN to check a real token too"]
+    fn live_the_credential_check_reads_a_subscription_token_right() {
+        let invalid =
+            OAuthToken::new("sk-ant-oat01-invalid-token-for-a-live-check").expect("token");
+        let check = ModelProxy::new(invalid).expect("proxy").check_credential();
+        assert_eq!(check, CredentialCheck::Rejected);
+        if let Ok(token) = std::env::var("SAVVAGENT_LIVE_OAUTH_TOKEN") {
+            let valid = OAuthToken::new(token.trim()).expect("token");
+            let check = ModelProxy::new(valid).expect("proxy").check_credential();
+            assert_eq!(check, CredentialCheck::Accepted);
+        }
+    }
+
     #[test]
     fn tokens_are_fresh_and_secrets_stay_out_of_debug() {
         let a = ModelProxy::new(ApiKey::new(KEY).expect("key")).expect("proxy");

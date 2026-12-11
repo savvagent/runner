@@ -477,7 +477,9 @@ impl Pipeline {
                 Err(err) => return self.tool_error("agent start", &err),
             };
             // The runner checks the credential itself at most once per agent: the agent could
-            // otherwise have it check over and over.
+            // otherwise have it check over and over. A check that finds nothing either way (a
+            // network blip) is not repeated for this agent: the job then ends as usual, and the
+            // next job's agent checks again.
             let mut credential_checked = false;
 
             'agent: loop {
