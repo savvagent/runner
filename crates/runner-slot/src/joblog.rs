@@ -18,16 +18,21 @@
 //! gate logs written during the failing phase (the last phase before the terminal one; for a
 //! failure in `verifying`, from the start of the agent phase it judged), oldest first, at most
 //! [`MAX_TAIL_BYTES`] in all, shared fairly between the files. Each file's last
-//! [`READ_WINDOW`] is redacted by the run store's redactor before it is cut, so no cut can leave
-//! part of a secret, and every secret registered by then is removed even from text written
-//! before it was registered. Symlinks are never followed.
+//! [`READ_WINDOW`] is read (from its first whole line, when the read starts mid-file, so no
+//! secret is cut by the read's start), redacted by the run store's redactor, and only then cut,
+//! so no cut can leave part of a secret, and every secret registered by then is removed even from
+//! text written before it was registered. Control characters other than newline and tab are
+//! replaced, the text being the repository's and the agent's. Symlinks are never followed.
+//!
+//! A run whose PR was merged gets no `done` entry: the claim was handed on before it, and Tower
+//! takes job-log writes only for a claim (or for 30 minutes after this session's `fail_job`).
 //!
 //! # Best effort
 //!
 //! Every call is tried once, given up after [`LOG_TIMEOUT`], and a failure is logged (its kind
-//! only) and dropped: the log never changes, retries or holds up a job. The tail is sent after
-//! `fail_job` (Tower takes it for 30 minutes after, from the same session and claim token), so
-//! it adds no wait before the job is resolved.
+//! only) and dropped: the log never changes, retries or holds up a job. The tail is built and
+//! sent by a task of its own after a successful `fail_job` (Tower takes it for 30 minutes after,
+//! from the same session and claim token), so it holds up neither the job nor its slot.
 
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -47,8 +52,11 @@ const LOG_FILE: &str = "joblog.json";
 pub const LOG_TIMEOUT: Duration = Duration::from_secs(15);
 /// The most tail text sent for a failure: Tower keeps the last 64 KiB of a phase.
 pub const MAX_TAIL_BYTES: usize = 64 * 1024;
-/// How much of the end of each output file is read (and redacted) to cut its tail from.
-pub const READ_WINDOW: u64 = 4 * 1024 * 1024;
+/// How much of the end of each output file is read (and redacted) to cut its tail from: a few
+/// times the tail, so redaction leaves enough, and small enough to redact quickly.
+pub const READ_WINDOW: u64 = 256 * 1024;
+/// How long building the tail (reading and redacting the files) may take.
+const BUILD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Tower's limits: entries per call, detector hits per entry, note characters.
 const MAX_ENTRIES_PER_CALL: usize = 50;
 const MAX_HITS: usize = 20;
@@ -158,7 +166,11 @@ fn entries(
                 break;
             }
             hits_sent += 1;
-            if labels.len() < MAX_HITS && !labels.contains(&hit.detector) {
+            // A name Tower would refuse would cost the whole call: it is left out.
+            if labels.len() < MAX_HITS
+                && valid_hit(&hit.detector)
+                && !labels.contains(&hit.detector)
+            {
                 labels.push(hit.detector.clone());
             }
         }
@@ -178,6 +190,19 @@ fn entries(
         });
     }
     (out, upto.max(cursor.posted), hits_sent)
+}
+
+/// Whether `name` is a detector-hit label Tower takes: 1 to 64 of `A-Z a-z 0-9 _ . : -`, starting
+/// with a letter or digit, and not `null`.
+fn valid_hit(name: &str) -> bool {
+    name.bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric())
+        && name.len() <= 64
+        && name != "null"
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
 }
 
 /// `reason` redacted, on one line, cut to [`MAX_NOTE_CHARS`] (redacted first, so no cut leaves
@@ -211,14 +236,22 @@ async fn send(
     }
 }
 
-/// Uploads [`failure_tail`] of `run` for `claim`: once, best effort. For after the job was
-/// failed with that claim.
+/// Uploads [`failure_tail`] of `run` for `claim`: once, best effort, building it for at most
+/// [`BUILD_TIMEOUT`]. For after the job was failed with that claim.
 pub async fn upload_failure_tail(api: &TowerApi, claim: &ClaimRef, run: &Run) {
-    let tail = {
+    let build = {
         let run = run.clone();
-        tokio::task::spawn_blocking(move || failure_tail(&run)).await
+        tokio::task::spawn_blocking(move || failure_tail(&run))
     };
-    let Ok(Some(tail)) = tail else { return };
+    let tail = match tokio::time::timeout(BUILD_TIMEOUT, build).await {
+        Ok(Ok(tail)) => tail,
+        Ok(Err(_)) => None,
+        Err(_) => {
+            tracing::warn!(job = run.job(), "building the failure's tail took too long");
+            None
+        }
+    };
+    let Some(tail) = tail else { return };
     if send(api, claim, run.job(), &[], &[tail]).await {
         tracing::info!(job = run.job(), "the failure's output tail was uploaded");
     }
@@ -256,14 +289,32 @@ pub fn failure_tail(run: &Run) -> Option<JobLogTail> {
         .into_iter()
         .filter_map(|(name, path)| {
             let raw = read_end(&path, READ_WINDOW).ok()?;
-            Some((name, run.redact_text(&String::from_utf8_lossy(&raw))))
+            let text = printable(&run.redact_text(&String::from_utf8_lossy(&raw)));
+            (!text.trim().is_empty()).then_some((name, text))
         })
         .collect();
+    if texts.is_empty() {
+        return None;
+    }
     let text = assemble(&texts, MAX_TAIL_BYTES);
-    (!text.is_empty()).then(|| JobLogTail {
+    Some(JobLogTail {
         phase: failing.phase.label(),
         text,
     })
+}
+
+/// `text` with every control character but newline and tab replaced by a space: the output is
+/// the repository's and the agent's, and may be shown in a terminal.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// The run directory's output files (the transcript and `gate-*.log`) that are regular files
@@ -294,17 +345,33 @@ fn output_files(dir: &Path, since: SystemTime) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-/// The last `window` bytes of the regular file at `path`. The run directory is the runner's
-/// own (0700), and [`output_files`] saw a regular file there; one that is not by now is refused.
+/// The last `window` bytes of the regular file at `path`, from the first whole line when that
+/// is not the file's start (so nothing cut by the read's start reaches the redactor half-seen).
+/// Opened without following a symlink or blocking on a FIFO; anything but a regular file is
+/// refused.
 fn read_end(path: &Path, window: u64) -> std::io::Result<Vec<u8>> {
-    let mut file = std::fs::File::open(path)?;
+    use rustix::fs::{Mode, OFlags};
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut file = std::fs::File::from(fd);
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
-    file.seek(SeekFrom::Start(meta.len().saturating_sub(window)))?;
+    let start = meta.len().saturating_sub(window);
+    file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
     file.take(window).read_to_end(&mut bytes)?;
+    if start > 0 {
+        let first_line = bytes
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(bytes.len(), |i| i + 1);
+        bytes.drain(..first_line);
+    }
     Ok(bytes)
 }
 
@@ -628,6 +695,106 @@ mod tests {
                 .contains("npm ERR!")
         );
         assert_eq!(fake.job_status("job-1"), Some("failed"));
+    }
+
+    #[test]
+    fn a_failure_in_a_retry_sends_that_retrys_output_and_no_symlink_is_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside.log");
+        std::fs::write(&outside, "secret outside the run\n").unwrap();
+        let run = failed_run(
+            &tmp.path().join("runs"),
+            &[
+                (Phase::Preparing, 3600),
+                (Phase::Working, 1800),
+                (Phase::Verifying, 1200),
+                (Phase::Retrying { attempt: 1 }, 600),
+            ],
+            &[
+                ("gate-verify-1.log", b"first verify\n", 900),
+                ("transcript.jsonl", b"retry output\n", 5),
+            ],
+        );
+        std::os::unix::fs::symlink(&outside, run.dir().join("gate-planted.log")).unwrap();
+        let tail = failure_tail(&run).unwrap();
+        assert_eq!(tail.phase, "retrying:1");
+        assert_eq!(tail.text, "==> transcript.jsonl <==\nretry output\n");
+        // Even named directly, the symlink is not opened.
+        assert!(read_end(&run.dir().join("gate-planted.log"), READ_WINDOW).is_err());
+    }
+
+    #[test]
+    fn a_read_that_starts_mid_file_starts_at_its_first_whole_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("gate-big.log");
+        let secret = "sav_clm_ABCDEFGHIJKLMNOPQRSTUVWX";
+        // The read's start falls inside the secret's line.
+        let window = usize::try_from(READ_WINDOW).unwrap();
+        let body = format!("{}\n", "y".repeat(window - 10));
+        std::fs::write(&path, format!("{secret}{body}")).unwrap();
+        // Its only newline ends the file, so nothing whole is left after the cut line.
+        assert!(read_end(&path, READ_WINDOW).unwrap().is_empty());
+        std::fs::write(
+            &path,
+            format!("head\n{secret}\nzz\n{}", "q".repeat(window - 8)),
+        )
+        .unwrap();
+        let read = String::from_utf8(read_end(&path, READ_WINDOW).unwrap()).unwrap();
+        assert!(!read.contains("WX"), "the cut secret's line is dropped");
+        assert!(
+            read.starts_with("zz\n") || read.starts_with('q'),
+            "{}",
+            &read[..10]
+        );
+        // A small file is read whole.
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        assert_eq!(read_end(&path, READ_WINDOW).unwrap(), b"one\ntwo\n");
+    }
+
+    #[test]
+    fn hit_labels_tower_would_refuse_are_left_out_and_control_characters_replaced() {
+        assert!(valid_hit("stall") && valid_hit("loop:gate") && valid_hit("a1"));
+        assert!(!valid_hit("") && !valid_hit("null") && !valid_hit("-x") && !valid_hit("a b"));
+        assert!(!valid_hit(&"a".repeat(65)));
+        assert_eq!(printable("a\x1b[31mb\tc\r\n"), "a [31mb\tc \n");
+    }
+
+    /// A transport that never answers `append_job_log`.
+    struct Hangs(Arc<dyn savvagent_runner_mcp::Transport>);
+
+    impl savvagent_runner_mcp::Transport for Hangs {
+        fn send(
+            &self,
+            message: serde_json::Value,
+        ) -> savvagent_runner_mcp::transport::BoxFuture<
+            '_,
+            Result<Option<serde_json::Value>, savvagent_runner_mcp::TransportError>,
+        > {
+            let hang = message["params"]["name"] == "append_job_log";
+            Box::pin(async move {
+                if hang {
+                    std::future::pending::<()>().await;
+                }
+                self.0.send(message).await
+            })
+        }
+    }
+
+    /// AC-4: an `append_job_log` that never answers is given up after [`LOG_TIMEOUT`], once.
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_call_is_given_up_after_the_timeout() {
+        let fake = FakeTower::new();
+        let claim = claimed(&fake, &api(&fake)).await;
+        let api = TowerApi::new(McpClient::new(Arc::new(Hangs(fake.transport()))));
+        let tmp = tempfile::tempdir().unwrap();
+        let run = RunStore::open(tmp.path())
+            .create_run("job-1", "RUN-1", T0)
+            .unwrap();
+        let mut log = JobLog::open(&run);
+        let started = tokio::time::Instant::now();
+        log.sync(&api, Some(&claim), &run, None).await;
+        assert_eq!(started.elapsed(), LOG_TIMEOUT);
+        assert_eq!(log.posted(), 1, "not tried again");
     }
 
     #[test]

@@ -300,7 +300,7 @@ async fn gate_failed() {
         .rposition(|c| c.tool == "append_job_log")
         .unwrap();
     assert!(tail_at > failed_at, "the tail never holds up fail_job");
-    // The heartbeat names the runner that claimed it.
+    // Claims carry `<runner name>/<slot>`, the name the runner's heartbeat beats as.
     assert!(
         host.fake
             .calls_named("claim_jobs")

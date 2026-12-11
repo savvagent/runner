@@ -85,11 +85,17 @@ impl SlotBoard {
 }
 
 /// The runner's own identity name: `<prefix>@<host>` in Tower's alphabet, at most 64
-/// characters, the host shortened to fit. Never ends in `.<n>`, so it is never a slot's.
+/// characters, the host shortened to fit, with every `.` of the host spelled `-`. So nothing
+/// after the `@` has a `.`, and the name is never a slot's (`<prefix>@<host>.<slot>`) of this
+/// or any other runner: taking it over (as the heartbeat does) can't knock a slot off its claims.
 pub fn runner_identity_name(prefix: &str, host: &str) -> String {
     let prefix: String = sanitize(prefix, "runner").chars().take(32).collect();
     let room = MAX_FIELD_LEN.saturating_sub(prefix.len() + 1);
-    let host: String = sanitize(host, "host").chars().take(room.max(1)).collect();
+    let host: String = sanitize(host, "host")
+        .replace('.', "-")
+        .chars()
+        .take(room.max(1))
+        .collect();
     format!("{prefix}@{host}")
         .chars()
         .take(MAX_FIELD_LEN)
@@ -222,26 +228,31 @@ async fn beat_loop(
     let mut health = Health::default();
     loop {
         ticks.tick().await;
-        if token.is_none() {
-            token = register(&api, &store, &config, &mut health).await;
-        }
-        let Some(agent_token) = &token else {
-            continue;
-        };
-        let beat = Beat {
-            host: config.host.clone(),
-            version: config.version.clone(),
-            interval_secs,
-            slots: slots(&board, &store),
-        };
-        match bounded(api.runner_heartbeat(agent_token, &beat)).await {
-            Ok(()) => health.ok(),
-            Err(err) => {
-                if err.kind() == Some("invalid_agent_token") {
-                    // Another process resumed the identity: take it back before the next beat.
+        // A refused token is replaced and the beat sent again at once, so it costs no beat.
+        for retry in [false, true] {
+            if token.is_none() {
+                token = register(&api, &store, &config, &mut health).await;
+            }
+            let Some(agent_token) = &token else { break };
+            let beat = Beat {
+                host: config.host.clone(),
+                version: config.version.clone(),
+                interval_secs,
+                slots: slots(&board, &store),
+            };
+            match bounded(api.runner_heartbeat(agent_token, &beat)).await {
+                Ok(()) => {
+                    health.ok();
+                    break;
+                }
+                Err(err) if err.kind() == Some("invalid_agent_token") && !retry => {
+                    // Another process resumed the identity: take it back now.
                     token = None;
                 }
-                health.failed("beat", &err);
+                Err(err) => {
+                    health.failed("beat", &err);
+                    break;
+                }
             }
         }
     }
@@ -320,6 +331,17 @@ mod tests {
     fn names_and_labels_fit_tower_and_the_console() {
         assert_eq!(runner_identity_name("runner", "spad"), "runner@spad");
         assert_eq!(runner_identity_name("runner", "my host"), "runner@my-host");
+        // A dotted host can't make it another runner's slot (`runner@ci.2`).
+        assert_eq!(runner_identity_name("runner", "ci.2"), "runner@ci-2");
+        for host in [
+            "a.1",
+            &format!("{}.12", "h".repeat(70)),
+            "build.example.com",
+        ] {
+            let name = runner_identity_name("runner", host);
+            let after_at = name.split_once('@').unwrap().1;
+            assert!(!after_at.contains('.'), "{name}");
+        }
         assert_eq!(claim_label("runner@spad", 2), "runner@spad/2");
         let long = runner_identity_name("runner", &"h".repeat(200));
         assert_eq!(long.len(), 64);
@@ -405,9 +427,16 @@ mod tests {
         api.register_agent("runner@host-a", "host-a", true)
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        assert_eq!(fake.beats().len(), 2, "the refused beat is not counted");
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(
+            fake.beats().len(),
+            2,
+            "the refused beat is sent again at once"
+        );
         assert_eq!(fake.calls_named("register_agent").len(), 3);
+        let beats = fake.calls_named("runner_heartbeat");
+        assert_eq!(beats.len(), 3, "one refused, two taken");
+        assert_eq!(beats[1].at, beats[2].at, "no tick is lost to the refusal");
         assert!(
             fake.calls_named("register_agent")
                 .iter()

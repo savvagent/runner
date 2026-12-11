@@ -406,9 +406,9 @@ Each slot registers its own agent identity, `runner@<host>.<slot>`, and the runn
 host, version and each slot's job and phase (`idle` for an empty slot), so the Tower console shows
 it alive. Claims are labelled `runner@<host>/<slot>`, which is how the console attributes a job to
 its runner. Each phase change of a job also goes to Tower's job log (`append_job_log`) with the
-detector hits behind it, and a job that fails or escalates uploads the last 64 KiB of its failing
-phase's agent transcript and gate logs, redacted by the run store's redactor first, after the job
-is failed. Both are best effort: a beat or upload that fails is logged and never changes, retries
+detector hits behind it (a merged job's final `done` is not sent: its claim was handed on), and a
+job that fails or escalates uploads its failing phase's agent transcript and gate logs, at most
+64 KiB in all, redacted by the run store's redactor first, once the job is failed. Both are best effort: a beat or upload that fails is logged and never changes, retries
 or delays a job. The claims the runner holds,
 with their tokens, are kept in `$XDG_STATE_HOME/savvagent-runner/claims.json` (by default
 `~/.local/state/savvagent-runner/`), mode 0600 in a 0700 directory owned by the runner's user; a

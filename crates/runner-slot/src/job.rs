@@ -358,6 +358,7 @@ async fn finish(
                 repo.clone(),
                 handle.lost.clone(),
                 notifier.notes,
+                notifier.log,
                 Some((Arc::clone(&env.tools.workshop), worktree, branch)),
             )))
         }
@@ -417,12 +418,13 @@ async fn finish(
     }
 }
 
-/// Fails `job` like [`resolve_failed`], then uploads the failing phase's output tail with the
-/// claim it was failed with (Tower takes it for 30 minutes after `fail_job`): after, so the
-/// upload never holds up the job's resolution, and best effort.
+/// Fails `job` like [`resolve_failed`]; once Tower took that, uploads the failing phase's output
+/// tail with the claim it was failed with (Tower takes it for 30 minutes after `fail_job`). The
+/// upload runs as a task of its own, so it holds up neither the job's resolution nor the slot;
+/// a runner that stops meanwhile drops it.
 async fn fail_with_tail(
     dispatcher: &Dispatcher,
-    api: &TowerApi,
+    api: &Arc<TowerApi>,
     job: &str,
     run: &Run,
     kind: FailureKind,
@@ -430,9 +432,10 @@ async fn fail_with_tail(
 ) {
     // Taken first: resolving releases the claim.
     let claim = dispatcher.claim(job);
-    resolve_failed(dispatcher, job, Some(run), kind, error).await;
-    if let Some(claim) = claim {
-        upload_failure_tail(api, &claim, run).await;
+    let failed = resolve_failed(dispatcher, job, Some(run), kind, error).await;
+    if let (true, Some(claim)) = (failed, claim) {
+        let (api, run) = (Arc::clone(api), run.clone());
+        tokio::spawn(async move { upload_failure_tail(&api, &claim, &run).await });
     }
 }
 
@@ -534,14 +537,15 @@ async fn escalate(api: &TowerApi, job: &str, escalation: &Escalation) -> bool {
 /// Fails `job` with Tower. A refusal that is not a claim refusal is tried once more; after that
 /// the claim is let go locally. A claim refusal means the claim is not ours: `get_job` says
 /// whether an earlier attempt of this call got through. A job is never re-pended or retried
-/// here.
+/// here. True when this runner's `fail_job` was taken (by this call or, after a lost answer, an
+/// earlier attempt of it).
 pub(crate) async fn resolve_failed(
     dispatcher: &Dispatcher,
     job: &str,
     run: Option<&Run>,
     kind: FailureKind,
     error: &str,
-) {
+) -> bool {
     let error = bounded(run, error);
     for attempt in 1..=2 {
         let resolution = Resolution::Fail {
@@ -549,14 +553,13 @@ pub(crate) async fn resolve_failed(
             error: error.clone(),
         };
         match dispatcher.resolve(job, resolution).await {
-            Ok(()) => return,
+            Ok(()) => return true,
             Err(DispatchError::Mcp(err)) if err.is_claim_refusal() => {
-                check_resolved(dispatcher, job).await;
-                return;
+                return check_resolved(dispatcher, job).await;
             }
             Err(DispatchError::NotHeld(_)) => {
                 tracing::warn!(job, "no claim is held for the job any more");
-                return;
+                return false;
             }
             Err(err) => tracing::warn!(
                 job,
@@ -568,6 +571,7 @@ pub(crate) async fn resolve_failed(
     }
     dispatcher.keeper().release(job);
     tracing::error!(job, "the job could not be failed; its claim was let go");
+    false
 }
 
 /// The `fail_job` error of a job the model API refused that could not be re-pended.
@@ -615,8 +619,9 @@ async fn resolve_repended(dispatcher: &Dispatcher, job: &str, run: &Run) {
     .await;
 }
 
-/// After a claim refusal: was the job already finished by an earlier attempt?
-async fn check_resolved(dispatcher: &Dispatcher, job: &str) {
+/// After a claim refusal: was the job already finished by an earlier attempt? True when it is
+/// failed.
+async fn check_resolved(dispatcher: &Dispatcher, job: &str) -> bool {
     match dispatcher.api().get_job(job).await {
         Ok(found)
             if matches!(
@@ -625,15 +630,20 @@ async fn check_resolved(dispatcher: &Dispatcher, job: &str) {
             ) =>
         {
             tracing::info!(job, status = ?found.status, "the job is already resolved");
+            found.status.as_deref() == Some("failed")
         }
         Ok(found) => {
             tracing::warn!(job, status = ?found.status, "the claim is lost and the job is not resolved");
+            false
         }
-        Err(err) => tracing::warn!(
-            job,
-            kind = mcp_kind(&err),
-            "cannot read the job after a refusal"
-        ),
+        Err(err) => {
+            tracing::warn!(
+                job,
+                kind = mcp_kind(&err),
+                "cannot read the job after a refusal"
+            );
+            false
+        }
     }
 }
 

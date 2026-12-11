@@ -20,8 +20,9 @@
 //!    each, and deliver (push, PR, `gate.full`). It writes the run's phases and never calls
 //!    Tower.
 //! 3. Meanwhile the async half posts a phase note for every phase change ([`notes`]), sends the
-//!    same change to Tower's job log ([`joblog`], RUN-44), and watches the claim: when the keeper reports it lost, the supervisor's stop flag trips and the agent
-//!    gets SIGTERM, then SIGKILL after the drain timeout (10 s).
+//!    same change to Tower's job log ([`joblog`], RUN-44), and watches the claim: when the keeper
+//!    reports it lost, the supervisor's stop flag trips and the agent gets SIGTERM, then SIGKILL
+//!    after the drain timeout (10 s).
 //! 4. The job's end decides what Tower is told. A job failed or escalated then uploads its failing
 //!    phase's redacted output tail ([`joblog::upload_failure_tail`]), best effort.
 //!

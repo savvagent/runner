@@ -1216,6 +1216,7 @@ dependencies = [
 name = "savvagent-runner-slot"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "savvagent-run-store",
  "savvagent-runner-agent",
  "savvagent-runner-config",

@@ -78,9 +78,9 @@ impl ReviewTask {
         repo: RepoTools,
         lost: LostSignal,
         notes: PhaseNotes,
+        log: JobLog,
         leftover: Option<(Arc<dyn Workshop>, std::path::PathBuf, String)>,
     ) -> Self {
-        let log = JobLog::open(&run);
         Self {
             job: job.to_owned(),
             key: key.to_owned(),

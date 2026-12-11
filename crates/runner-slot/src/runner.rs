@@ -15,6 +15,7 @@ use tokio::task::JoinSet;
 
 use crate::gitq::{BlobError, blob_at};
 use crate::job::{JobEnd, JobEnv, RunnerSettings, fail_run, resolve_failed, run_job};
+use crate::joblog::JobLog;
 use crate::kinds::{dispatch_kind, join_kind};
 use crate::notes::PhaseNotes;
 use crate::review::ReviewTask;
@@ -396,6 +397,7 @@ async fn resume_review(
         repo,
         handle.lost.clone(),
         PhaseNotes::open(&run),
+        JobLog::open(&run),
         workshop.map(|workshop| (workshop, worktree, record.branch)),
     ))
 }
