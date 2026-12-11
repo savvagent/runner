@@ -28,7 +28,8 @@
 //!    the `recheck` module): once after the agent exits (before verify) and once more right
 //!    before the push. A cancel request ends the run and cancels the job; an issue changed since
 //!    the claim is read again, and when its text differs the agent is resumed with it, so the
-//!    work is verified against the new acceptance checks (no resume left: a person decides).
+//!    work is verified against the new acceptance checks (no resume left: a person decides). A
+//!    cancel requested after the last check, once the push has started, is not seen.
 //! 5. The job's end decides what Tower is told. A job failed or escalated then uploads its failing
 //!    phase's redacted output tail ([`joblog::upload_failure_tail`]), best effort.
 //!
@@ -52,13 +53,19 @@
 //! | The review cannot continue (an unusable delivery record, or an hour of errors) | `fail_job` `TOOL_ERROR` `runner error: review`, the worktree removed |
 //! | A review cannot be resumed after a restart | `fail_job` `TOOL_ERROR` `runner error: delivery hand-off`, the worktree removed |
 //! | A cancel was requested before delivery | `cancel_job`, nothing pushed, the run marked `failed` (Tower refusing it: `fail_job` `TOOL_ERROR` `runner error: cancel not taken`) |
-//! | The issue changed after the claim and no resume is left to check the work against it | `escalate_issue`, then `fail_job` `BLOCKED_ON_HUMAN` |
+//! | The job could not be read at the check right before the push | `fail_job` `TOOL_ERROR` `runner error: recheck`, nothing pushed |
+//! | The issue changed after the claim and no resume is left, or its text is too long to send the agent | `escalate_issue`, then `fail_job` `BLOCKED_ON_HUMAN` |
+//! | The issue changed after the claim and its new context is unusable | `fail_job` `CONTEXT_MISSING` |
+//! | The issue changed after the claim and its new context cannot be read | `fail_job` `TOOL_ERROR` `runner error: ticket changed` |
 //! | The claim was lost | nothing: the claim is not this slot's, the run is marked `failed` |
 //! | The runner is shutting down | nothing: the next start's recovery fails the job |
 //!
 //! Text that reaches Tower is the runner's own: a `TrackerNote`, a `VerifyNote`, a fixed string
-//! of this crate, or (for `fail_job` errors of a failed delivery) deliver's redacted note. The
-//! agent's report, its transcript and the detail of a tool's error stay in the run record.
+//! of this crate, or (for `fail_job` errors of a failed delivery) deliver's redacted note. One
+//! exception: a claim Tower could not build a context for fails with Tower's own `context_error`
+//! in its `fail_job` error (one line, invisible characters replaced, cut to 200 characters,
+//! redacted); its note keeps the runner's words. The agent's report, its transcript and the
+//! detail of a tool's error stay in the run record.
 //!
 //! # Seams
 //!

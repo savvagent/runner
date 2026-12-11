@@ -105,6 +105,18 @@ const CHANGED_INSTRUCTION: &str = "The issue changed after you started. Its upda
      non-goals. Check your change against it and change what it needs, then write report.json \
      again, with evidence for every acceptance check listed there, by its id.";
 
+/// A person's options when a limit of `runner.toml` stopped the run.
+const LIMIT_OPTIONS: &[&str] = &[
+    "Raise the limit in runner.toml and re-pend the job",
+    "Close the issue",
+];
+
+/// A person's options when the issue changed and the runner cannot check the work against it.
+const CHANGED_OPTIONS: &[&str] = &[
+    "Re-pend the job against the updated issue",
+    "Close the issue",
+];
+
 /// The phase note of a run that is cancelled.
 pub(crate) const CANCELLED: &str = "a cancel was requested; the job is cancelled";
 
@@ -371,26 +383,30 @@ impl Pipeline {
 
     /// Asks the async half whether the job may go on to delivery. `None` when nobody answers
     /// (the job future was dropped: the runner is stopping).
-    fn ask_recheck(&self) -> Option<Recheck> {
+    fn ask_recheck(&self, last: bool) -> Option<Recheck> {
         let (reply, answer) = oneshot::channel();
-        self.rechecks.send(RecheckRequest { reply }).ok()?;
+        self.rechecks.send(RecheckRequest { last, reply }).ok()?;
         answer.blocking_recv().ok()
     }
 
     /// The check before delivery (RUN-24), run after the agent exits (before verify) and again
-    /// after a `Deliver` verdict (before the push). A cancel request ends the run; a changed
-    /// issue replaces `info`, and when its text differs the agent is resumed with it, so its next
-    /// report is verified against the new checks. With no resume left a person decides: nothing
-    /// is delivered against checks the issue no longer has.
+    /// after a `Deliver` verdict (before the push: `last`). A cancel request ends the run; a
+    /// changed issue replaces `info`, and when its text differs the agent is resumed with it, so
+    /// its next report is verified against the new checks. With no resume left a person
+    /// decides: nothing is delivered against checks the issue no longer has.
+    ///
+    /// A cancel requested after the `last` check is not seen: the push, the PR and the review
+    /// go on, and the job ends as a delivered one does.
     fn before_delivery(
         &self,
+        last: bool,
         info: &mut IssueInfo,
         config: &RunnerConfig,
         supervisor: &mut Supervisor,
         handoff: &dyn Handoff,
         root: &std::path::Path,
     ) -> Next {
-        let answer = self.ask_recheck();
+        let answer = self.ask_recheck(last);
         if self.lost() {
             return Next::End(Ended::Lost);
         }
@@ -398,10 +414,8 @@ impl Pipeline {
             None => return Next::End(Ended::Lost),
             Some(Recheck::Proceed) => return Next::Go,
             Some(Recheck::Cancel) => return Next::End(self.cancelled()),
-            Some(Recheck::Unreadable) => {
-                return Next::End(
-                    self.tool_error("ticket changed", &"the changed issue could not be read"),
-                );
+            Some(Recheck::Unreadable { source }) => {
+                return Next::End(self.tool_error(source, &"Tower could not be read"));
             }
             Some(Recheck::Unusable(why)) => {
                 return Next::End(self.failed(FailureKind::ContextMissing, why.clone(), &why));
@@ -419,6 +433,7 @@ impl Pipeline {
             return Next::End(self.escalated_by_runner(
                 config,
                 "the issue changed after the claim and its new text is too long to send the agent",
+                CHANGED_OPTIONS,
             ));
         }
         if supervisor.ledger_mut().take_resume().is_err() {
@@ -426,8 +441,11 @@ impl Pipeline {
                 config,
                 "the issue changed after the claim and no resume is left to check the work \
                  against it",
+                CHANGED_OPTIONS,
             ));
         }
+        // The same order as the verifier's own resume (`Verifier::try_resume`): the ledger,
+        // then the tree handed to the slot, then the phase.
         if let Err(err) = handoff.hand_over(root) {
             return Next::End(self.tool_error("ticket changed", &err));
         }
@@ -449,8 +467,9 @@ impl Pipeline {
         Next::Resume(resume_message(CHANGED_INSTRUCTION, &details, max))
     }
 
-    /// The runner escalated (budget, scope, retries exhausted): a decision for a person.
-    fn escalated_by_runner(&self, config: &RunnerConfig, note: &str) -> Ended {
+    /// The runner escalated (budget, scope, retries exhausted, a changed issue it cannot check
+    /// the work against): a decision for a person, between `options`.
+    fn escalated_by_runner(&self, config: &RunnerConfig, note: &str, options: &[&str]) -> Ended {
         let why = note.strip_prefix("runner: ").unwrap_or(note);
         let escalation = Escalation {
             key: self.info.key.clone(),
@@ -459,10 +478,7 @@ impl Pipeline {
                 capped_prefix(&Prefixes::from_config(config).decision)
             ),
             kind: EscalationKind::Decision,
-            options: vec![
-                "Raise the limit in runner.toml and re-pend the job".to_owned(),
-                "Close the issue".to_owned(),
-            ],
+            options: options.iter().map(|o| (*o).to_owned()).collect(),
             why: None,
             steps: None,
             check: None,
@@ -669,7 +685,7 @@ impl Pipeline {
                         continue 'job;
                     }
                     Outcome::Escalated { note } => {
-                        return self.escalated_by_runner(config, note.as_str());
+                        return self.escalated_by_runner(config, note.as_str(), LIMIT_OPTIONS);
                     }
                     Outcome::Stopped { .. } => return Ended::Lost,
                 }
@@ -677,7 +693,14 @@ impl Pipeline {
                 if self.lost() {
                     return Ended::Lost;
                 }
-                match self.before_delivery(&mut info, config, &mut supervisor, &*handoff, &root) {
+                match self.before_delivery(
+                    false,
+                    &mut info,
+                    config,
+                    &mut supervisor,
+                    &*handoff,
+                    &root,
+                ) {
                     Next::Go => {}
                     Next::Resume(message) => {
                         if let Err(err) = agent.resume(&message) {
@@ -742,7 +765,7 @@ impl Pipeline {
                             .summary()
                             .is_ok_and(|summary| summary.current == Phase::Escalated);
                         if escalated {
-                            return self.escalated_by_runner(config, note.as_str());
+                            return self.escalated_by_runner(config, note.as_str(), LIMIT_OPTIONS);
                         }
                         return self.failed(kind, note.to_string(), note.as_str());
                     }
@@ -753,7 +776,14 @@ impl Pipeline {
                     return Ended::Lost;
                 }
                 // Verify took a while: ask again right before the push.
-                match self.before_delivery(&mut info, config, &mut supervisor, &*handoff, &root) {
+                match self.before_delivery(
+                    true,
+                    &mut info,
+                    config,
+                    &mut supervisor,
+                    &*handoff,
+                    &root,
+                ) {
                     Next::Go => {}
                     Next::Resume(message) => {
                         carried.append(&mut delivery.follow_ups);

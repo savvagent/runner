@@ -1257,7 +1257,15 @@ async fn a_ticket_changed_with_no_resume_left_escalates_without_pushing() {
     let (kind, error) = host.fake.failure_of("job-1").unwrap();
     assert_eq!(kind, "BLOCKED_ON_HUMAN");
     assert!(error.contains("no resume is left"), "{error}");
-    assert_eq!(host.fake.calls_named("escalate_issue").len(), 1);
+    let escalations = host.fake.calls_named("escalate_issue");
+    assert_eq!(escalations.len(), 1);
+    assert_eq!(
+        escalations[0].args["options"],
+        json!([
+            "Re-pend the job against the updated issue",
+            "Close the issue"
+        ])
+    );
     assert_eq!(host.phase("job-1"), Phase::Escalated);
     assert_eq!(host.repos.remote_branches(), ["main"]);
     assert_eq!(command_phases(&host), ["prepare"]);
@@ -1327,4 +1335,153 @@ async fn a_context_tower_could_not_build_is_named_in_the_failure() {
             "runner: failed: the claim carried no context bundle; Tower could not build it"
         ]
     );
+}
+
+/// RUN-24: an issue that changes while verify runs is caught right before the push. The verified
+/// delivery is set aside, the agent is resumed with the new checks and its next report verified;
+/// the follow-up the first delivery carried is filed once, with the second.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_ticket_changed_during_verify_is_checked_again_before_the_push() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-67");
+    let changed = bundle_with_checks(
+        "RUN-67",
+        &[
+            ("AC-1", "covers every exit path"),
+            ("AC-2", "also covers a changed ticket"),
+        ],
+    );
+    // Seen by the second `get_job`: the one right before the push.
+    host.fake.change_ticket_at_get_job("job-1", 2, changed);
+    let first = Script::delivers().reporting(json!({
+        "summary": "Changed things.",
+        "acceptance": [{"id": "AC-1", "evidence": {"test": EVIDENCE_TEST}}],
+        "follow_ups": [{
+            "title": "Tidy the slot docs",
+            "why": "they repeat themselves",
+            "estimated_lines": 500,
+            "related": false
+        }],
+    }));
+    let mut redone = Script::delivers();
+    redone.files = vec![("src/ac2.txt".to_owned(), format!("ac2 {MARKER}\n"))];
+    redone.report = Some(report(&[("AC-1", EVIDENCE_TEST), ("AC-2", EVIDENCE_TEST)]));
+    host.adapter.script("job-1", [first, redone]);
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("awaiting-deploy")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+
+    assert_eq!(host.fake.calls_named("get_issue_context").len(), 1);
+    assert_eq!(host.adapter.log("job-1").names(), ["resume"]);
+    assert_eq!(command_phases(&host), ["prepare", "gate", "gate", "full"]);
+    assert_eq!(
+        timeline(&host, "job-1"),
+        [
+            "claimed",
+            "preparing",
+            "working",
+            "verifying",
+            "working",
+            "verifying",
+            "delivering",
+            "in_review",
+            "done"
+        ]
+    );
+    let filed = host.fake.calls_named("file_issue");
+    assert_eq!(filed.len(), 1, "{filed:?}");
+    assert_eq!(filed[0].args["title"], "Tidy the slot docs");
+    let evidence = evidence_kinds(&host, "RUN-67");
+    assert!(
+        evidence
+            .iter()
+            .any(|(c, k)| c == "AC-2" && k != "merge_sha"),
+        "{evidence:?}"
+    );
+    let head = host
+        .repos
+        .remote_head("feat/RUN-67-run-n-slots-end-to-end")
+        .expect("pushed");
+    let files = git(&host.repos.remote, &["ls-tree", "-r", "--name-only", &head]);
+    assert!(files.lines().any(|f| f == "src/ac2.txt"), "{files}");
+    host.assert_resolved_once("job-1", "RUN-67");
+    host.assert_notes("job-1", "RUN-67");
+}
+
+/// RUN-24: a change that leaves the issue's text as it was resumes nobody: the work goes on.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_ticket_change_that_leaves_the_text_alone_resumes_nobody() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-68");
+    let same = bundle_with_checks("RUN-68", &[("AC-1", "covers every exit path")]);
+    host.adapter
+        .script("job-1", [Script::delivers().changing_ticket(same)]);
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("awaiting-deploy")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+
+    assert_eq!(host.fake.calls_named("get_issue_context").len(), 1);
+    assert!(host.adapter.log("job-1").names().is_empty());
+    assert_eq!(command_phases(&host), ["prepare", "gate", "full"]);
+    host.assert_resolved_once("job-1", "RUN-68");
+}
+
+/// RUN-24: a changed issue that cannot be read fails the job as the runner's own error, with
+/// nothing pushed.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_changed_issue_that_cannot_be_read_fails_the_job() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-69");
+    host.fake.refuse_tool("get_issue_context", "internal");
+    let changed = bundle_with_checks("RUN-69", &[("AC-1", "something else")]);
+    host.adapter
+        .script("job-1", [Script::delivers().changing_ticket(changed)]);
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("failed")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+
+    assert_eq!(
+        host.fake.failure_of("job-1"),
+        Some((
+            "TOOL_ERROR".to_owned(),
+            "runner error: ticket changed".to_owned()
+        ))
+    );
+    assert_eq!(host.fake.attempts_named("get_issue_context").len(), 2);
+    assert_eq!(host.repos.remote_branches(), ["main"]);
+    host.assert_resolved_once("job-1", "RUN-69");
+}
+
+/// RUN-24: a job that cannot be read at the check right before the push is not pushed: a cancel
+/// request is never skipped for a blip. The check before verify goes on.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_job_that_cannot_be_read_before_the_push_is_not_pushed() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-70");
+    host.fake.refuse_tool("get_job", "internal");
+    host.adapter.script("job-1", [Script::delivers()]);
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("failed")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+
+    assert_eq!(
+        host.fake.failure_of("job-1"),
+        Some(("TOOL_ERROR".to_owned(), "runner error: recheck".to_owned()))
+    );
+    assert_eq!(command_phases(&host), ["prepare", "gate"]);
+    assert_eq!(host.repos.remote_branches(), ["main"]);
+    assert!(host.forge.opened.lock().unwrap().is_empty());
+    host.assert_resolved_once("job-1", "RUN-70");
 }

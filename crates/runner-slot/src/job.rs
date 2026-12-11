@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use savvagent_run_store::{Phase, Run, RunStore, StoreError};
+use savvagent_runner_agent::contract::sanitize;
 use savvagent_runner_mcp::tower::Escalation;
 use savvagent_runner_mcp::{
     ClaimHandle, DispatchError, Dispatcher, FailureKind, LostReason, LostSignal, Resolution,
@@ -193,7 +194,7 @@ async fn answer_recheck(
     watch: &mut ClaimWatch,
     request: RecheckRequest,
 ) {
-    let answer = rechecker.answer(api);
+    let answer = rechecker.answer(api, request.last);
     tokio::pin!(answer);
     let answer = loop {
         tokio::select! {
@@ -205,14 +206,15 @@ async fn answer_recheck(
     let _ = request.reply.send(answer);
 }
 
-/// The `fail_job` error for a claim without a usable context: `err`, with Tower's own reason
-/// (one line, cut short) when the bundle is missing because Tower could not build it.
+/// The `fail_job` error and the note's reason for a claim without a usable context: `err`, and
+/// in the error only, Tower's own reason (one line, invisible characters replaced, cut short)
+/// when the bundle is missing because Tower could not build it.
 fn context_failure(err: &IssueError, context_error: Option<&str>) -> (String, String) {
     match (err, context_error) {
         (IssueError::NoContext, Some(why)) => {
-            let why: String = why
+            let why: String = sanitize(why)
                 .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
+                .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
                 .take(MAX_CONTEXT_ERROR_CHARS)
                 .collect();
             (

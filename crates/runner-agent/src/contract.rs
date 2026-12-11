@@ -286,7 +286,7 @@ fn invisible(c: char) -> bool {
 
 /// Replace control characters other than newline and tab, and invisible formatting characters,
 /// which could hide text from a reader or reshape the surrounding Markdown.
-fn sanitize(text: &str) -> String {
+pub fn sanitize(text: &str) -> String {
     text.chars()
         .map(|c| {
             if (c.is_control() && c != '\n' && c != '\t') || invisible(c) {

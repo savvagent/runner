@@ -27,13 +27,16 @@ pub(crate) enum Recheck {
     Changed(Box<IssueInfo>),
     /// The issue changed and its new context is unusable: the runner's words for why.
     Unusable(String),
-    /// The issue changed and its new context could not be read.
-    Unreadable,
+    /// What the slot had to read could not be read; `source` is the runner's fixed name for
+    /// it (the job fails `runner error: <source>`).
+    Unreadable { source: &'static str },
 }
 
 /// One question from the blocking half.
 #[derive(Debug)]
 pub(crate) struct RecheckRequest {
+    /// The check right before the push: nothing after it can catch a cancel.
+    pub last: bool,
     pub reply: oneshot::Sender<Recheck>,
 }
 
@@ -50,18 +53,24 @@ pub(crate) struct Rechecker {
 }
 
 impl Rechecker {
-    /// The answer to one request. A `get_job` that fails twice answers [`Recheck::Proceed`]: a
-    /// blip at Tower must not fail finished work, and the claim keeper still guards the claim.
-    pub async fn answer(&mut self, api: &TowerApi) -> Recheck {
+    /// The answer to one request. A `get_job` that fails twice answers [`Recheck::Proceed`] at
+    /// the check before verify (the check before the push reads it again), and
+    /// [`Recheck::Unreadable`] at the `last` one: a cancel request is not skipped for a blip.
+    pub async fn answer(&mut self, api: &TowerApi, last: bool) -> Recheck {
         let job = match twice(|| api.get_job(&self.job)).await {
             Ok(job) => job,
             Err(err) => {
                 tracing::warn!(
                     job = %self.job,
                     kind = mcp_kind(&err),
-                    "cannot read the job before delivery; going on"
+                    last,
+                    "cannot read the job before delivery"
                 );
-                return Recheck::Proceed;
+                return if last {
+                    Recheck::Unreadable { source: "recheck" }
+                } else {
+                    Recheck::Proceed
+                };
             }
         };
         if job.cancel_requested_at.is_some() {
@@ -81,7 +90,9 @@ impl Rechecker {
                     kind = mcp_kind(&err),
                     "cannot read the changed issue"
                 );
-                return Recheck::Unreadable;
+                return Recheck::Unreadable {
+                    source: "ticket changed",
+                };
             }
         };
         match parse_issue(Some(&context), Some(&self.key), &self.repo) {

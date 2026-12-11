@@ -71,6 +71,8 @@ struct FakeJob {
     cancel_requested_at: Option<String>,
     /// Ask for a cancel when `get_job` has been called this many times for the job.
     cancel_at_get_job: Option<usize>,
+    /// Change the issue to this context when `get_job` has been called this many times.
+    change_at_get_job: Option<(usize, Value)>,
     get_job_calls: usize,
     /// `ticketStale` and `ticketChangedAt`: the issue changed after the claim.
     ticket_stale: bool,
@@ -148,6 +150,7 @@ impl FakeTower {
             failed_claim: None,
             cancel_requested_at: None,
             cancel_at_get_job: None,
+            change_at_get_job: None,
             get_job_calls: 0,
             ticket_stale: false,
             ticket_changed_at: None,
@@ -178,12 +181,14 @@ impl FakeTower {
     /// The issue of `job` changes after the claim: `get_issue_context` answers `context` from
     /// now on, and `get_job` shows `ticketStale` with a new `ticketChangedAt`.
     pub fn change_ticket(&self, job: &str, context: Value) {
-        self.lock().contexts.insert(job.to_owned(), context);
-        self.with_job(job, |j| {
-            j.ticket_changes += 1;
-            j.ticket_stale = true;
-            j.ticket_changed_at = Some(format!("2026-12-11T12:00:{:02}Z", j.ticket_changes));
-        });
+        let mut inner = self.lock();
+        inner.change_ticket(job, context);
+    }
+
+    /// Changes the issue of `job` to `context` (as [`FakeTower::change_ticket`]) just before
+    /// the `n`th `get_job` of it is answered.
+    pub fn change_ticket_at_get_job(&self, job: &str, n: usize, context: Value) {
+        self.with_job(job, |j| j.change_at_get_job = Some((n, context)));
     }
 
     /// `claim_jobs` answers `job` with no context and `contextError` `error`.
@@ -526,13 +531,20 @@ impl Inner {
             "complete_job" | "fail_job" => self.finish(tool, args),
             "repend_job" => self.repend(args),
             "get_job" => {
-                let id = args["job"].as_str().unwrap_or("");
-                let job = self.job_mut(id)?;
+                let id = args["job"].as_str().unwrap_or("").to_owned();
+                let job = self.job_mut(&id)?;
                 job.get_job_calls += 1;
                 if job.cancel_at_get_job == Some(job.get_job_calls) {
                     job.cancel_requested_at = Some("2026-12-11T12:00:00Z".to_owned());
                 }
-                Ok(json!({ "job": job_json(job) }))
+                let change = match &job.change_at_get_job {
+                    Some((n, context)) if *n == job.get_job_calls => Some(context.clone()),
+                    _ => None,
+                };
+                if let Some(context) = change {
+                    self.change_ticket(&id, context);
+                }
+                Ok(json!({ "job": job_json(self.job_mut(&id)?) }))
             }
             "cancel_job" => self.cancel(args),
             "get_issue_context" => {
@@ -587,6 +599,15 @@ impl Inner {
                 Ok(json!({ "repo": { "slug": slug, "defaultBranch": branch } }))
             }
             _ => Err(refuse("unknown_tool")),
+        }
+    }
+
+    fn change_ticket(&mut self, job: &str, context: Value) {
+        self.contexts.insert(job.to_owned(), context);
+        if let Some(j) = self.jobs.iter_mut().find(|j| j.id == job) {
+            j.ticket_changes += 1;
+            j.ticket_stale = true;
+            j.ticket_changed_at = Some(format!("2026-12-11T12:00:{:02}Z", j.ticket_changes));
         }
     }
 
