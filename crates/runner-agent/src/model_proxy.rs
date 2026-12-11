@@ -81,8 +81,8 @@ pub const ALLOWED_BETAS: &[&str] = &[
 ];
 /// The `anthropic-beta` flag the model API requires with an OAuth token. The proxy adds it
 /// itself when it authenticates with one; an agent that sends it has it dropped like any flag
-/// not in [`ALLOWED_BETAS`]. It may change between Claude Code versions: re-check it with
-/// [`ALLOWED_BETAS`].
+/// not in [`ALLOWED_BETAS`]. It may change between Claude Code versions: re-check it whenever
+/// [`ALLOWED_BETAS`] is re-checked against the pinned Claude Code.
 pub const OAUTH_BETA: &str = "oauth-2025-04-20";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long either side may stay silent once the request is under way. Long enough for a model
@@ -338,24 +338,23 @@ impl ModelProxy {
                 head.push_str("\r\n");
             }
         }
-        if matches!(self.credential, ModelCredential::OAuthToken(_)) {
-            betas.push(OAUTH_BETA);
+        // One decision per credential: the header it travels in, and the flag it needs.
+        let (auth_header, beta) = match &self.credential {
+            ModelCredential::ApiKey(_) => ("x-api-key: ", None),
+            ModelCredential::OAuthToken(_) => ("authorization: Bearer ", Some(OAUTH_BETA)),
+        };
+        if let Some(flag) = beta
+            && !betas.contains(&flag)
+        {
+            betas.push(flag);
         }
         if !betas.is_empty() {
             head.push_str("anthropic-beta: ");
             head.push_str(&betas.join(","));
             head.push_str("\r\n");
         }
-        match &self.credential {
-            ModelCredential::ApiKey(key) => {
-                head.push_str("x-api-key: ");
-                head.push_str(key.expose());
-            }
-            ModelCredential::OAuthToken(token) => {
-                head.push_str("authorization: Bearer ");
-                head.push_str(token.expose());
-            }
-        }
+        head.push_str(auth_header);
+        head.push_str(self.credential.expose());
         head.push_str("\r\n");
         if req.method == "POST" || req.length > 0 {
             head.push_str(&format!("content-length: {}\r\n", req.length));

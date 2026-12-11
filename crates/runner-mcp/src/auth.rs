@@ -1,6 +1,6 @@
 //! The runner's secrets in the desktop keyring (and, for the model credentials and the GitHub
-//! token, the environment). Never argv (repo invariant): `secret-tool` is given only the attributes; a
-//! secret comes back on its stdout, or goes in on its stdin.
+//! token, the environment). Never argv (repo invariant): `secret-tool` is given only the
+//! attributes; a secret comes back on its stdout, or goes in on its stdin.
 //!
 //! Savvagent is reached only through the OAuth session `savvagent-runner login` set up (RUN-36):
 //! its refresh token is the keyring entry `kind oauth-refresh-token`. A personal API token

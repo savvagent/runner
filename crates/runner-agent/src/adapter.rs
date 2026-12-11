@@ -86,9 +86,22 @@ impl std::fmt::Debug for ApiKey {
 pub struct OAuthToken(String);
 
 impl OAuthToken {
-    /// Refuses an empty or whitespace-only token, and one with a control character.
+    /// Refuses an empty or whitespace-only token, one with a control character, and one with
+    /// any character a bearer token can't hold (RFC 6750 `b64token`: letters, digits and
+    /// `-._~+/`, then optional `=` padding), such as a space or a quote from a mangled paste.
     pub fn new(token: impl Into<String>) -> Result<Self, AgentError> {
-        checked("OAuth token", token.into()).map(Self)
+        let token = checked("OAuth token", token.into())?;
+        let body = token.trim_end_matches('=');
+        let ok = !body.is_empty()
+            && body
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b));
+        if !ok {
+            return Err(AgentError::Invalid(
+                "the OAuth token has characters a bearer token can't hold".into(),
+            ));
+        }
+        Ok(Self(token))
     }
 
     /// The token itself, for the runner-side model endpoint to send upstream.

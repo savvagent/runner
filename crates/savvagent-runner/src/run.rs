@@ -770,6 +770,13 @@ mod tests {
         assert!(!redacted(&store, s).contains(s), "{s} not redacted");
         let credential = secrets.model.credential().expect("credential");
         assert!(matches!(credential, ModelCredential::OAuthToken(_)));
+        // The runner's name for each kind is the agent crate's.
+        for model in [
+            ModelSecret::ApiKey(Secret::new("fake-anthropic-key-0002")),
+            ModelSecret::OAuthToken(Secret::new("sk-ant-oat01-fake-token-0004")),
+        ] {
+            assert_eq!(model.what(), model.credential().expect("credential").kind());
+        }
         assert_eq!(credential.expose(), s);
         let short = Secrets {
             model: ModelSecret::OAuthToken(Secret::new("short")),

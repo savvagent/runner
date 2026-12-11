@@ -822,6 +822,16 @@ fn api_keys_are_never_printed_and_never_empty() {
         assert!(ApiKey::new(bad).is_err(), "{bad:?}");
         assert!(OAuthToken::new(bad).is_err(), "{bad:?}");
     }
+    for bad in [
+        "sk-ant oat",
+        "\u{201c}sk-ant-oat01\u{201d}",
+        "abc=def",
+        "==",
+        "tok\u{e9}n",
+    ] {
+        assert!(OAuthToken::new(bad).is_err(), "{bad:?}");
+    }
+    assert!(OAuthToken::new("sk-ant-oat01-Ab_9.~+/xyz==").is_ok());
     let token = OAuthToken::new(OAUTH).expect("token");
     assert_eq!(format!("{token:?}"), "OAuthToken([REDACTED])");
     let credential = ModelCredential::from(token);
