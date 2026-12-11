@@ -15,6 +15,7 @@ use tokio::task::JoinSet;
 
 use crate::gitq::{BlobError, blob_at};
 use crate::job::{JobEnd, JobEnv, RunnerSettings, fail_run, resolve_failed, run_job};
+use crate::joblog::JobLog;
 use crate::kinds::{dispatch_kind, join_kind};
 use crate::notes::PhaseNotes;
 use crate::review::ReviewTask;
@@ -289,7 +290,10 @@ async fn slot_loop(
                         run_job(&env, handle).await
                     }
                 }));
-                match task.join().await {
+                let joined = task.join().await;
+                // The job no longer needs the slot (a review runs without one).
+                env.dispatcher.board().vacate(slot);
+                match joined {
                     Ok(JobEnd::InReview(task)) => {
                         // The receiver is gone only while the runner stops.
                         let _ = reviews.send(*task);
@@ -393,6 +397,7 @@ async fn resume_review(
         repo,
         handle.lost.clone(),
         PhaseNotes::open(&run),
+        JobLog::open(&run),
         workshop.map(|workshop| (workshop, worktree, record.branch)),
     ))
 }

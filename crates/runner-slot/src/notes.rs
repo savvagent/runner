@@ -18,7 +18,7 @@
 
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use savvagent_run_store::Run;
 use savvagent_runner_mcp::TowerApi;
@@ -104,24 +104,30 @@ impl PhaseNotes {
         }
     }
 
-    /// Replaces the cursor file atomically, 0600.
     fn write(&self) -> std::io::Result<()> {
-        let tmp = self.path.with_extension("json.tmp");
-        let mut bytes = serde_json::to_vec(&Cursor {
-            posted: self.posted,
-        })
-        .map_err(std::io::Error::other)?;
-        bytes.push(b'\n');
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, &self.path)
+        write_cursor(
+            &self.path,
+            &Cursor {
+                posted: self.posted,
+            },
+        )
     }
+}
+
+/// Replaces the cursor file `path` with `cursor` as JSON, atomically, 0600.
+pub(crate) fn write_cursor(path: &Path, cursor: &impl Serialize) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let mut bytes = serde_json::to_vec(cursor).map_err(std::io::Error::other)?;
+    bytes.push(b'\n');
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)
 }
 
 /// `runner: <phase>` or `runner: <phase>: <reason>`, not yet cut.

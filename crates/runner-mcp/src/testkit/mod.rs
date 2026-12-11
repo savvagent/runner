@@ -64,6 +64,9 @@ struct FakeJob {
     claim: Option<FakeClaim>,
     failure: Option<(String, String)>,
     result: Option<String>,
+    /// The token of the claim `fail_job` ended, and when: `append_job_log` takes it for 30
+    /// minutes after.
+    failed_claim: Option<(String, Instant)>,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +97,8 @@ struct Inner {
     scopes: Option<Vec<String>>,
     /// `resolve_repo`'s registered repositories: (remote URL, slug, default branch).
     repos: Vec<(String, String, String)>,
+    /// Every `runner_heartbeat` taken: the identity's name and the arguments, token removed.
+    beats: Vec<(String, Value)>,
 }
 
 /// The fake server.
@@ -128,6 +133,7 @@ impl FakeTower {
             claim: None,
             failure: None,
             result: None,
+            failed_claim: None,
         });
     }
 
@@ -184,6 +190,21 @@ impl FakeTower {
     /// Answer `file_issue` with `title` as a duplicate of an open issue.
     pub fn duplicate_title(&self, title: &str) {
         self.lock().duplicate_titles.push(title.to_owned());
+    }
+
+    /// Every `runner_heartbeat` the fake took, in order: the beating identity's name and the
+    /// call's arguments without the agent token.
+    pub fn beats(&self) -> Vec<(String, Value)> {
+        self.lock().beats.clone()
+    }
+
+    /// The `append_job_log` calls for `job` that reached the fake, accepted or not.
+    pub fn job_logs(&self, job: &str) -> Vec<Value> {
+        self.calls_named("append_job_log")
+            .into_iter()
+            .filter(|c| c.args["job"] == job)
+            .map(|c| c.args)
+            .collect()
     }
 
     /// The context bundle `claim_jobs` returns for `job`, instead of the default
@@ -472,6 +493,8 @@ impl Inner {
                 }))
             }
             "await_deploy" | "close_issue" => self.after_merge(tool, args),
+            "runner_heartbeat" => self.runner_heartbeat(args),
+            "append_job_log" => self.append_job_log(args),
             "whoami" => {
                 let scopes = self.scopes.clone().unwrap_or_else(|| {
                     crate::oauth::SCOPES
@@ -690,18 +713,126 @@ impl Inner {
             return Err(refuse("invalid_argument"));
         }
         let job = self.held(args, true)?;
-        job.claim = None;
+        let ended = job.claim.take().map(|claim| (claim.token, Instant::now()));
         if tool == "complete_job" {
             job.status = "completed";
             job.result = args["result"].as_str().map(str::to_owned);
         } else {
             job.status = "failed";
+            job.failed_claim = ended;
             job.failure = Some((
                 kind.unwrap_or("").to_owned(),
                 args["error"].as_str().unwrap_or("").to_owned(),
             ));
         }
         Ok(json!({ "job": job_json(job) }))
+    }
+}
+
+/// Whether `value` is a string of 1 to `max` bytes of `[A-Za-z0-9_.:-]` starting with an ASCII
+/// letter or digit: Tower's phase and detector-hit shape (`lower` further asks for lowercase and
+/// a leading letter, as `runner_heartbeat`'s slot phase does).
+fn valid_label(value: &Value, max: usize, lower: bool) -> bool {
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    let first_ok = text.bytes().next().is_some_and(|b| {
+        if lower {
+            b.is_ascii_lowercase()
+        } else {
+            b.is_ascii_alphanumeric()
+        }
+    });
+    first_ok
+        && text.len() <= max
+        && text.bytes().all(|b| {
+            (if lower {
+                b.is_ascii_lowercase() || b.is_ascii_digit()
+            } else {
+                b.is_ascii_alphanumeric()
+            }) || b"_.:-".contains(&b)
+        })
+}
+
+/// Whether `value` is a string of 1 to 64 bytes of the alphabet `extra` adds to `[A-Za-z0-9]`.
+fn valid_name(value: &Value, extra: &[u8]) -> bool {
+    value.as_str().is_some_and(|text| {
+        (1..=64).contains(&text.len())
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
+    })
+}
+
+impl Inner {
+    /// `runner_heartbeat`, checked like Tower: a current agent token (required), `kind`
+    /// `runner`, host and version in their alphabets, 1 to 64 slots with a valid phase.
+    fn runner_heartbeat(&mut self, args: &Value) -> ToolResult {
+        if args.get("agentToken").and_then(Value::as_str).is_none() {
+            return Err(refuse("invalid_agent_token"));
+        }
+        let name = self.check_agent(args)?.unwrap_or_default();
+        let slots = args["slots"].as_array().cloned().unwrap_or_default();
+        let valid = args["kind"] == "runner"
+            && valid_name(&args["host"], b"._@-")
+            && valid_name(&args["version"], b"._+~-")
+            && args["intervalSeconds"]
+                .as_i64()
+                .is_none_or(|s| (5..=300).contains(&s))
+            && (1..=64).contains(&slots.len())
+            && slots.iter().all(|slot| {
+                valid_label(&slot["phase"], 32, true)
+                    && (slot["job"].is_null() || slot["job"].as_str().is_some())
+            });
+        if !valid {
+            return Err(refuse("invalid_argument"));
+        }
+        let mut beat = args.clone();
+        if let Some(object) = beat.as_object_mut() {
+            object.remove("agentToken");
+        }
+        self.beats.push((name.clone(), beat));
+        Ok(json!({ "runner": { "agentName": name, "slotCount": slots.len() } }))
+    }
+
+    /// `append_job_log`, checked like Tower: the live claim's token, or the token of the claim
+    /// `fail_job` ended within the last 30 minutes; at most 50 entries and 16 tails, each phase
+    /// and hit in Tower's shape, at most 20 hits per entry.
+    fn append_job_log(&mut self, args: &Value) -> ToolResult {
+        let id = args["job"].as_str().unwrap_or("").to_owned();
+        let token = args.get("claimToken").and_then(Value::as_str);
+        let now = Instant::now();
+        let job = self.job_mut(&id)?;
+        let live = job.status == "in-progress"
+            && job
+                .claim
+                .as_ref()
+                .is_some_and(|c| Some(c.token.as_str()) == token);
+        let after_fail = job.failed_claim.as_ref().is_some_and(|(t, at)| {
+            Some(t.as_str()) == token && now.duration_since(*at) <= Duration::from_secs(1800)
+        });
+        if !(live || after_fail) {
+            return Err(refuse("not_claim_holder"));
+        }
+        let entries = args["entries"].as_array().cloned().unwrap_or_default();
+        let tails = args["tails"].as_array().cloned().unwrap_or_default();
+        let valid = entries.len() <= 50
+            && tails.len() <= 16
+            && entries.iter().all(|e| {
+                let hits = e["detectorHits"].as_array().cloned().unwrap_or_default();
+                valid_label(&e["phase"], 64, false)
+                    && hits.len() <= 20
+                    && hits.iter().all(|h| valid_label(h, 64, false))
+                    && e["note"].as_str().is_none_or(|n| n.chars().count() <= 500)
+            })
+            && tails.iter().all(|t| {
+                valid_label(&t["phase"], 64, false)
+                    && t["text"].as_str().is_some_and(|text| text.len() <= 1 << 20)
+            });
+        if !valid {
+            return Err(refuse("invalid_argument"));
+        }
+        Ok(json!({ "log": { "job": id, "entries": entries.len(), "tails": [] } }))
     }
 }
 

@@ -700,7 +700,9 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>, all: bool) -> Res
             config.slots,
             claim_from.join(", ")
         );
-        Runner {
+        // RUN-44: best effort beside the slots; it never touches a claim.
+        let heartbeat = dispatcher.start_heartbeat(env!("CARGO_PKG_VERSION"));
+        let ran = Runner {
             dispatcher,
             repos,
             slots,
@@ -727,8 +729,9 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>, all: bool) -> Res
                 signals.exit_on_next();
             }
         })
-        .await
-        .map_err(ctx("runner"))?;
+        .await;
+        heartbeat.shutdown().await;
+        ran.map_err(ctx("runner"))?;
         match session.ended() {
             Some(reason) => Err(session_ended(&reason)),
             None => Ok(()),

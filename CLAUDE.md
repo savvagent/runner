@@ -25,8 +25,10 @@ Savvagent only over the public MCP endpoint.
 - `crates/runner-mcp/`: `savvagent-runner-mcp`, the runner's side of the Savvagent protocol: the
   OAuth client (`oauth/`: discovery, registration, PKCE, the loopback redirect and the refreshing
   session), the MCP client and HTTP transport, typed Tower and Tracker calls, the dispatcher, the
-  claim keeper (renewals every 10 minutes), the 0600 claims state file and restart recovery. Its
-  `testkit` feature is the fake Tower server and fake authorization server the tests use.
+  claim keeper (renewals every 10 minutes), the runner's heartbeat (`heartbeat.rs`: the
+  `runner@<host>` identity, `runner_heartbeat` every 30 s, the slot board), the 0600 claims state
+  file and restart recovery. Its `testkit` feature is the fake Tower server and fake
+  authorization server the tests use.
 - `crates/runner-agent/`: `savvagent-runner-agent`, the agent boundary: `contract.md` rendering,
   the `AgentAdapter`/`AgentRun`/`AgentEvent` interfaces and the Claude Code print-mode adapter
   (pinned `claude` version range, recorded stream fixtures under `tests/fixtures/`), and
@@ -45,8 +47,10 @@ Savvagent only over the public MCP endpoint.
   PR watcher that hands a merged job on with `await_deploy` or `close_issue`.
 - `crates/runner-slot/`: `savvagent-runner-slot`, the slots (design §6.1, §6.9): each claimed job run
   end to end (prepare, agent under the supervisor, verify, deliver, then a review task that
-  watches the PR), always resolved or handed on, with a phase note on every transition. Its
-  end-to-end tests drive every exit path against the fake Tower with no sandbox host.
+  watches the PR), always resolved or handed on, with a phase note and a job-log entry (`joblog.rs`,
+  `append_job_log`) on every transition, and the failing phase's redacted output tail on a
+  failure. Its end-to-end tests drive every exit path against the fake Tower with no sandbox
+  host.
 - `rust-toolchain.toml`: the pinned toolchain (stable). The workspace uses edition 2024.
 - `.github/workflows/ci.yml`: the CI gates (fmt, clippy, test, deny) on pull requests and pushes
   to `main`.

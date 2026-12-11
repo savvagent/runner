@@ -18,6 +18,7 @@ savvagent-runner-prepare = { path = "../runner-prepare" }
 savvagent-runner-supervisor = { path = "../runner-supervisor" }
 savvagent-runner-verify = { path = "../runner-verify" }
 savvagent-sandbox = { path = "../savvagent-sandbox" }
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

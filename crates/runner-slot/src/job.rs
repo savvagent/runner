@@ -20,6 +20,7 @@ use time::OffsetDateTime;
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::issue::{IssueInfo, parse_issue};
+use crate::joblog::{JobLog, upload_failure_tail};
 use crate::kinds::{dispatch_kind, join_kind, lost_kind, mcp_kind};
 use crate::notes::PhaseNotes;
 use crate::pipeline::{Ended, Pipeline, Progress};
@@ -102,18 +103,26 @@ impl Drop for TripOnDrop {
     }
 }
 
-/// The run record's notes for one job: the cursor and the issue key to post them to.
+/// The run record's notes for one job (the cursor and the issue key to post them to), and its
+/// job log, sent for the claim the dispatcher holds.
 struct Notifier {
     notes: PhaseNotes,
     key: Option<String>,
+    log: JobLog,
+    dispatcher: Arc<Dispatcher>,
 }
 
 impl Notifier {
-    /// Posts the notes up to the first `at_len` entries of the timeline (one progress message).
+    /// Posts the notes and job-log entries up to the first `at_len` entries of the timeline
+    /// (one progress message).
     async fn sync_to(&mut self, api: &TowerApi, run: &Run, at_len: usize, reason: Option<&str>) {
         if let Some(key) = &self.key {
             self.notes.sync_to(api, key, run, at_len, reason).await;
         }
+        let claim = self.dispatcher.claim(run.job());
+        self.log
+            .sync_to(api, claim.as_ref(), run, at_len, reason)
+            .await;
     }
 
     /// Posts every note not posted yet, with `reason` on the last. For when the pipeline has
@@ -232,6 +241,8 @@ pub async fn run_job(env: &JobEnv, handle: ClaimHandle) -> JobEnd {
     let mut notifier = Notifier {
         notes: PhaseNotes::open(&run),
         key: (handle.ticket_ref.is_some() || parsed.is_ok()).then(|| key.clone()),
+        log: JobLog::open(&run),
+        dispatcher: Arc::clone(&env.dispatcher),
     };
     notifier.sync(&api, &run, None).await;
 
@@ -347,12 +358,13 @@ async fn finish(
                 repo.clone(),
                 handle.lost.clone(),
                 notifier.notes,
+                notifier.log,
                 Some((Arc::clone(&env.tools.workshop), worktree, branch)),
             )))
         }
         Ended::Failed { kind, error } => {
             notifier.sync(&api, run, None).await;
-            resolve_failed(dispatcher, job, Some(run), kind, &error).await;
+            fail_with_tail(dispatcher, &api, job, run, kind, &error).await;
             JobEnd::Resolved
         }
         Ended::Escalated {
@@ -366,14 +378,15 @@ async fn finish(
                 None => true,
             };
             if delivered {
-                resolve_failed(dispatcher, job, Some(run), kind, &error).await;
+                fail_with_tail(dispatcher, &api, job, run, kind, &error).await;
             } else {
                 // `BLOCKED_ON_HUMAN` promises a person that a request to decide is waiting. It
                 // is not, so the job fails as the runner's own error instead.
-                resolve_failed(
+                fail_with_tail(
                     dispatcher,
+                    &api,
                     job,
-                    Some(run),
+                    run,
                     FailureKind::ToolError,
                     ESCALATION_NOT_DELIVERED,
                 )
@@ -402,6 +415,27 @@ async fn finish(
             }
             JobEnd::Lost
         }
+    }
+}
+
+/// Fails `job` like [`resolve_failed`]; once Tower took that, uploads the failing phase's output
+/// tail with the claim it was failed with (Tower takes it for 30 minutes after `fail_job`). The
+/// upload runs as a task of its own, so it holds up neither the job's resolution nor the slot;
+/// a runner that stops meanwhile drops it.
+async fn fail_with_tail(
+    dispatcher: &Dispatcher,
+    api: &Arc<TowerApi>,
+    job: &str,
+    run: &Run,
+    kind: FailureKind,
+    error: &str,
+) {
+    // Taken first: resolving releases the claim.
+    let claim = dispatcher.claim(job);
+    let failed = resolve_failed(dispatcher, job, Some(run), kind, error).await;
+    if let (true, Some(claim)) = (failed, claim) {
+        let (api, run) = (Arc::clone(api), run.clone());
+        tokio::spawn(async move { upload_failure_tail(&api, &claim, &run).await });
     }
 }
 
@@ -503,14 +537,15 @@ async fn escalate(api: &TowerApi, job: &str, escalation: &Escalation) -> bool {
 /// Fails `job` with Tower. A refusal that is not a claim refusal is tried once more; after that
 /// the claim is let go locally. A claim refusal means the claim is not ours: `get_job` says
 /// whether an earlier attempt of this call got through. A job is never re-pended or retried
-/// here.
+/// here. True when this runner's `fail_job` was taken (by this call or, after a lost answer, an
+/// earlier attempt of it).
 pub(crate) async fn resolve_failed(
     dispatcher: &Dispatcher,
     job: &str,
     run: Option<&Run>,
     kind: FailureKind,
     error: &str,
-) {
+) -> bool {
     let error = bounded(run, error);
     for attempt in 1..=2 {
         let resolution = Resolution::Fail {
@@ -518,14 +553,13 @@ pub(crate) async fn resolve_failed(
             error: error.clone(),
         };
         match dispatcher.resolve(job, resolution).await {
-            Ok(()) => return,
+            Ok(()) => return true,
             Err(DispatchError::Mcp(err)) if err.is_claim_refusal() => {
-                check_resolved(dispatcher, job).await;
-                return;
+                return check_resolved(dispatcher, job).await;
             }
             Err(DispatchError::NotHeld(_)) => {
                 tracing::warn!(job, "no claim is held for the job any more");
-                return;
+                return false;
             }
             Err(err) => tracing::warn!(
                 job,
@@ -537,6 +571,7 @@ pub(crate) async fn resolve_failed(
     }
     dispatcher.keeper().release(job);
     tracing::error!(job, "the job could not be failed; its claim was let go");
+    false
 }
 
 /// The `fail_job` error of a job the model API refused that could not be re-pended.
@@ -584,8 +619,9 @@ async fn resolve_repended(dispatcher: &Dispatcher, job: &str, run: &Run) {
     .await;
 }
 
-/// After a claim refusal: was the job already finished by an earlier attempt?
-async fn check_resolved(dispatcher: &Dispatcher, job: &str) {
+/// After a claim refusal: was the job already finished by an earlier attempt? True when it is
+/// failed.
+async fn check_resolved(dispatcher: &Dispatcher, job: &str) -> bool {
     match dispatcher.api().get_job(job).await {
         Ok(found)
             if matches!(
@@ -594,15 +630,20 @@ async fn check_resolved(dispatcher: &Dispatcher, job: &str) {
             ) =>
         {
             tracing::info!(job, status = ?found.status, "the job is already resolved");
+            found.status.as_deref() == Some("failed")
         }
         Ok(found) => {
             tracing::warn!(job, status = ?found.status, "the claim is lost and the job is not resolved");
+            false
         }
-        Err(err) => tracing::warn!(
-            job,
-            kind = mcp_kind(&err),
-            "cannot read the job after a refusal"
-        ),
+        Err(err) => {
+            tracing::warn!(
+                job,
+                kind = mcp_kind(&err),
+                "cannot read the job after a refusal"
+            );
+            false
+        }
     }
 }
 
@@ -716,9 +757,12 @@ mod tests {
         let run = store
             .create_run("job-1", "RUN-1", datetime!(2026-12-10 12:00 UTC))
             .unwrap();
+        let dispatcher = Arc::new(dispatcher);
         let mut notifier = Notifier {
             notes: PhaseNotes::open(&run),
             key: Some("RUN-1".to_owned()),
+            log: JobLog::open(&run),
+            dispatcher: Arc::clone(&dispatcher),
         };
         let flag = StopFlag::new();
         let mut watch = ClaimWatch {
@@ -756,6 +800,7 @@ mod tests {
         }
         assert!(watch.reason.is_some());
         assert_eq!(fake.calls_named("add_issue_note").len(), 1);
-        dispatcher.shutdown().await;
+        drop(notifier);
+        Arc::try_unwrap(dispatcher).unwrap().shutdown().await;
     }
 }

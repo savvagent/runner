@@ -19,6 +19,7 @@ use savvagent_runner_mcp::{Dispatcher, FailureKind, LostReason, LostSignal};
 use time::OffsetDateTime;
 
 use crate::job::{fail_run, resolve_failed};
+use crate::joblog::JobLog;
 use crate::kinds::join_kind;
 use crate::notes::PhaseNotes;
 use crate::seams::{RepoTools, Workshop};
@@ -63,6 +64,7 @@ pub struct ReviewTask {
     repo: RepoTools,
     lost: LostSignal,
     notes: PhaseNotes,
+    log: JobLog,
     leftover: Option<Leftover>,
 }
 
@@ -76,6 +78,7 @@ impl ReviewTask {
         repo: RepoTools,
         lost: LostSignal,
         notes: PhaseNotes,
+        log: JobLog,
         leftover: Option<(Arc<dyn Workshop>, std::path::PathBuf, String)>,
     ) -> Self {
         Self {
@@ -86,6 +89,7 @@ impl ReviewTask {
             repo,
             lost,
             notes,
+            log,
             leftover: leftover.map(|(workshop, worktree, branch)| Leftover {
                 workshop,
                 worktree,
@@ -133,9 +137,7 @@ impl ReviewTask {
                         gave_up = true;
                         break None;
                     }
-                    self.notes
-                        .sync(dispatcher.api(), &self.key, &self.run, None)
-                        .await;
+                    self.sync(dispatcher, None).await;
                     tokio::time::sleep(RETRY_WAIT).await;
                 }
             }
@@ -144,9 +146,7 @@ impl ReviewTask {
         if gave_up {
             tracing::error!(job = %self.job, "the review gave up; failing the job");
             fail_run(&self.run);
-            self.notes
-                .sync(dispatcher.api(), &self.key, &self.run, Some(GAVE_UP_REASON))
-                .await;
+            self.sync(dispatcher, Some(GAVE_UP_REASON)).await;
             resolve_failed(
                 dispatcher,
                 &self.job,
@@ -165,11 +165,21 @@ impl ReviewTask {
             Some(WatchEnd::MergedUngated { .. }) => Some(UNGATED_REASON),
         };
         if !stopping {
-            self.notes
-                .sync(dispatcher.api(), &self.key, &self.run, reason)
-                .await;
+            self.sync(dispatcher, reason).await;
         }
         self.discard().await;
+    }
+
+    /// Posts the phase notes, and the job-log entries while the claim is still held (after a
+    /// merged PR is handed on, or the job failed by the watch, it is not: those are not sent).
+    async fn sync(&mut self, dispatcher: &Dispatcher, reason: Option<&str>) {
+        self.notes
+            .sync(dispatcher.api(), &self.key, &self.run, reason)
+            .await;
+        let claim = dispatcher.claim(&self.job);
+        self.log
+            .sync(dispatcher.api(), claim.as_ref(), &self.run, reason)
+            .await;
     }
 
     async fn discard(self) {

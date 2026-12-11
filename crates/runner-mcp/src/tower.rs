@@ -185,6 +185,47 @@ pub struct Check {
     pub text: String,
 }
 
+/// One slot of a `runner_heartbeat`: the job it holds (`None` when idle) and its phase.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BeatSlot {
+    pub job: Option<String>,
+    pub phase: String,
+}
+
+/// A `runner_heartbeat` beat, without the agent token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Beat {
+    pub host: String,
+    pub version: String,
+    /// Seconds between beats: Tower calls the runner stale after two missed ones.
+    pub interval_secs: u32,
+    pub slots: Vec<BeatSlot>,
+}
+
+/// One `append_job_log` timeline entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobLogEntry {
+    pub phase: String,
+    /// RFC 3339.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub detector_hits: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    /// Read only by owners and admins; the runner's own text, redacted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Output appended to one phase's tail by `append_job_log`: already redacted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JobLogTail {
+    pub phase: String,
+    pub text: String,
+}
+
 /// What `await_deploy` did with the issue's job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AwaitDeploy {
@@ -453,6 +494,34 @@ impl TowerApi {
         .await
     }
 
+    /// `runner_heartbeat` (RUN-44): the runner identity whose token is given beats with its
+    /// host, version and slots. The answer is not read beyond success.
+    pub async fn runner_heartbeat(
+        &self,
+        agent_token: &Secret,
+        beat: &Beat,
+    ) -> Result<(), McpError> {
+        self.client
+            .call_tool("runner_heartbeat", heartbeat_args(agent_token, beat))
+            .await
+            .map(drop)
+    }
+
+    /// `append_job_log` (RUN-44) for the claim given: timeline entries and phase tails. Tower
+    /// takes it while the claim is live and for 30 minutes after this session's own
+    /// `fail_job`. The answer is not read beyond success.
+    pub async fn append_job_log(
+        &self,
+        claim: &ClaimRef,
+        entries: &[JobLogEntry],
+        tails: &[JobLogTail],
+    ) -> Result<(), McpError> {
+        self.client
+            .call_tool("append_job_log", job_log_args(claim, entries, tails))
+            .await
+            .map(drop)
+    }
+
     /// `whoami`: the scopes the session's token carries (`init` checks them, RUN-34).
     pub async fn whoami(&self) -> Result<TokenInfo, McpError> {
         let out: WhoamiOut = self.call("whoami", json!({})).await?;
@@ -511,6 +580,31 @@ pub struct ResolvedRepo {
 #[derive(Deserialize)]
 struct ResolveRepoOut {
     repo: ResolvedRepo,
+}
+
+/// `runner_heartbeat`'s arguments: exactly the tool's (it refuses unknown ones).
+fn heartbeat_args(agent_token: &Secret, beat: &Beat) -> Value {
+    json!({
+        "agentToken": agent_token.expose(),
+        "kind": "runner",
+        "host": beat.host,
+        "version": beat.version,
+        "intervalSeconds": beat.interval_secs,
+        "slots": beat.slots,
+    })
+}
+
+/// `append_job_log`'s arguments: exactly the tool's (it refuses unknown ones, so no
+/// `expectedAttempts`); an empty list is left out.
+fn job_log_args(claim: &ClaimRef, entries: &[JobLogEntry], tails: &[JobLogTail]) -> Value {
+    let mut args = json!({ "job": claim.job, "claimToken": claim.claim_token.expose() });
+    if !entries.is_empty() {
+        args["entries"] = json!(entries);
+    }
+    if !tails.is_empty() {
+        args["tails"] = json!(tails);
+    }
+    args
 }
 
 fn claim_args(claim: &ClaimRef) -> Value {
@@ -577,6 +671,71 @@ mod tests {
         assert_eq!(
             claim_args(&claim),
             json!({"job": "job-1", "expectedAttempts": 2, "claimToken": "sav_clm_abcdefghijklmnop"})
+        );
+    }
+
+    #[test]
+    fn telemetry_args_match_the_live_schemas() {
+        use super::{Beat, BeatSlot, JobLogEntry, JobLogTail, heartbeat_args, job_log_args};
+        let beat = Beat {
+            host: "spad".into(),
+            version: "0.1.0".into(),
+            interval_secs: 30,
+            slots: vec![
+                BeatSlot {
+                    job: Some("job-1".into()),
+                    phase: "retrying:2".into(),
+                },
+                BeatSlot {
+                    job: None,
+                    phase: "idle".into(),
+                },
+            ],
+        };
+        assert_eq!(
+            heartbeat_args(&Secret::new("sav_agt_abcdefghijklmnop"), &beat),
+            json!({
+                "agentToken": "sav_agt_abcdefghijklmnop", "kind": "runner", "host": "spad",
+                "version": "0.1.0", "intervalSeconds": 30,
+                "slots": [{"job": "job-1", "phase": "retrying:2"}, {"job": null, "phase": "idle"}],
+            })
+        );
+        let claim = ClaimRef {
+            job: "job-1".into(),
+            attempts: 2,
+            claim_token: Secret::new("sav_clm_abcdefghijklmnop"),
+        };
+        let entries = [
+            JobLogEntry {
+                phase: "working".into(),
+                at: Some("2026-12-11T12:00:00Z".into()),
+                detector_hits: vec![],
+                outcome: Some("started".into()),
+                note: None,
+            },
+            JobLogEntry {
+                phase: "failed".into(),
+                at: None,
+                detector_hits: vec!["stall".into()],
+                outcome: Some("failed".into()),
+                note: Some("runner: failed: gate red".into()),
+            },
+        ];
+        let tails = [JobLogTail {
+            phase: "verifying".into(),
+            text: "out".into(),
+        }];
+        assert_eq!(
+            job_log_args(&claim, &entries, &tails),
+            json!({
+                "job": "job-1", "claimToken": "sav_clm_abcdefghijklmnop",
+                "entries": [
+                    {"phase": "working", "at": "2026-12-11T12:00:00Z", "outcome": "started"},
+                    {"phase": "failed", "detectorHits": ["stall"], "outcome": "failed",
+                     "note": "runner: failed: gate red"},
+                ],
+                "tails": [{"phase": "verifying", "text": "out"}],
+            })
         );
     }
 

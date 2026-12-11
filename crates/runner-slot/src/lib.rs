@@ -19,10 +19,15 @@
 //!    and baseline, then attempts of the agent under the supervisor, verify and triage after
 //!    each, and deliver (push, PR, `gate.full`). It writes the run's phases and never calls
 //!    Tower.
-//! 3. Meanwhile the async half posts a phase note for every phase change ([`notes`]) and watches
-//!    the claim: when the keeper reports it lost, the supervisor's stop flag trips and the agent
-//!    gets SIGTERM, then SIGKILL after the drain timeout (10 s).
-//! 4. The job's end decides what Tower is told.
+//! 3. Meanwhile the async half posts a phase note for every phase change ([`notes`]), sends the
+//!    same change to Tower's job log ([`joblog`], RUN-44), and watches the claim: when the keeper
+//!    reports it lost, the supervisor's stop flag trips and the agent gets SIGTERM, then SIGKILL
+//!    after the drain timeout (10 s).
+//! 4. The job's end decides what Tower is told. A job failed or escalated then uploads its failing
+//!    phase's redacted output tail ([`joblog::upload_failure_tail`]), best effort.
+//!
+//! While a job holds its slot, the dispatcher's slot board names it, and the runner's heartbeat
+//! (`Dispatcher::start_heartbeat`, started by the binary) reports it with its phase.
 //!
 //! # The resolution rule
 //!
@@ -55,6 +60,7 @@
 mod gitq;
 pub mod issue;
 mod job;
+pub mod joblog;
 mod kinds;
 pub mod notes;
 mod pipeline;

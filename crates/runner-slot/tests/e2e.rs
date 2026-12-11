@@ -232,6 +232,12 @@ async fn gate_failed() {
     pump!(host, ["job-1"], MINUTE, {
         host.fake.job_status("job-1") == Some("failed")
             && !host.workshop.discarded.lock().unwrap().is_empty()
+            // The tail goes up after `fail_job`.
+            && host
+                .fake
+                .job_logs("job-1")
+                .iter()
+                .any(|args| args["tails"].as_array().is_some_and(|t| !t.is_empty()))
     });
     running.stop().await;
 
@@ -253,6 +259,53 @@ async fn gate_failed() {
             "runner: delivering",
             "runner: failed: delivery failed",
         ],
+    );
+
+    // RUN-44: the timeline went to Tower's job log, and the failing phase's output after
+    // `fail_job`.
+    let logs = host.fake.job_logs("job-1");
+    let phases: Vec<String> = logs
+        .iter()
+        .flat_map(|args| args["entries"].as_array().cloned().unwrap_or_default())
+        .map(|entry| entry["phase"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            "claimed",
+            "preparing",
+            "working",
+            "verifying",
+            "delivering",
+            "failed"
+        ]
+    );
+    let tails: Vec<&serde_json::Value> = logs
+        .iter()
+        .filter(|args| args["tails"].as_array().is_some_and(|t| !t.is_empty()))
+        .collect();
+    assert_eq!(tails.len(), 1, "{logs:?}");
+    assert_eq!(tails[0]["tails"][0]["phase"], "delivering");
+    assert!(
+        tails[0]["tails"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("==> gate-full.log <=="),
+        "{tails:?}"
+    );
+    let calls = host.fake.calls();
+    let failed_at = calls.iter().position(|c| c.tool == "fail_job").unwrap();
+    let tail_at = calls
+        .iter()
+        .rposition(|c| c.tool == "append_job_log")
+        .unwrap();
+    assert!(tail_at > failed_at, "the tail never holds up fail_job");
+    // Claims carry `<runner name>/<slot>`, the name the runner's heartbeat beats as.
+    assert!(
+        host.fake
+            .calls_named("claim_jobs")
+            .iter()
+            .all(|c| c.args["agent"] == "runner@host-a/1")
     );
 }
 
@@ -488,7 +541,7 @@ async fn slots_run_concurrently_and_a_lost_claim_stops_only_its_own() {
     let agents: BTreeSet<&String> = claims.iter().map(|(_, agent)| agent).collect();
     assert_eq!(agents.len(), 2, "{claims:?}");
     assert!(
-        agents.iter().all(|a| a.starts_with("runner@host-a.")),
+        agents.iter().all(|a| a.starts_with("runner@host-a/")),
         "{agents:?}"
     );
     assert_eq!(claims.len(), 2, "each job was claimed once: {claims:?}");
