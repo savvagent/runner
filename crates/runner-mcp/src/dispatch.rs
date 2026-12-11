@@ -83,6 +83,11 @@ pub struct ClaimHandle {
     /// The issue's context bundle from `claim_jobs` (untrusted text inside); `None` for a claim
     /// recovered after a restart.
     pub context: Option<Value>,
+    /// Why Tower could not build `context`, when it said (Tower's words, untrusted).
+    pub context_error: Option<String>,
+    /// The issue's `ticketChangedAt` when it was claimed: the context already reflects that
+    /// change, so only a later one is read again (RUN-24).
+    pub ticket_changed_at: Option<String>,
     /// Fires when the claim is lost: stop the slot at once.
     pub lost: LostSignal,
 }
@@ -100,6 +105,10 @@ pub enum Resolution {
     /// `repend_job`: hand the job back to the queue unharmed, for a failure that was the host's,
     /// not the job's (RUN-43).
     Repend,
+    /// `cancel_job`, after a cancel was requested (RUN-24). `note` is the runner's own text.
+    Cancel {
+        note: String,
+    },
 }
 
 /// The identity name for `slot`: `<prefix>@<host>.<slot>`. Tower allows 1 to 64 of
@@ -376,8 +385,8 @@ impl Dispatcher {
         let Some(ClaimedJob {
             job,
             context,
+            context_error,
             claim_token,
-            ..
         }) = claimed.into_iter().next()
         else {
             return Ok(Attempt::Next);
@@ -463,11 +472,13 @@ impl Dispatcher {
             slot: identity.slot,
             attempts: job.attempts,
             context,
+            context_error,
+            ticket_changed_at: job.ticket_changed_at,
             lost,
         }))
     }
 
-    /// Completes, fails or re-pends `job`'s claim, retrying while the endpoint is unreachable.
+    /// Completes, fails, re-pends or cancels `job`'s claim, retrying while the endpoint is unreachable.
     /// Each attempt holds the claim's gate, so it never races a renewal; between attempts the gate
     /// is free and the keeper keeps renewing. On success the claim is released and its record removed.
     /// A claim refusal does the same and returns the error. Any other refusal (bad arguments, a
@@ -497,6 +508,7 @@ impl Dispatcher {
                     self.api.fail_job(&claim, *kind, error).await.map(drop)
                 }
                 Resolution::Repend => self.api.repend_job(&claim).await,
+                Resolution::Cancel { note } => self.api.cancel_job(&claim, note).await,
             };
             if result.is_ok() {
                 // Released under the gate, so no renewal follows the final call.

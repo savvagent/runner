@@ -67,6 +67,20 @@ struct FakeJob {
     /// The token of the claim `fail_job` ended, and when: `append_job_log` takes it for 30
     /// minutes after.
     failed_claim: Option<(String, Instant)>,
+    /// `cancelRequestedAt`, once someone asked for a cancel.
+    cancel_requested_at: Option<String>,
+    /// Ask for a cancel when `get_job` has been called this many times for the job.
+    cancel_at_get_job: Option<usize>,
+    /// Change the issue to this context when `get_job` has been called this many times.
+    change_at_get_job: Option<(usize, Value)>,
+    get_job_calls: usize,
+    /// `ticketStale` and `ticketChangedAt`: the issue changed after the claim.
+    ticket_stale: bool,
+    ticket_changed_at: Option<String>,
+    /// How many times the issue changed.
+    ticket_changes: u32,
+    /// `claim_jobs` answers no context and this `contextError`.
+    context_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -134,7 +148,52 @@ impl FakeTower {
             failure: None,
             result: None,
             failed_claim: None,
+            cancel_requested_at: None,
+            cancel_at_get_job: None,
+            change_at_get_job: None,
+            get_job_calls: 0,
+            ticket_stale: false,
+            ticket_changed_at: None,
+            ticket_changes: 0,
+            context_error: None,
         });
+    }
+
+    fn with_job(&self, job: &str, f: impl FnOnce(&mut FakeJob)) {
+        let mut inner = self.lock();
+        let found = inner.jobs.iter_mut().find(|j| j.id == job);
+        f(found.expect("the fake has this job"));
+    }
+
+    /// Someone asks for `job` to be cancelled (`request_cancel`): `get_job` shows
+    /// `cancelRequestedAt` and `cancel_job` is taken from its claim holder.
+    pub fn request_cancel(&self, job: &str) {
+        self.with_job(job, |j| {
+            j.cancel_requested_at = Some("2026-12-11T12:00:00Z".to_owned());
+        });
+    }
+
+    /// Asks for `job` to be cancelled just before the `n`th `get_job` of it is answered.
+    pub fn request_cancel_at_get_job(&self, job: &str, n: usize) {
+        self.with_job(job, |j| j.cancel_at_get_job = Some(n));
+    }
+
+    /// The issue of `job` changes after the claim: `get_issue_context` answers `context` from
+    /// now on, and `get_job` shows `ticketStale` with a new `ticketChangedAt`.
+    pub fn change_ticket(&self, job: &str, context: Value) {
+        let mut inner = self.lock();
+        inner.change_ticket(job, context);
+    }
+
+    /// Changes the issue of `job` to `context` (as [`FakeTower::change_ticket`]) just before
+    /// the `n`th `get_job` of it is answered.
+    pub fn change_ticket_at_get_job(&self, job: &str, n: usize, context: Value) {
+        self.with_job(job, |j| j.change_at_get_job = Some((n, context)));
+    }
+
+    /// `claim_jobs` answers `job` with no context and `contextError` `error`.
+    pub fn set_context_error(&self, job: &str, error: &str) {
+        self.with_job(job, |j| j.context_error = Some(error.to_owned()));
     }
 
     /// While false, every message fails as unreachable (and is logged with `reached: false`).
@@ -257,7 +316,7 @@ impl FakeTower {
             .and_then(|j| j.claim.clone())
     }
 
-    /// `pending`, `in-progress`, `awaiting-deploy`, `completed` or `failed`.
+    /// `pending`, `in-progress`, `awaiting-deploy`, `completed`, `failed` or `cancelled`.
     pub fn job_status(&self, job: &str) -> Option<&'static str> {
         self.lock()
             .jobs
@@ -472,9 +531,35 @@ impl Inner {
             "complete_job" | "fail_job" => self.finish(tool, args),
             "repend_job" => self.repend(args),
             "get_job" => {
-                let id = args["job"].as_str().unwrap_or("");
-                let job = self.job_mut(id)?;
-                Ok(json!({ "job": job_json(job) }))
+                let id = args["job"].as_str().unwrap_or("").to_owned();
+                let job = self.job_mut(&id)?;
+                job.get_job_calls += 1;
+                if job.cancel_at_get_job == Some(job.get_job_calls) {
+                    job.cancel_requested_at = Some("2026-12-11T12:00:00Z".to_owned());
+                }
+                let change = match &job.change_at_get_job {
+                    Some((n, context)) if *n == job.get_job_calls => Some(context.clone()),
+                    _ => None,
+                };
+                if let Some(context) = change {
+                    self.change_ticket(&id, context);
+                }
+                Ok(json!({ "job": job_json(self.job_mut(&id)?) }))
+            }
+            "cancel_job" => self.cancel(args),
+            "get_issue_context" => {
+                let key = args["key"].as_str().unwrap_or("");
+                let id = self
+                    .jobs
+                    .iter()
+                    .find(|j| j.ticket == key)
+                    .map(|j| j.id.clone())
+                    .ok_or_else(|| refuse("issue_not_found"))?;
+                Ok(self
+                    .contexts
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| json!({"issue": {"key": key}})))
             }
             "record_evidence" | "escalate_issue" | "add_issue_note" => Ok(json!({ "ok": true })),
             "file_issue" => {
@@ -514,6 +599,15 @@ impl Inner {
                 Ok(json!({ "repo": { "slug": slug, "defaultBranch": branch } }))
             }
             _ => Err(refuse("unknown_tool")),
+        }
+    }
+
+    fn change_ticket(&mut self, job: &str, context: Value) {
+        self.contexts.insert(job.to_owned(), context);
+        if let Some(j) = self.jobs.iter_mut().find(|j| j.id == job) {
+            j.ticket_changes += 1;
+            j.ticket_stale = true;
+            j.ticket_changed_at = Some(format!("2026-12-11T12:00:{:02}Z", j.ticket_changes));
         }
     }
 
@@ -589,7 +683,12 @@ impl Inner {
                 agent: agent.clone(),
             });
             let mut value = job_json(job);
-            value["context"] = context.unwrap_or_else(|| json!({"issue": {"key": job.ticket}}));
+            if let Some(error) = &job.context_error {
+                value["context"] = Value::Null;
+                value["contextError"] = json!(error);
+            } else {
+                value["context"] = context.unwrap_or_else(|| json!({"issue": {"key": job.ticket}}));
+            }
             if !omit {
                 value["claimToken"] = json!(token);
             }
@@ -690,6 +789,21 @@ impl Inner {
         job.status = "completed";
         job.claim = None;
         Ok(json!({"issue": {"key": key, "status": "closed"}}))
+    }
+
+    /// `cancel_job` by the holder of a live claim, like Tower: refused `invalid_state` unless a
+    /// cancel was requested. `refuse_finishes` refuses it too.
+    fn cancel(&mut self, args: &Value) -> ToolResult {
+        if let Some(code) = self.refuse_finishes.get(args["job"].as_str().unwrap_or("")) {
+            return Err(refuse(code));
+        }
+        let job = self.held(args, false)?;
+        if job.cancel_requested_at.is_none() {
+            return Err(refuse("invalid_state"));
+        }
+        job.claim = None;
+        job.status = "cancelled";
+        Ok(json!({ "job": job_json(job) }))
     }
 
     /// `repend_job` by the holder of a live claim: the job is pending again, its attempts kept.
@@ -843,7 +957,9 @@ fn job_json(job: &FakeJob) -> Value {
         "status": job.status,
         "ticketRef": job.ticket,
         "title": job.ticket,
-        "ticketStale": false,
+        "ticketStale": job.ticket_stale,
+        "ticketChangedAt": job.ticket_changed_at,
+        "cancelRequestedAt": job.cancel_requested_at,
     })
 }
 
