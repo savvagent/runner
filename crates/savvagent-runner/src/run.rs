@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use savvagent_run_store::RunStore;
 use savvagent_runner_agent::claude::{ClaudeCodeAdapter, ClaudeConfig};
-use savvagent_runner_agent::{AgentAdapter as _, ApiKey};
+use savvagent_runner_agent::{AgentAdapter as _, ApiKey, ModelCredential, OAuthToken};
 use savvagent_runner_deliver::{GhCli, GhSettings, GitPusher};
 use savvagent_runner_mcp::McpClient;
 use savvagent_runner_mcp::auth::{self, KeyringRefreshStore};
@@ -70,11 +70,71 @@ pub(crate) fn ctx<E: Display>(what: impl Display) -> impl FnOnce(E) -> RunError 
     move |err| RunError(format!("{what}: {err}"))
 }
 
-/// The model API key and the GitHub token, read first. The Savvagent refresh token is read later
-/// ([`refresh_token`]), once the configuration says which endpoint it is for.
+/// The model credential and the GitHub token, read first. The Savvagent refresh token is read
+/// later ([`refresh_token`]), once the configuration says which endpoint it is for.
 pub struct Secrets {
-    pub anthropic: Secret,
+    pub model: ModelSecret,
     pub github: Secret,
+}
+
+/// What the model endpoint authenticates with (RUN-35): an Anthropic API key, or, when there is
+/// none, a Claude subscription's OAuth token from `claude setup-token`.
+pub enum ModelSecret {
+    ApiKey(Secret),
+    OAuthToken(Secret),
+}
+
+impl ModelSecret {
+    /// What it is, for messages: never the value.
+    pub fn what(&self) -> &'static str {
+        match self {
+            Self::ApiKey(_) => "Anthropic API key",
+            Self::OAuthToken(_) => "Claude subscription OAuth token",
+        }
+    }
+
+    fn secret(&self) -> &Secret {
+        match self {
+            Self::ApiKey(secret) | Self::OAuthToken(secret) => secret,
+        }
+    }
+
+    /// The credential the agents' model endpoints send upstream.
+    pub fn credential(&self) -> Result<ModelCredential, RunError> {
+        let expose = self.secret().expose();
+        match self {
+            Self::ApiKey(_) => ApiKey::new(expose).map(ModelCredential::from),
+            Self::OAuthToken(_) => OAuthToken::new(expose).map(ModelCredential::from),
+        }
+        .map_err(ctx(self.what()))
+    }
+}
+
+/// The model credential: the API key when there is one (it carries a spend cap, a subscription
+/// does not), else the OAuth token, which is not looked up at all when a key is found. Neither
+/// is an error that names both ways to set one.
+pub fn choose_model_secret(
+    api_key: impl FnOnce() -> Result<Option<Secret>, auth::AuthError>,
+    oauth_token: impl FnOnce() -> Result<Option<Secret>, auth::AuthError>,
+) -> Result<ModelSecret, RunError> {
+    let failed = |e: auth::AuthError| RunError(e.to_string());
+    if let Some(key) = api_key().map_err(failed)? {
+        return Ok(ModelSecret::ApiKey(key));
+    }
+    if let Some(token) = oauth_token().map_err(failed)? {
+        return Ok(ModelSecret::OAuthToken(token));
+    }
+    Err(RunError(format!(
+        "no model credential: set {key_env} to an Anthropic API key (or store one with \
+         `secret-tool store --label=savvagent-runner service savvagent-runner kind {key_kind}`), \
+         or, to use a Claude subscription, set {oauth_env} to a token from `claude setup-token` \
+         (or store it with `secret-tool store --label=savvagent-runner service savvagent-runner \
+         kind {oauth_kind}`)",
+        key_env = auth::ANTHROPIC_KEY_ENV,
+        key_kind = auth::ANTHROPIC_KEY_KIND,
+        oauth_env = auth::CLAUDE_OAUTH_TOKEN_ENV,
+        oauth_kind = auth::CLAUDE_OAUTH_TOKEN_KIND,
+    )))
 }
 
 /// Refuses a personal Savvagent token still set at `found` (RUN-36): Tracker refuses them, and
@@ -119,7 +179,7 @@ impl Secrets {
     pub fn read() -> Result<Self, RunError> {
         refuse_legacy_token(auth::legacy_token().map_err(|e| RunError(e.to_string()))?)?;
         Ok(Self {
-            anthropic: auth::anthropic_api_key().map_err(|e| RunError(e.to_string()))?,
+            model: choose_model_secret(auth::anthropic_api_key, auth::claude_oauth_token)?,
             github: auth::github_token().map_err(|e| RunError(e.to_string()))?,
         })
     }
@@ -128,7 +188,7 @@ impl Secrets {
     /// refused: it could not be kept out of a run record.
     pub fn register(&self, store: &RunStore) -> Result<(), RunError> {
         for (what, secret) in [
-            ("Anthropic API key", &self.anthropic),
+            (self.model.what(), self.model.secret()),
             ("GitHub token", &self.github),
         ] {
             if !store.register_secret(secret.expose()) {
@@ -341,14 +401,14 @@ pub fn build_slot(
     layout: &Layout,
     ids: &SubordinateIds,
     n: u32,
-    key: &ApiKey,
+    credential: &ModelCredential,
 ) -> Result<SlotTools, RunError> {
     let what = format!("slot {n}");
     let (home, runtime) = layout.prepare_slot(n)?;
     let slot = ids.slot(n).map_err(ctx(&what))?;
     let sandbox = SandboxConfig::new(slot, home, config.helper.clone(), runtime);
     let exec = Arc::new(Executor::new(sandbox).map_err(ctx(&what))?);
-    let claude = ClaudeConfig::new(&config.claude, key.clone()).map_err(ctx(&what))?;
+    let claude = ClaudeConfig::new(&config.claude, credential.clone()).map_err(ctx(&what))?;
     let adapter = ClaudeCodeAdapter::new(claude, exec.clone());
     let info = adapter.preflight().map_err(ctx(&what))?;
     eprintln!(
@@ -474,6 +534,10 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>) -> Result<(), Run
     // The log only once every secret is registered: no event before this point is written
     // anywhere, and every one after it is redacted of them (RUN-27).
     crate::log::install(&store)?;
+    eprintln!(
+        "savvagent-runner: model credential: {}",
+        secrets.model.what()
+    );
 
     let path = match config {
         Some(path) => path,
@@ -496,10 +560,10 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>) -> Result<(), Run
     )?;
     let refresh = refresh_token(&store)?;
     let repos = build_repos(&config, &layout, &secrets.github, &store)?;
-    let key = ApiKey::new(secrets.anthropic.expose()).map_err(ctx("Anthropic API key"))?;
+    let credential = secrets.model.credential()?;
     let ids = SubordinateIds::for_current_user().map_err(ctx("subordinate ids"))?;
     let slots = (1..=config.slots)
-        .map(|n| build_slot(&config, &layout, &ids, n, &key))
+        .map(|n| build_slot(&config, &layout, &ids, n, &credential))
         .collect::<Result<Vec<_>, _>>()?;
     let identity =
         CommitIdentity::new(&config.commit_name, &config.commit_email).map_err(ctx("[commit]"))?;
@@ -672,7 +736,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = RunStore::open(tmp.path().join("runs"));
         let secrets = Secrets {
-            anthropic: Secret::new("fake-anthropic-key-0002"),
+            model: ModelSecret::ApiKey(Secret::new("fake-anthropic-key-0002")),
             github: Secret::new("fake-github-token-0003"),
         };
         secrets.register(&store).expect("registers");
@@ -689,6 +753,75 @@ mod tests {
             "{err}"
         );
         assert!(!err.to_string().contains("short\""), "{err}");
+    }
+
+    /// RUN-35: a subscription's OAuth token is registered like the key, and a short one is
+    /// refused by name.
+    #[test]
+    fn an_oauth_token_registers_and_a_short_one_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = RunStore::open(tmp.path().join("runs"));
+        let secrets = Secrets {
+            model: ModelSecret::OAuthToken(Secret::new("sk-ant-oat01-fake-token-0004")),
+            github: Secret::new("fake-github-token-0003"),
+        };
+        secrets.register(&store).expect("registers");
+        let s = "sk-ant-oat01-fake-token-0004";
+        assert!(!redacted(&store, s).contains(s), "{s} not redacted");
+        let credential = secrets.model.credential().expect("credential");
+        assert!(matches!(credential, ModelCredential::OAuthToken(_)));
+        assert_eq!(credential.expose(), s);
+        let short = Secrets {
+            model: ModelSecret::OAuthToken(Secret::new("short")),
+            ..secrets
+        };
+        let err = short.register(&store).expect_err("short");
+        assert!(
+            err.to_string()
+                .contains("Claude subscription OAuth token is too short"),
+            "{err}"
+        );
+    }
+
+    /// RUN-35: the API key wins when both are set (and the token is then not looked up), the
+    /// OAuth token is used when it is the only one, and neither is an error naming both.
+    #[test]
+    fn the_api_key_wins_and_neither_names_both_options() {
+        let some = |v: &'static str| move || Ok(Some(Secret::new(v)));
+        let unconsulted = || -> Result<Option<Secret>, auth::AuthError> {
+            Err(auth::AuthError::Keyring("not consulted".into()))
+        };
+        let both = choose_model_secret(some("fake-anthropic-key-0002"), unconsulted).expect("key");
+        assert!(matches!(both, ModelSecret::ApiKey(_)), "{}", both.what());
+        assert!(matches!(
+            both.credential().expect("credential"),
+            ModelCredential::ApiKey(_)
+        ));
+        let oauth =
+            choose_model_secret(|| Ok(None), some("sk-ant-oat01-fake-token-0004")).expect("oauth");
+        assert!(
+            matches!(oauth, ModelSecret::OAuthToken(_)),
+            "{}",
+            oauth.what()
+        );
+        let err = choose_model_secret(|| Ok(None), || Ok(None))
+            .err()
+            .expect("neither");
+        let message = err.to_string();
+        for needle in [
+            "ANTHROPIC_API_KEY",
+            "kind anthropic-api-key",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "claude setup-token",
+            "kind claude-oauth-token",
+        ] {
+            assert!(message.contains(needle), "{needle} missing: {message}");
+        }
+        // A failing keyring is reported, not taken for a missing credential.
+        let err = choose_model_secret(|| Ok(None), unconsulted)
+            .err()
+            .expect("keyring");
+        assert!(err.to_string().contains("not consulted"), "{err}");
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! The runner's secrets in the desktop keyring (and, for the model API key and the GitHub token,
-//! the environment). Never argv (repo invariant): `secret-tool` is given only the attributes; a
+//! The runner's secrets in the desktop keyring (and, for the model credentials and the GitHub
+//! token, the environment). Never argv (repo invariant): `secret-tool` is given only the attributes; a
 //! secret comes back on its stdout, or goes in on its stdin.
 //!
 //! Savvagent is reached only through the OAuth session `savvagent-runner login` set up (RUN-36):
@@ -30,6 +30,11 @@ const KEYRING_LABEL: &str = "--label=savvagent-runner";
 /// The model API key's environment variable and keyring `kind`.
 pub const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 pub const ANTHROPIC_KEY_KIND: &str = "anthropic-api-key";
+/// A Claude subscription's OAuth token (from `claude setup-token`, RUN-35): its environment
+/// variable (the one `claude setup-token` names) and keyring `kind`. Used only when no API key is
+/// set.
+pub const CLAUDE_OAUTH_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+pub const CLAUDE_OAUTH_TOKEN_KIND: &str = "claude-oauth-token";
 /// The GitHub token's environment variable and keyring `kind`.
 pub const GITHUB_TOKEN_ENV: &str = "GH_TOKEN";
 pub const GITHUB_TOKEN_KIND: &str = "github-token";
@@ -159,9 +164,34 @@ pub fn secret_from(
     })
 }
 
-/// The model API key: `ANTHROPIC_API_KEY`, else the keyring entry `kind anthropic-api-key`.
-pub fn anthropic_api_key() -> Result<Secret, AuthError> {
-    secret("Anthropic API key", ANTHROPIC_KEY_ENV, ANTHROPIC_KEY_KIND)
+/// A secret that may be absent: the environment variable `env`, else the keyring entry
+/// `service savvagent-runner kind <kind>`; `None` when neither has a non-blank value.
+pub fn optional_secret(env: &'static str, kind: &'static str) -> Result<Option<Secret>, AuthError> {
+    optional_secret_from(std::env::var(env).ok(), || keyring_lookup(kind))
+}
+
+/// The rule behind [`optional_secret`], with its two sources passed in.
+pub fn optional_secret_from(
+    value: Option<String>,
+    keyring: impl FnOnce() -> Result<Option<String>, AuthError>,
+) -> Result<Option<Secret>, AuthError> {
+    match token_from(value, keyring) {
+        Ok(secret) => Ok(Some(secret)),
+        Err(AuthError::Missing) => Ok(None),
+        Err(other) => Err(other),
+    }
+}
+
+/// The model API key, if set: `ANTHROPIC_API_KEY`, else the keyring entry
+/// `kind anthropic-api-key`.
+pub fn anthropic_api_key() -> Result<Option<Secret>, AuthError> {
+    optional_secret(ANTHROPIC_KEY_ENV, ANTHROPIC_KEY_KIND)
+}
+
+/// A Claude subscription's OAuth token, if set: `CLAUDE_CODE_OAUTH_TOKEN`, else the keyring entry
+/// `kind claude-oauth-token`.
+pub fn claude_oauth_token() -> Result<Option<Secret>, AuthError> {
+    optional_secret(CLAUDE_OAUTH_TOKEN_ENV, CLAUDE_OAUTH_TOKEN_KIND)
 }
 
 /// The GitHub token: `GH_TOKEN`, else the keyring entry `kind github-token`.
@@ -352,6 +382,34 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("ANTHROPIC_API_KEY"), "{message}");
         assert!(message.contains("kind anthropic-api-key"), "{message}");
+    }
+
+    #[test]
+    fn an_optional_secret_is_none_only_when_missing() {
+        use super::optional_secret_from;
+        let env = optional_secret_from(Some("oat-env-1".into()), || {
+            Err(AuthError::Keyring("not consulted".into()))
+        })
+        .expect("env");
+        assert_eq!(env.expect("set").expose(), "oat-env-1");
+        let keyring = optional_secret_from(Some(" ".into()), || Ok(Some("oat-kr-1\n".into())))
+            .expect("keyring");
+        assert_eq!(keyring.expect("set").expose(), "oat-kr-1");
+        assert!(
+            optional_secret_from(None, || Ok(None))
+                .expect("ok")
+                .is_none()
+        );
+        assert!(
+            optional_secret_from(None, || Ok(Some("\n".into())))
+                .expect("ok")
+                .is_none()
+        );
+        // A keyring that fails is an error, not a missing secret.
+        assert!(matches!(
+            optional_secret_from(None, || Err(AuthError::Keyring("locked".into()))),
+            Err(AuthError::Keyring(_))
+        ));
     }
 
     #[test]
