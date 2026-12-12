@@ -17,3 +17,19 @@ test:
 deny:
     @cargo deny --version | grep -qx 'cargo-deny 0.22.2' || { echo 'deny: needs cargo-deny 0.22.2, the pinned version: cargo install --locked --force cargo-deny@0.22.2' >&2; exit 1; }
     cargo deny --locked check
+
+psl_file := "crates/savvagent-runner/src/host_config/public_suffix_list.dat"
+
+# Refresh the vendored Public Suffix List (egress wildcards over a public suffix are refused).
+psl:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp="$(mktemp)"
+    trap 'rm -f "$tmp"' EXIT
+    curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+        --output "$tmp" https://publicsuffix.org/list/public_suffix_list.dat
+    grep -q '^// ===BEGIN ICANN DOMAINS===$' "$tmp" && grep -qx 'co.uk' "$tmp" \
+        && grep -qx 'github.io' "$tmp" || { echo 'psl: the download is not the list' >&2; exit 1; }
+    mv "$tmp" "{{psl_file}}"
+    trap - EXIT
+    grep -m1 '^// VERSION:' "{{psl_file}}"

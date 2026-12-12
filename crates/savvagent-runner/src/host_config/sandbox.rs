@@ -261,7 +261,8 @@ pub(crate) fn egress_rule_ok(rule: &str) -> bool {
         && EgressAllowlist::new().allow(rule).is_ok()
 }
 
-/// The Public Suffix List (<https://publicsuffix.org/list/>), vendored as published.
+/// The Public Suffix List (<https://publicsuffix.org/list/>), vendored as published. `just psl`
+/// refreshes it.
 const PUBLIC_SUFFIX_LIST: &str = include_str!("public_suffix_list.dat");
 
 /// The list's rules, exact (`co.uk`), wildcard (`*.ck`, kept as `ck`) and exception (`!www.ck`,
