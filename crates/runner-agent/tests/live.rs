@@ -14,8 +14,8 @@
 //!
 //! They are `#[ignore]`d, so `cargo test` reports it as ignored (not a pass); run it with
 //! `cargo test -p savvagent-runner-agent --test live -- --ignored`. Even then, without the variables
-//! it prints `SKIP` and returns. CI doesn't run it; the recorded-stream tests in `claude.rs` are
-//! what CI checks.
+//! it prints `SKIP` and returns. `just ci` doesn't run it; the recorded-stream tests in `claude.rs` are
+//! what `just ci` checks.
 
 use std::path::PathBuf;
 use std::sync::Arc;

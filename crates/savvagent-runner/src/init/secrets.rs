@@ -605,9 +605,9 @@ mod tests {
 
     #[test]
     fn no_terminal_means_no_prompt() {
-        // Without a terminal on stdin (CI, `cargo test` under a pipe) init never reads a secret
+        // Without a terminal on stdin (`cargo test` under a pipe, as the sandbox gate runs it) init never reads a secret
         // from it. With one (a developer's shell) the prompt would wait for input, so the
-        // assertion holds only for the non-terminal case, which is what CI runs.
+        // assertion holds only for the non-terminal case.
         if !io::stdin().is_terminal() {
             assert!(prompt_hidden("Anthropic API key").expect("ok").is_none());
         }

@@ -6,9 +6,9 @@
 #
 # - The sandbox has no nested user namespaces, so the tests that start real sandboxes (the
 #   savvagent-sandbox, runner-prepare and runner-verify integration tests) cannot run inside it.
-#   The gates run every other test; CI runs all of them on the pull request.
-# - cargo-deny is left to CI: it fetches the advisory database from github.com, which the
-#   sandbox does not reach. CI's `deny` check gates every pull request, and a person merges.
+#   The gates run every other test; the merge gate (`just ci` on the host) runs all of them.
+# - cargo-deny is left to the merge gate: it fetches the advisory database from github.com,
+#   which the sandbox does not reach. Whoever merges runs `just ci` on the host first.
 #
 # The sandbox points the proxy variables at its egress proxy, which carries HTTPS only. The tests
 # that talk plain HTTP to a server they start on loopback (runner-mcp's) reach it directly, so
@@ -24,7 +24,7 @@ full_timeout_minutes = 45
 
 [scope]
 allow = ["crates/**", "README.md", "CLAUDE.md", "Cargo.toml", "Cargo.lock", "justfile"]
-# CI, this file, the dependency policy and the pinned toolchain are a person's to change.
+# .github, this file, the dependency policy and the pinned toolchain are a person's to change.
 deny = [".github/**", ".savvagent/**", "deny.toml", "rust-toolchain.toml"]
 
 [budget]
