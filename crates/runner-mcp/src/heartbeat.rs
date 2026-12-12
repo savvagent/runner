@@ -346,6 +346,9 @@ mod tests {
         let long = runner_identity_name("runner", &"h".repeat(200));
         assert_eq!(long.len(), 64);
         assert_eq!(version_field("1.2.3+dirty"), "1.2.3+dirty");
+        // RUN-58: the stamped version reaches Tower whole, build commit included.
+        assert_eq!(version_field("0.1.0+g54a6570d1c83"), "0.1.0+g54a6570d1c83");
+        assert_eq!(version_field(crate::VERSION), crate::VERSION);
         assert_eq!(version_field("1 2/3"), "1-2-3");
         assert_eq!(version_field(""), "unknown");
     }

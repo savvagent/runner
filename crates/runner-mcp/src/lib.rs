@@ -33,6 +33,10 @@ pub mod state;
 pub mod testkit;
 pub mod tower;
 pub mod transport;
+/// The build's version stamp (RUN-58): used by `build.rs`, and by the runner only for
+/// [`version_stamp::is_commit`].
+#[doc(hidden)]
+pub mod version_stamp;
 
 pub use client::{McpClient, McpError};
 pub use dispatch::{ClaimHandle, DispatchConfig, DispatchError, Dispatcher, HandOff, Resolution};
@@ -45,3 +49,54 @@ pub use tower::{
     TokenInfo, TowerApi,
 };
 pub use transport::{Credentials, HttpTransport, Transport, TransportError};
+
+/// The runner's version (RUN-58): the package version, with `+g` and the first 12 digits of the
+/// commit it was built from when it was built in a git checkout (`0.1.0+g54a6570d1c83`), else the
+/// package version alone. `--version`, the heartbeat, the MCP client info and every User-Agent
+/// carry it.
+pub const VERSION: &str = env!("SAVVAGENT_RUNNER_VERSION");
+
+/// The full commit the runner was built from, or `None` when it was built outside a git
+/// checkout.
+pub const BUILD_COMMIT: Option<&str> = {
+    let commit = env!("SAVVAGENT_RUNNER_BUILD_COMMIT");
+    if commit.is_empty() {
+        None
+    } else {
+        Some(commit)
+    }
+};
+
+#[cfg(test)]
+mod version_tests {
+    use super::{BUILD_COMMIT, VERSION, version_stamp};
+
+    #[test]
+    fn version_is_the_stamp_of_the_build_commit() {
+        assert_eq!(
+            VERSION,
+            version_stamp::version(env!("CARGO_PKG_VERSION"), BUILD_COMMIT)
+        );
+        if let Some(commit) = BUILD_COMMIT {
+            assert!(version_stamp::is_commit(commit), "{commit}");
+        }
+    }
+
+    /// Built in this repository's checkout (as every gate run is), the version carries the
+    /// checkout's HEAD. Skipped only where git itself cannot read the checkout.
+    #[test]
+    fn version_carries_the_checkout_head() {
+        let head = std::process::Command::new("git")
+            .args(["-C", env!("CARGO_MANIFEST_DIR"), "rev-parse", "HEAD"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| version_stamp::parse_commit(&out.stdout));
+        let Some(head) = head else { return };
+        assert_eq!(BUILD_COMMIT, Some(head.as_str()));
+        assert_eq!(
+            VERSION,
+            format!("{}+g{}", env!("CARGO_PKG_VERSION"), &head[..12])
+        );
+    }
+}

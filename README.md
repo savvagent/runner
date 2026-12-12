@@ -221,6 +221,7 @@ repository, and no secret ever goes on a command line.
 slots = 2                    # agents run at once, one sandbox uid each
 # host = "build-1"           # default: the machine's hostname
 # endpoint = "https://mcp.savvagent.com/mcp"
+# update_check = false       # default true: see "Version and updates"
 claude = "/home/runner/.local/bin/claude"
 gh = "/usr/bin/gh"
 helper = "/usr/local/libexec/savvagent-sandbox-helper"
@@ -271,6 +272,32 @@ Before it claims anything, the runner takes back and empties every slot's home, 
 a crashed runner (or an agent that could not be stopped) left behind is seen by a later job.
 
 `savvagent-runner status`, `show <job>` and `logs <job>` read the run store while it runs.
+
+### Version and updates
+
+There are no releases yet: a runner is built from a checkout of this repository, and its version
+carries the commit it was built from as semver build metadata, `0.1.0+g54a6570d1c83` (the first 12
+digits). Built where git or a repository is missing, it is the package version alone. Tower shows
+the same version in the runner's heartbeat.
+
+```sh
+savvagent-runner version          # the version and the full build commit
+savvagent-runner version --check  # also: is that commit behind savvagent/runner main?
+```
+
+`--check` asks GitHub's public compare API (`api.github.com`, no token) how the build commit
+stands against `main`, and exits 0 when it is not behind (up to date, or a branch build ahead of
+`main`), 1 when it is behind (or has diverged), and 2 when it cannot tell: offline, rate-limited,
+a commit GitHub does not know (a local build), or a build with no commit. Clap's own usage errors
+also exit 2.
+
+`run` makes the same check once at startup, without waiting for it, within 5 seconds: it logs a
+warning when the build is behind `main`, at `info` when it is current and at `debug` when it
+cannot tell, and it never delays or fails the start. The request goes from the runner itself (not
+a sandbox) to `api.github.com`, unauthenticated: it carries the build commit (in the URL and the
+`User-Agent`), and GitHub sees the host's address. A build from a private fork's commit is told
+"unknown". Set `update_check = false` in the host configuration on a host that cannot or must not
+reach `api.github.com`. To update, pull `main`, build again and restart the runner.
 
 ### Running as a systemd user service
 

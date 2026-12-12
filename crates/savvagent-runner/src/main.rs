@@ -4,7 +4,9 @@
 //! `init` sets a host up from inside a repository's checkout (RUN-34); `login` signs the runner
 //! in to Savvagent with OAuth, once per host; `run` takes jobs from Savvagent until SIGINT or
 //! SIGTERM (see the README's "Running the runner"); `status`, `show <job>` and `logs <job>` read
-//! the run store, so they work while it runs.
+//! the run store, so they work while it runs. `version` prints the version and the commit the
+//! binary was built from, and with `--check` whether that commit is behind savvagent/runner `main`
+//! (RUN-58).
 
 mod checkout;
 mod commands;
@@ -13,6 +15,7 @@ mod init;
 mod log;
 mod login;
 mod run;
+mod update_check;
 
 use std::io::{self, IsTerminal as _, Write as _};
 use std::path::PathBuf;
@@ -26,7 +29,7 @@ use commands::CommandError;
 
 /// Runs a headless coding agent on Savvagent Tracker jobs, one sandbox per job.
 #[derive(Debug, Parser)]
-#[command(name = "savvagent-runner", version, about, long_about = None)]
+#[command(name = "savvagent-runner", version = savvagent_runner_mcp::VERSION, about, long_about = None)]
 struct Cli {
     /// The run store directory. Default: $XDG_DATA_HOME/savvagent-runner/runs, else
     /// ~/.local/share/savvagent-runner/runs.
@@ -82,6 +85,13 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Print the version and the commit this binary was built from.
+    Version {
+        /// Also ask GitHub whether that commit is behind savvagent/runner main. Exits 0 when it
+        /// is not, 1 when it is, 2 when that cannot be told (offline, or a local build).
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -96,6 +106,9 @@ fn main() -> ExitCode {
             }
         };
     };
+    if let Command::Version { check } = command {
+        return version(check);
+    }
     if let Command::Init { config, no_browser } = command {
         return match init::run(config, cli.runs_dir, no_browser) {
             Ok(()) => ExitCode::SUCCESS,
@@ -147,6 +160,43 @@ fn main() -> ExitCode {
     }
 }
 
+/// `version [--check]`: reads no configuration, store or secret; only `--check` touches the
+/// network, with one request bounded by [`update_check::TIMEOUT`].
+fn version(check: bool) -> ExitCode {
+    println!("savvagent-runner {}", savvagent_runner_mcp::VERSION);
+    println!(
+        "commit  {}",
+        savvagent_runner_mcp::BUILD_COMMIT.unwrap_or("unknown (built outside a git checkout)")
+    );
+    if !check {
+        return ExitCode::SUCCESS;
+    }
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("savvagent-runner: cannot start an async runtime: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut out = io::stdout().lock();
+    match runtime.block_on(update_check::report(
+        update_check::GITHUB_API,
+        savvagent_runner_mcp::BUILD_COMMIT,
+        update_check::TIMEOUT,
+        &mut out,
+    )) {
+        Ok(code) => ExitCode::from(code),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::from(2),
+        Err(err) => {
+            eprintln!("savvagent-runner: cannot write the status: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn run(runs_dir: Option<PathBuf>, command: Command) -> Result<(), CommandError> {
     let root = match runs_dir {
         Some(dir) => dir,
@@ -161,8 +211,11 @@ fn run(runs_dir: Option<PathBuf>, command: Command) -> Result<(), CommandError> 
         Command::Show { job } => commands::show(&store, &job, now, &mut out)?,
         Command::Logs { job } => commands::logs(&store, &job, to_terminal, &mut out)?,
         // `main` handles `run` before this: it needs no store opened here and an async runtime.
-        Command::Run { .. } | Command::Login { .. } | Command::Init { .. } => {
-            unreachable!("run, login and init are dispatched in main")
+        Command::Run { .. }
+        | Command::Login { .. }
+        | Command::Init { .. }
+        | Command::Version { .. } => {
+            unreachable!("run, login, init and version are dispatched in main")
         }
     }
     out.flush()?;

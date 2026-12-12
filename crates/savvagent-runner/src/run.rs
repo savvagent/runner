@@ -666,6 +666,13 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>, all: bool) -> Res
         .build()
         .map_err(ctx("async runtime"))?;
     let result = runtime.block_on(async move {
+        // RUN-58: is this build behind main? Spawned and never awaited.
+        crate::update_check::spawn_startup_check(
+            config.update_check,
+            crate::update_check::GITHUB_API,
+            savvagent_runner_mcp::BUILD_COMMIT,
+            crate::update_check::TIMEOUT,
+        );
         let mut signals = Signals::new()?;
         let session = tokio::select! {
             session = start_session(
@@ -701,7 +708,7 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>, all: bool) -> Res
             claim_from.join(", ")
         );
         // RUN-44: best effort beside the slots; it never touches a claim.
-        let heartbeat = dispatcher.start_heartbeat(env!("CARGO_PKG_VERSION"));
+        let heartbeat = dispatcher.start_heartbeat(savvagent_runner_mcp::VERSION);
         let ran = Runner {
             dispatcher,
             repos,

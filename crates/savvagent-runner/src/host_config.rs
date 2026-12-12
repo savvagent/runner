@@ -10,6 +10,7 @@
 //! claude = "/home/runner/.local/bin/claude"
 //! gh = "/usr/bin/gh"
 //! helper = "/usr/local/libexec/savvagent-sandbox-helper"
+//! update_check = true   # ask GitHub at startup whether this build is behind main (RUN-58)
 //!
 //! [commit]
 //! name = "savvagent-runner"
@@ -79,8 +80,15 @@ struct Raw {
     gh: PathBuf,
     helper: PathBuf,
     commit: RawCommit,
+    #[serde(default = "default_update_check")]
+    update_check: bool,
     #[serde(default)]
     repos: Vec<RawRepo>,
+}
+
+/// `update_check` is on unless the file turns it off.
+fn default_update_check() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,6 +142,10 @@ pub struct HostConfig {
     pub helper: PathBuf,
     pub commit_name: String,
     pub commit_email: String,
+    /// Whether `run` asks GitHub at startup if this build is behind savvagent/runner `main`
+    /// (RUN-58). Default true; `update_check = false` for a host that cannot or must not reach
+    /// api.github.com.
+    pub update_check: bool,
     /// At least one, slugs unique.
     pub repos: Vec<RepoConfig>,
 }
@@ -270,6 +282,7 @@ impl HostConfig {
             helper: raw.helper,
             commit_name: raw.commit.name,
             commit_email: raw.commit.email,
+            update_check: raw.update_check,
             repos,
         })
     }
@@ -431,6 +444,22 @@ clone = "/srv/clones/other"
         assert_eq!(config.endpoint, DEFAULT_ENDPOINT);
         assert_eq!(config.repos[1].remote, "origin");
         assert_eq!(config.repos[1].trunk, "main");
+    }
+
+    #[test]
+    fn the_update_check_is_on_unless_turned_off() {
+        assert!(parse(FULL).expect("parses").update_check);
+        let off = with("slots = 2\n", "slots = 2\nupdate_check = false\n");
+        assert!(!parse(&off).expect("parses").update_check);
+        let on = with("slots = 2\n", "slots = 2\nupdate_check = true\n");
+        assert!(parse(&on).expect("parses").update_check);
+        for bad in ["\"no\"", "0"] {
+            let text = with("slots = 2\n", &format!("slots = 2\nupdate_check = {bad}\n"));
+            assert!(
+                matches!(parse(&text), Err(HostConfigError::Parse(_))),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

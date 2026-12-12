@@ -105,7 +105,10 @@ impl HttpTransport {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
-            .user_agent(concat!("savvagent-runner/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!(
+                "savvagent-runner/",
+                env!("SAVVAGENT_RUNNER_VERSION")
+            ))
             .build()
             .map_err(|err| TransportError::Protocol(format!("http client: {err}")))?;
         Ok(Self {

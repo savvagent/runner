@@ -140,7 +140,7 @@ impl McpClient {
                     "capabilities": {},
                     "clientInfo": {
                         "name": "savvagent-runner",
-                        "version": env!("CARGO_PKG_VERSION"),
+                        "version": crate::VERSION,
                     },
                 }),
             )
