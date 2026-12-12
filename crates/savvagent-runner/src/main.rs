@@ -171,19 +171,26 @@ fn version(check: bool) -> ExitCode {
     if !check {
         return ExitCode::SUCCESS;
     }
-    let freshness = match tokio::runtime::Builder::new_current_thread()
+    let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
-        Ok(runtime) => runtime.block_on(update_check::check(
-            update_check::GITHUB_API,
-            savvagent_runner_mcp::BUILD_COMMIT,
-            update_check::TIMEOUT,
-        )),
-        Err(_) => update_check::Freshness::Unknown("cannot start an async runtime".to_owned()),
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("savvagent-runner: cannot start an async runtime: {err}");
+            return ExitCode::from(2);
+        }
     };
-    println!("status  {freshness}");
-    ExitCode::from(freshness.exit_code())
+    let mut out = io::stdout().lock();
+    match runtime.block_on(update_check::report(
+        update_check::GITHUB_API,
+        savvagent_runner_mcp::BUILD_COMMIT,
+        update_check::TIMEOUT,
+        &mut out,
+    )) {
+        Ok(code) => ExitCode::from(code),
+        Err(_) => ExitCode::from(2),
+    }
 }
 
 fn run(runs_dir: Option<PathBuf>, command: Command) -> Result<(), CommandError> {

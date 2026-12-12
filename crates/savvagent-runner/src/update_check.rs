@@ -12,6 +12,7 @@
 //! point it anywhere else.
 
 use std::fmt;
+use std::io::{self, Write};
 use std::time::Duration;
 
 use reqwest::header::{ACCEPT, CONTENT_LENGTH};
@@ -49,16 +50,6 @@ impl Freshness {
             Freshness::UpToDate | Freshness::Ahead(_) => 0,
             Freshness::Behind(_) | Freshness::Diverged { .. } => 1,
             Freshness::Unknown(_) => 2,
-        }
-    }
-
-    /// The level `run` logs it at: a build behind `main` is worth an operator's attention; not
-    /// knowing (offline, rate-limited, a local build) is not.
-    pub fn log_level(&self) -> tracing::Level {
-        match self {
-            Freshness::Behind(_) | Freshness::Diverged { .. } => tracing::Level::WARN,
-            Freshness::UpToDate | Freshness::Ahead(_) => tracing::Level::INFO,
-            Freshness::Unknown(_) => tracing::Level::DEBUG,
         }
     }
 }
@@ -111,24 +102,17 @@ enum CompareStatus {
     Other,
 }
 
-/// Whether `commit` is a full commit id: 40 or 64 lowercase hex digits.
-fn is_commit(commit: &str) -> bool {
-    matches!(commit.len(), 40 | 64)
-        && commit
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 /// How the build `commit` stands against `main`, asking the API at `api` (in production,
 /// [`GITHUB_API`]), within `timeout`.
 pub async fn check(api: &str, commit: Option<&str>, timeout: Duration) -> Freshness {
     let Some(commit) = commit else {
         return Freshness::Unknown("built outside a git checkout".to_owned());
     };
-    if !is_commit(commit) {
+    if !savvagent_runner_mcp::version_stamp::is_commit(commit) {
         return Freshness::Unknown("the build commit is not a commit id".to_owned());
     }
-    match tokio::time::timeout(timeout, compare(api, commit, timeout)).await {
+    // The one timeout bounds everything: connecting, the answer's head and reading its body.
+    match tokio::time::timeout(timeout, compare(api, commit)).await {
         Ok(Ok(freshness)) => freshness,
         Ok(Err(reason)) => Freshness::Unknown(reason),
         Err(_) => Freshness::Unknown(format!(
@@ -138,11 +122,9 @@ pub async fn check(api: &str, commit: Option<&str>, timeout: Duration) -> Freshn
     }
 }
 
-async fn compare(api: &str, commit: &str, timeout: Duration) -> Result<Freshness, String> {
+async fn compare(api: &str, commit: &str) -> Result<Freshness, String> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(timeout)
-        .timeout(timeout)
         .user_agent(format!(
             "savvagent-runner/{}",
             savvagent_runner_mcp::VERSION
@@ -198,25 +180,56 @@ async fn compare(api: &str, commit: &str, timeout: Duration) -> Result<Freshness
     })
 }
 
+/// `version --check`'s status line: writes how the build `commit` stands against `main` (asking
+/// `api`, within `timeout`) to `out` and returns the exit code.
+pub async fn report(
+    api: &str,
+    commit: Option<&str>,
+    timeout: Duration,
+    out: &mut impl Write,
+) -> io::Result<u8> {
+    let freshness = check(api, commit, timeout).await;
+    writeln!(out, "status  {freshness}")?;
+    Ok(freshness.exit_code())
+}
+
 /// Logs how this build stands, at [`Freshness::log_level`].
 pub fn log(freshness: &Freshness) {
     let version = savvagent_runner_mcp::VERSION;
-    match freshness.log_level() {
-        tracing::Level::WARN => tracing::warn!(
+    match freshness {
+        Freshness::Behind(_) | Freshness::Diverged { .. } => tracing::warn!(
             "savvagent-runner {version} is {freshness}: rebuild it from savvagent/runner main"
         ),
-        tracing::Level::INFO => tracing::info!("savvagent-runner {version} is {freshness}"),
-        _ => tracing::debug!(
+        Freshness::UpToDate | Freshness::Ahead(_) => {
+            tracing::info!("savvagent-runner {version} is {freshness}");
+        }
+        Freshness::Unknown(_) => tracing::debug!(
             "cannot tell whether savvagent-runner {version} is current: {freshness}"
         ),
     }
+}
+
+/// `run`'s startup check: when `enabled`, spawns the check of `commit` against `api` on the
+/// current runtime and logs the outcome. Never awaited by `run`, and bounded by `timeout`, so it
+/// neither delays nor fails the start; shutting the runtime down drops it if it is still waiting.
+pub fn spawn_startup_check(
+    enabled: bool,
+    api: &'static str,
+    commit: Option<&'static str>,
+    timeout: Duration,
+) -> Option<tokio::task::JoinHandle<()>> {
+    enabled.then(|| {
+        tokio::spawn(async move {
+            log(&check(api, commit, timeout).await);
+        })
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use std::io::{Read as _, Write as _};
+    use std::io::Read as _;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
@@ -229,6 +242,12 @@ mod tests {
     /// `body` (or, with `status` empty, never answering). Returns its base URL and the requests
     /// it saw.
     fn serve(status: &'static str, body: Vec<u8>) -> (String, Seen) {
+        serve_with(status, body, true)
+    }
+
+    /// As [`serve`], declaring the body's length or (with `declare_length` false) only closing
+    /// the connection after it.
+    fn serve_with(status: &'static str, body: Vec<u8>, declare_length: bool) -> (String, Seen) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let base = format!("http://{}", listener.local_addr().expect("addr"));
         let seen: Seen = Arc::default();
@@ -252,10 +271,14 @@ mod tests {
                     std::thread::sleep(Duration::from_secs(60));
                     continue;
                 }
+                let length = if declare_length {
+                    format!("content-length: {}\r\n", body.len())
+                } else {
+                    String::new()
+                };
                 let reply = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
-                     content-length: {}\r\nconnection: close\r\n\r\n",
-                    body.len()
+                     {length}connection: close\r\n\r\n"
                 );
                 let _ = socket.write_all(reply.as_bytes());
                 let _ = socket.write_all(&body);
@@ -374,6 +397,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_streamed_answer_over_the_limit_is_unknown() {
+        let mut body = answer("behind", 0, 1);
+        body.extend(std::iter::repeat_n(b' ', MAX_BODY));
+        let (base, _) = serve_with("200 OK", body, false);
+        assert_eq!(
+            check(&base, Some(COMMIT), TIMEOUT).await,
+            Freshness::Unknown("GitHub's answer is too large".to_owned())
+        );
+        // Under the limit, the same undeclared length is read to the end.
+        let (base, _) = serve_with("200 OK", answer("behind", 0, 4), false);
+        assert_eq!(
+            check(&base, Some(COMMIT), TIMEOUT).await,
+            Freshness::Behind(4)
+        );
+    }
+
+    /// `version --check`'s status line and exit code for an answer.
+    async fn report_against(status: &'static str, body: Vec<u8>) -> (String, u8) {
+        let (base, _) = serve(status, body);
+        let mut out = Vec::new();
+        let code = report(&base, Some(COMMIT), TIMEOUT, &mut out)
+            .await
+            .expect("writes");
+        (String::from_utf8(out).expect("UTF-8"), code)
+    }
+
+    #[tokio::test]
+    async fn version_check_reports_and_exits_by_how_the_build_stands() {
+        assert_eq!(
+            report_against("200 OK", answer("identical", 0, 0)).await,
+            ("status  up to date with main\n".to_owned(), 0)
+        );
+        assert_eq!(
+            report_against("200 OK", answer("behind", 0, 3)).await,
+            ("status  3 commits behind main\n".to_owned(), 1)
+        );
+        assert_eq!(
+            report_against("503 Service Unavailable", Vec::new()).await,
+            ("status  unknown (GitHub answered HTTP 503)\n".to_owned(), 2)
+        );
+        let mut out = Vec::new();
+        let code = report("http://127.0.0.1:9", None, TIMEOUT, &mut out)
+            .await
+            .expect("writes");
+        assert_eq!(
+            (String::from_utf8(out).expect("UTF-8"), code),
+            (
+                "status  unknown (built outside a git checkout)\n".to_owned(),
+                2
+            )
+        );
+    }
+
+    /// Collects every event logged on this thread while the guard lives.
+    fn capture_logs() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = Arc::<Mutex<Vec<u8>>>::default();
+        let sink = Sink(Arc::clone(&logs));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || sink.clone())
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn logged(logs: &Arc<Mutex<Vec<u8>>>) -> String {
+        String::from_utf8(logs.lock().expect("lock").clone()).expect("UTF-8")
+    }
+
+    fn leak(base: String) -> &'static str {
+        Box::leak(base.into_boxed_str())
+    }
+
+    #[tokio::test]
+    async fn the_startup_check_warns_when_the_build_is_behind() {
+        let (logs, _guard) = capture_logs();
+        let (base, _) = serve("200 OK", answer("behind", 0, 7));
+        spawn_startup_check(true, leak(base), Some(COMMIT), TIMEOUT)
+            .expect("spawned")
+            .await
+            .expect("ran");
+        let text = logged(&logs);
+        assert!(text.contains("WARN"), "{text}");
+        assert!(
+            text.contains("is 7 commits behind main: rebuild it from savvagent/runner main"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_startup_check_only_notes_at_debug_a_check_that_hangs() {
+        let (logs, _guard) = capture_logs();
+        let (base, _) = serve("", Vec::new());
+        let started = std::time::Instant::now();
+        spawn_startup_check(true, leak(base), Some(COMMIT), Duration::from_millis(200))
+            .expect("spawned")
+            .await
+            .expect("ran");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let text = logged(&logs);
+        assert!(text.contains("DEBUG"), "{text}");
+        assert!(!text.contains("WARN"), "{text}");
+        assert!(text.contains("did not answer within 0.2s"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_disabled_startup_check_asks_nothing() {
+        let (logs, _guard) = capture_logs();
+        let (base, seen) = serve("200 OK", answer("behind", 0, 7));
+        assert!(spawn_startup_check(false, leak(base), Some(COMMIT), TIMEOUT).is_none());
+        tokio::task::yield_now().await;
+        assert!(seen.lock().expect("lock").is_empty());
+        assert!(logged(&logs).is_empty());
+    }
+
+    #[tokio::test]
     async fn a_server_that_never_answers_is_unknown_within_the_timeout() {
         let (base, _) = serve("", Vec::new());
         let started = std::time::Instant::now();
@@ -419,20 +568,25 @@ mod tests {
 
     #[test]
     fn exit_codes_and_log_levels() {
+        let (logs, _guard) = capture_logs();
         let unknown = Freshness::Unknown("x".to_owned());
         let diverged = Freshness::Diverged {
             behind: 1,
             ahead: 1,
         };
         for (freshness, code, level) in [
-            (&Freshness::UpToDate, 0, tracing::Level::INFO),
-            (&Freshness::Ahead(1), 0, tracing::Level::INFO),
-            (&Freshness::Behind(1), 1, tracing::Level::WARN),
-            (&diverged, 1, tracing::Level::WARN),
-            (&unknown, 2, tracing::Level::DEBUG),
+            (&Freshness::UpToDate, 0, " INFO "),
+            (&Freshness::Ahead(1), 0, " INFO "),
+            (&Freshness::Behind(1), 1, " WARN "),
+            (&diverged, 1, " WARN "),
+            (&unknown, 2, "DEBUG "),
         ] {
             assert_eq!(freshness.exit_code(), code, "{freshness:?}");
-            assert_eq!(freshness.log_level(), level, "{freshness:?}");
+            logs.lock().expect("lock").clear();
+            log(freshness);
+            let text = logged(&logs);
+            assert!(text.contains(level), "{freshness:?}: {text}");
+            assert_eq!(text.lines().count(), 1, "{text}");
         }
     }
 

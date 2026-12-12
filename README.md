@@ -294,8 +294,10 @@ also exit 2.
 `run` makes the same check once at startup, without waiting for it, within 5 seconds: it logs a
 warning when the build is behind `main`, at `info` when it is current and at `debug` when it
 cannot tell, and it never delays or fails the start. The request goes from the runner itself (not
-a sandbox) to `api.github.com`; set `update_check = false` in the host configuration on a host that
-cannot or must not reach it. To update, pull `main`, build again and restart the runner.
+a sandbox) to `api.github.com`, unauthenticated: it carries the build commit (in the URL and the
+`User-Agent`), and GitHub sees the host's address. A build from a private fork's commit is told
+"unknown". Set `update_check = false` in the host configuration on a host that cannot or must not
+reach `api.github.com`. To update, pull `main`, build again and restart the runner.
 
 ### Running as a systemd user service
 

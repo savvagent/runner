@@ -33,8 +33,7 @@ pub mod state;
 pub mod testkit;
 pub mod tower;
 pub mod transport;
-#[cfg(test)]
-mod version_stamp;
+pub mod version_stamp;
 
 pub use client::{McpClient, McpError};
 pub use dispatch::{ClaimHandle, DispatchConfig, DispatchError, Dispatcher, HandOff, Resolution};

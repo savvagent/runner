@@ -80,9 +80,15 @@ struct Raw {
     gh: PathBuf,
     helper: PathBuf,
     commit: RawCommit,
-    update_check: Option<bool>,
+    #[serde(default = "default_update_check")]
+    update_check: bool,
     #[serde(default)]
     repos: Vec<RawRepo>,
+}
+
+/// `update_check` is on unless the file turns it off.
+fn default_update_check() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -276,7 +282,7 @@ impl HostConfig {
             helper: raw.helper,
             commit_name: raw.commit.name,
             commit_email: raw.commit.email,
-            update_check: raw.update_check.unwrap_or(true),
+            update_check: raw.update_check,
             repos,
         })
     }
