@@ -159,8 +159,10 @@ repository, and no secret ever goes on a command line.
      (`--max-budget-usd` still binds Claude Code). Check Anthropic's terms for your plan before
      you run agents unattended on a subscription.
 3. **A GitHub token** for the repositories the runner delivers to: a fine-grained token limited
-   to those repositories with **Pull requests: read and write** and **Metadata: read** (and
-   **Contents: read and write** if `handoff.merge = "auto"`). gh gets it only as `GH_TOKEN` in an
+   to those repositories with **Pull requests: read and write**, **Metadata: read**, **Checks:
+   read** and **Commit statuses: read** (the last two let a merge ask show the PR's check states;
+   without them it says they could not be read), and **Contents: read and write** if
+   `handoff.merge = "auto"`. gh gets it only as `GH_TOKEN` in an
    environment built from nothing.
 
    The model credential and the GitHub token are read from their environment variable, else from
@@ -834,7 +836,18 @@ pull request as the final check. A gate that exits 0 without a usable JUnit file
 7. The watcher reads the PR every `handoff.poll_minutes` (5). Merged: the merge SHA is recorded on
    each check, the run is `done`, and the job is handed on by `handoff.after_merge`
    (`await_deploy`, or `close_issue`). Closed unmerged: the job fails `OTHER`, "PR closed by
-   reviewer". With `handoff.merge = "auto"`, the runner merges only while the PR's head is the
+   reviewer". With `handoff.merge = "human"` (the default), the first read that finds the PR open
+   at the gated commit raises one action escalation on the issue, so it shows in the Tracker
+   console: merge this PR, with the exact `gh pr merge` command auto mode would run and the
+   gated commit's check states. It is recorded in `delivery.json` (no second one after a
+   restart) and replaced when the PR moves off the gated commit (review it, or close it), comes
+   back, closes unmerged (re-pend the job?) or is merged elsewhere. An open escalation blocks the
+   issue's close, so after the merge the runner notes that it waits and tries the close again at
+   each read until the person records the action Done. With `after_merge = "await_deploy"` the
+   runner hands the job on without waiting, and whoever closes the issue after the deploy needs
+   the action recorded Done first (its last step says so). A failed escalation call is logged and
+   tried again at the next read; it never fails the job. With `handoff.merge = "auto"`, the
+   runner merges only while the PR's head is the
    gated commit and its base is the trunk, with its own commit message (`Refs <issue>`), never the
    PR's text. A PR merged at any other commit gets no evidence: the runner escalates it to a
    person and fails the job `BLOCKED_ON_HUMAN`. The runner never calls `confirm_merge_sha`.

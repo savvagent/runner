@@ -51,10 +51,36 @@ pub struct DeliveryRecord {
     /// without being recorded, so a restart treats a duplicate answer as the runner's own.
     #[serde(default)]
     pub follow_up_in_flight: bool,
+    /// The escalation the watcher keeps open while the PR waits on a person (`merge = human`),
+    /// so a restart neither raises it twice nor loses track of it.
+    #[serde(default)]
+    pub ask: Option<OpenAsk>,
+    /// Whether the watcher has noted that the merged issue's close waits for a person to
+    /// record its ask.
+    #[serde(default)]
+    pub close_wait_noted: bool,
     /// The merge commit, once the PR is merged.
     pub merge_sha: Option<String>,
     /// How many `merge_sha` pieces (one per check) were sent.
     pub merge_evidence_sent: usize,
+}
+
+/// An escalation the watcher raised and keeps in step with the PR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenAsk {
+    /// Tracker's id for it; `None` when the answer carried none, so it cannot be superseded.
+    pub id: Option<String>,
+    pub kind: AskKind,
+}
+
+/// What an [`OpenAsk`] asks of a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskKind {
+    /// Merge the PR at the gated commit.
+    Merge,
+    /// The PR moved off the gated commit or its target branch: review it, or close it.
+    Moved,
 }
 
 impl DeliveryRecord {
@@ -77,6 +103,8 @@ impl DeliveryRecord {
             unreadable_noted: false,
             merge_failed_noted: false,
             follow_up_in_flight: false,
+            ask: None,
+            close_wait_noted: false,
             merge_sha: None,
             merge_evidence_sent: 0,
         }

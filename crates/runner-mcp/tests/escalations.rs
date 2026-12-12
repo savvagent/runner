@@ -148,3 +148,107 @@ fn control_and_hidden_characters_are_refused() {
     ));
     assert!(!escalation_accepted(&args));
 }
+
+/// RUN-50: an escalation's id is read from Tracker's answer only when it is a UUID.
+#[test]
+fn an_escalation_id_is_read_only_when_it_is_a_uuid() {
+    use savvagent_runner_mcp::tower::escalation_id;
+    let id = "a70cfb9e-98ce-49c9-b126-c7d45f1e195f";
+    assert_eq!(
+        escalation_id(&json!({"escalation": {"id": id}})).as_deref(),
+        Some(id)
+    );
+    assert_eq!(
+        escalation_id(&json!({"escalation": {"id": id.to_uppercase()}})).as_deref(),
+        Some(id)
+    );
+    for bad in [
+        json!({"escalation": {"id": "../../etc"}}),
+        json!({"escalation": {"id": "a70cfb9e-98ce-49c9-b126-c7d45f1e195"}}),
+        json!({"escalation": {"id": "a70cfb9e_98ce-49c9-b126-c7d45f1e195f"}}),
+        json!({"escalation": {"id": 7}}),
+        json!({"ok": true}),
+    ] {
+        assert_eq!(escalation_id(&bad), None, "{bad}");
+    }
+}
+
+/// RUN-50: the runner supersedes and lists escalations, and an open one blocks the close, as
+/// Tracker does.
+#[tokio::test(start_paused = true)]
+async fn escalations_are_superseded_listed_and_block_the_close() {
+    use savvagent_run_store::RunStore;
+    use savvagent_runner_mcp::state::StateDir;
+    use savvagent_runner_mcp::testkit::FakeTower;
+    use savvagent_runner_mcp::tower::escalation_id;
+    use savvagent_runner_mcp::{DispatchConfig, Dispatcher, HandOff, McpClient, TowerApi};
+    use std::sync::Arc;
+
+    let fake = FakeTower::new();
+    fake.add_job("job-1", "RUN-1", "runner");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let api = Arc::new(TowerApi::new(McpClient::new(fake.transport())));
+    let d = Dispatcher::start(
+        Arc::clone(&api),
+        DispatchConfig {
+            repos: vec!["runner".into()],
+            slots: 1,
+            host: "host-a".into(),
+            name_prefix: "runner".into(),
+        },
+        StateDir::open(tmp.path().join("state")).expect("state"),
+        RunStore::open(tmp.path().join("runs")),
+    )
+    .await
+    .expect("dispatcher starts");
+    let _handle = d.next_claim(1).await.expect("claims");
+
+    let first = escalation_id(&api.escalate_issue(&action()).await.expect("raised")).expect("id");
+    assert_eq!(
+        api.open_escalation_ids("RUN-1").await.expect("listed"),
+        vec![first.clone()]
+    );
+
+    let answer = api
+        .supersede_escalation(&first, &decision())
+        .await
+        .expect("superseded");
+    let second = escalation_id(&answer).expect("new id");
+    assert_ne!(first, second);
+    assert_eq!(answer["superseded"]["id"], first.as_str());
+    let call = &fake.calls_named("supersede_escalation")[0].args;
+    assert_eq!(call["id"], first.as_str());
+    assert!(call.get("key").is_none(), "{call}");
+    assert_eq!(
+        api.open_escalation_ids("RUN-1").await.expect("listed"),
+        vec![second.clone()]
+    );
+    // The old one is closed: superseding it again is refused.
+    let refused = api
+        .supersede_escalation(&first, &action())
+        .await
+        .expect_err("refused");
+    assert_eq!(refused.kind(), Some("escalation_decided"));
+
+    // Open, it blocks the close; decided, the close goes through.
+    let blocked = d
+        .hand_off("job-1", "RUN-1", HandOff::Close)
+        .await
+        .expect_err("refused");
+    assert!(blocked.to_string().contains("close_blocked"), "{blocked}");
+    assert!(
+        d.claim("job-1").is_some(),
+        "a blocked close keeps the claim"
+    );
+    fake.decide_escalation(&second);
+    assert!(
+        api.open_escalation_ids("RUN-1")
+            .await
+            .expect("listed")
+            .is_empty()
+    );
+    d.hand_off("job-1", "RUN-1", HandOff::Close)
+        .await
+        .expect("closed");
+    assert_eq!(fake.job_status("job-1"), Some("completed"));
+}

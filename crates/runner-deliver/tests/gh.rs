@@ -252,6 +252,78 @@ fn an_auto_merge_names_the_head_it_was_gated_on() {
     assert!(gh.cli(None).merge(7, HEAD, "x; y").is_err());
 }
 
+/// RUN-50: the command a person is asked to run is the one auto mode runs.
+#[test]
+fn the_merge_command_shown_is_the_auto_merge_argv() {
+    let gh = FakeGh::new();
+    assert_eq!(
+        gh.cli(Some("rob@example.com"))
+            .merge_command(7, HEAD, "RUN-9"),
+        format!(
+            "gh pr merge 7 --repo acme/widgets --squash --delete-branch --match-head-commit \
+             {HEAD} --subject 'RUN-9: merge the runner'\\''s delivery (PR 7)' --body \
+             'Refs RUN-9' --author-email rob@example.com"
+        )
+    );
+    let shown = gh.cli(None).merge_command(7, HEAD, "RUN-9");
+    assert!(
+        !shown.contains(TOKEN) && !shown.contains("author"),
+        "{shown}"
+    );
+    assert!(
+        gh.cli(None)
+            .merge_command(7, "HEAD", "RUN-9")
+            .starts_with("(no merge command"),
+    );
+}
+
+/// RUN-50: a commit's check runs and statuses are read, each with its state.
+#[test]
+fn a_commits_checks_are_read() {
+    let gh = FakeGh::new();
+    gh.answer(serde_json::json!({
+        "check_runs": [
+            {"name": "test", "status": "completed", "conclusion": "failure"},
+            {"name": "lint", "status": "in_progress", "conclusion": null},
+        ],
+        "state": "pending",
+        "statuses": [{"context": "ci/deploy", "state": "pending"}],
+    }));
+    let report = gh.cli(None).checks(HEAD).unwrap();
+    assert_eq!(report.unread, None);
+    let pairs: Vec<(&str, &str)> = report
+        .checks
+        .iter()
+        .map(|c| (c.name.as_str(), c.state.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("test", "failure"),
+            ("lint", "in_progress"),
+            ("ci/deploy", "pending")
+        ]
+    );
+    // The last call read the commit statuses; the token is only in the environment.
+    assert_eq!(
+        gh.argv(),
+        [
+            "api",
+            &format!("repos/acme/widgets/commits/{HEAD}/status?per_page=100")
+        ]
+    );
+    assert!(gh.cli(None).checks("HEAD; id").is_err());
+
+    // Neither readable (a token without the checks and statuses permissions): an error.
+    fs::write(
+        gh.path().join("stderr"),
+        "HTTP 403: Resource not accessible\n",
+    )
+    .unwrap();
+    let err = gh.cli(None).checks(HEAD).unwrap_err();
+    assert!(err.detail.contains("HTTP 403"), "{err}");
+}
+
 #[test]
 fn a_gh_failure_carries_its_output() {
     let gh = FakeGh::new();

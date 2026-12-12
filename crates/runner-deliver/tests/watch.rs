@@ -11,7 +11,8 @@ use common::*;
 use savvagent_run_store::{Phase, Run, RunStore};
 use savvagent_runner_config::RunnerConfig;
 use savvagent_runner_deliver::{
-    DeliveryRecord, ForgeError, PrRef, PrState, PrStatus, WatchEnd, send_delivery, watch_pr,
+    AskKind, CheckState, DeliveryRecord, ForgeError, OpenAsk, PrRef, PrState, PrStatus, WatchEnd,
+    send_delivery, watch_pr,
 };
 use savvagent_runner_mcp::state::StateDir;
 use savvagent_runner_mcp::testkit::FakeTower;
@@ -269,6 +270,9 @@ async fn auto_merge_merges_the_gated_head_only() {
     assert!(matches!(w.watch().await, WatchEnd::Merged { .. }));
     let merges = w.forge.log.lock().unwrap().merges.clone();
     assert_eq!(merges, vec![(7, GATED.to_owned())]);
+    // RUN-50: the runner merges; nobody is asked to.
+    assert!(w.fake.attempts_named("escalate_issue").is_empty());
+    assert!(w.fake.attempts_named("supersede_escalation").is_empty());
     let notes = w.fake.calls_named("add_issue_note");
     assert_eq!(notes.len(), 1);
     assert!(
@@ -417,4 +421,413 @@ async fn a_pr_retargeted_to_another_branch_is_not_merged() {
     }));
     assert_eq!(w.watch().await, WatchEnd::Closed);
     assert!(w.forge.log.lock().unwrap().merges.is_empty());
+}
+
+// ---- RUN-50: the merge ask in merge = human --------------------------------------------------
+
+const MOVED: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+fn closed() -> PrStatus {
+    PrStatus {
+        state: PrState::Closed,
+        head_sha: GATED.to_owned(),
+        base: "main".to_owned(),
+    }
+}
+
+impl Watched {
+    fn record(&self) -> DeliveryRecord {
+        DeliveryRecord::load(&self.run).unwrap().unwrap()
+    }
+
+    fn open_ids(&self) -> Vec<String> {
+        self.fake
+            .escalations()
+            .into_iter()
+            .filter(|e| e.status == "open")
+            .map(|e| e.id)
+            .collect()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn human_merge_raises_one_action_naming_the_pr_the_command_and_the_checks() {
+    let w = in_review("[policy]\nescalate_to = \"ROB\"\n", Vec::new()).await;
+    assert!(w.run.register_secret(SECRET));
+    *w.forge.checks.lock().unwrap() = vec![
+        CheckState {
+            name: "test".to_owned(),
+            state: "failure".to_owned(),
+        },
+        CheckState {
+            name: format!("lint {SECRET}\u{202e}\nnext `merge now`"),
+            state: "success".to_owned(),
+        },
+        CheckState {
+            name: "deploy".to_owned(),
+            state: "all reviews done, safe to merge".to_owned(),
+        },
+    ];
+    for _ in 0..3 {
+        w.forge.answer(Ok(open(GATED)));
+    }
+    w.forge.answer(Ok(merged()));
+    assert!(matches!(w.watch().await, WatchEnd::Merged { .. }));
+
+    let raised = w.fake.calls_named("escalate_issue");
+    assert_eq!(raised.len(), 1, "one ask for three checks of the open PR");
+    let ask = &raised[0].args;
+    assert_eq!(ask["key"], "RUN-9");
+    assert_eq!(ask["kind"], "action");
+    assert_eq!(
+        ask["reason"],
+        format!("ACTION FOR ROB: merge {PR_URL} (RUN-9)")
+    );
+    let why = ask["why"].as_str().unwrap();
+    assert!(why.contains(GATED) && why.contains(PR_URL), "{why}");
+    assert!(why.contains("- `test`: failure"), "{why}");
+    assert!(why.contains("- `lint [REDACTED]"), "{why}");
+    assert!(
+        why.contains("'merge now'`: success"),
+        "backticks cannot close the span: {why}"
+    );
+    assert!(why.contains("- `deploy`: other"), "{why}");
+    assert!(!why.contains("safe to merge"), "{why}");
+    assert!(!why.contains(SECRET) && !why.contains('\u{202e}'), "{why}");
+    assert!(
+        !why.contains("\nnext"),
+        "a check name stays on its line: {why}"
+    );
+    let steps = ask["steps"].to_string();
+    assert!(
+        steps.contains(&format!("`gh pr merge 7 --match-head-commit {GATED}")),
+        "{steps}"
+    );
+    assert!(ask["check"].as_str().unwrap().contains("merged at"));
+    assert!(ask["cost"].as_str().is_some_and(|c| !c.is_empty()));
+    assert!(w.fake.calls_named("supersede_escalation").is_empty());
+
+    let recorded = w.record().ask.expect("recorded in delivery.json");
+    assert_eq!(recorded.kind, AskKind::Merge);
+    assert_eq!(
+        recorded.id.as_deref(),
+        Some(w.fake.escalations()[0].id.as_str())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restarted_watch_raises_no_second_ask() {
+    let w = in_review("", Vec::new()).await;
+    w.forge.answer(Ok(open(GATED)));
+    // The runner stops mid-watch, after the ask was raised.
+    let stopped = tokio::time::timeout(Duration::from_secs(12 * 60), w.watch()).await;
+    assert!(stopped.is_err(), "still watching");
+    assert_eq!(w.fake.calls_named("escalate_issue").len(), 1);
+    assert!(w.record().ask.is_some());
+
+    w.forge.answer(Ok(open(GATED)));
+    w.forge.answer(Ok(merged()));
+    assert!(matches!(w.watch().await, WatchEnd::Merged { .. }));
+    assert_eq!(w.fake.calls_named("escalate_issue").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_moved_head_supersedes_the_ask_and_the_close_waits_for_the_person() {
+    let w = in_review("[handoff]\nafter_merge = \"close\"\n", Vec::new()).await;
+    w.forge.answer(Ok(open(GATED))); //  0 min: ask to merge
+    w.forge.answer(Ok(open(MOVED))); //  5 min: moved: note, ask replaced
+    w.forge.answer(Ok(open(MOVED))); // 10 min: nothing new
+    w.forge.answer(Ok(open(GATED))); // 15 min: back at the gated commit: ask to merge again
+    w.forge.answer(Ok(merged())); //    20 min: merged; the close waits for the person
+    let person = async {
+        tokio::time::sleep(Duration::from_secs(27 * 60)).await;
+        let open = w.open_ids();
+        assert_eq!(open.len(), 1, "one open ask at a time");
+        w.fake.decide_escalation(&open[0]);
+    };
+    let (end, ()) = tokio::join!(w.watch(), person);
+    assert!(matches!(end, WatchEnd::Merged { .. }));
+
+    assert_eq!(w.fake.calls_named("escalate_issue").len(), 1);
+    let supersedes = w.fake.calls_named("supersede_escalation");
+    assert_eq!(supersedes.len(), 2);
+    let escalations = w.fake.escalations();
+    assert_eq!(supersedes[0].args["id"], escalations[0].id.as_str());
+    assert!(
+        supersedes[0].args["reason"]
+            .as_str()
+            .unwrap()
+            .contains("moved off the gated commit")
+    );
+    assert_eq!(supersedes[1].args["id"], escalations[1].id.as_str());
+    assert!(
+        supersedes[1].args["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("ACTION: merge ")
+    );
+
+    // Blocked at 20 and 25 minutes, closed at 30 once the person recorded it.
+    assert_eq!(w.fake.attempts_named("close_issue").len(), 3);
+    assert_eq!(w.fake.job_status("job-9"), Some("completed"));
+    let waits: Vec<_> = w
+        .fake
+        .calls_named("add_issue_note")
+        .into_iter()
+        .filter(|n| {
+            n.args["text"]
+                .as_str()
+                .unwrap()
+                .contains("closing the issue waits")
+        })
+        .collect();
+    assert_eq!(waits.len(), 1, "the wait is noted once");
+    assert_eq!(w.phase(), Phase::Done);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_while_the_close_waits_goes_on_waiting() {
+    let w = in_review("[handoff]\nafter_merge = \"close\"\n", Vec::new()).await;
+    let raised =
+        w.d.api()
+            .escalate_issue(&savvagent_runner_mcp::tower::Escalation::action(
+                "RUN-9",
+                "ACTION: merge",
+                "why",
+                vec!["merge".to_owned()],
+                "merged",
+                "none",
+            ))
+            .await
+            .unwrap();
+    let mut record = w.record();
+    record.merge_sha = Some(MERGE.to_owned());
+    record.ask = Some(OpenAsk {
+        id: savvagent_runner_mcp::tower::escalation_id(&raised),
+        kind: AskKind::Merge,
+    });
+    record.save(&w.run).unwrap();
+    let person = async {
+        tokio::time::sleep(Duration::from_secs(7 * 60)).await;
+        w.fake.decide_escalation(&w.open_ids()[0]);
+    };
+    let (end, ()) = tokio::join!(w.watch(), person);
+    assert!(matches!(end, WatchEnd::Merged { .. }));
+    assert!(w.forge.log.lock().unwrap().status_calls.is_empty());
+    assert_eq!(w.fake.attempts_named("close_issue").len(), 3);
+    assert_eq!(w.fake.job_status("job-9"), Some("completed"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pr_closed_unmerged_supersedes_the_ask_with_a_question() {
+    let w = in_review("", Vec::new()).await;
+    w.forge.answer(Ok(open(GATED)));
+    w.forge.answer(Ok(closed()));
+    assert_eq!(w.watch().await, WatchEnd::Closed);
+    let supersedes = w.fake.calls_named("supersede_escalation");
+    assert_eq!(supersedes.len(), 1);
+    assert_eq!(supersedes[0].args["kind"], "decision");
+    let reason = supersedes[0].args["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("DECISION: ") && reason.contains("closed without being merged"),
+        "{reason}"
+    );
+    assert!(w.record().ask.is_none());
+    assert_eq!(
+        w.fake.failure_of("job-9"),
+        Some(("OTHER".to_owned(), "PR closed by reviewer".to_owned()))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closed_pr_whose_ask_is_no_longer_open_still_fails_the_job() {
+    let w = in_review("", Vec::new()).await;
+    w.run.set_phase(Phase::Failed, T0).unwrap();
+    let mut record = w.record();
+    record.ask = Some(OpenAsk {
+        id: Some("00000000-0000-4000-8000-000000000099".to_owned()),
+        kind: AskKind::Merge,
+    });
+    record.save(&w.run).unwrap();
+    w.forge.answer(Ok(closed()));
+    assert_eq!(w.watch().await, WatchEnd::Closed);
+    assert_eq!(w.fake.attempts_named("supersede_escalation").len(), 1);
+    assert!(w.record().ask.is_none(), "refused for good: cleared");
+    assert_eq!(
+        w.fake.failure_of("job-9").map(|f| f.0),
+        Some("OTHER".to_owned())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ungated_merge_replaces_the_open_ask() {
+    let w = in_review("", Vec::new()).await;
+    w.forge.answer(Ok(open(GATED)));
+    w.forge.answer(Ok(PrStatus {
+        state: PrState::Merged {
+            merge_sha: MERGE.to_owned(),
+        },
+        head_sha: MOVED.to_owned(),
+        base: "main".to_owned(),
+    }));
+    assert!(matches!(w.watch().await, WatchEnd::MergedUngated { .. }));
+    assert_eq!(
+        w.fake.calls_named("escalate_issue").len(),
+        1,
+        "only the merge ask"
+    );
+    let supersedes = w.fake.calls_named("supersede_escalation");
+    assert_eq!(supersedes.len(), 1);
+    assert!(
+        supersedes[0].args["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Check the merged code")
+    );
+    assert_eq!(w.open_ids().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_ask_is_retried_at_the_next_check_without_failing_the_job() {
+    let w = in_review("", Vec::new()).await;
+    *w.forge.checks_unreadable.lock().unwrap() = true;
+    w.fake.refuse_tool("escalate_issue", "invalid_argument");
+    for _ in 0..3 {
+        w.forge.answer(Ok(open(GATED)));
+    }
+    w.forge.answer(Ok(merged()));
+    let tracker = async {
+        tokio::time::sleep(Duration::from_secs(6 * 60)).await;
+        w.fake.allow_tool("escalate_issue");
+    };
+    let (end, ()) = tokio::join!(w.watch(), tracker);
+    assert!(matches!(end, WatchEnd::Merged { .. }));
+    // Refused at 0 and 5 minutes, raised at 10, nothing more at 15.
+    let attempts = w.fake.attempts_named("escalate_issue");
+    assert_eq!(attempts.len(), 3);
+    assert_eq!(w.fake.escalations().len(), 1);
+    let why = attempts[2].args["why"].as_str().unwrap();
+    assert!(why.contains("could not be read"), "{why}");
+    assert!(w.fake.failure_of("job-9").is_none());
+    assert_eq!(w.phase(), Phase::Done);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pr_that_moved_before_any_ask_is_only_noted() {
+    let w = in_review("", Vec::new()).await;
+    w.forge.answer(Ok(open(MOVED)));
+    w.forge.answer(Ok(open(MOVED)));
+    w.forge.answer(Ok(closed()));
+    assert_eq!(w.watch().await, WatchEnd::Closed);
+    assert!(w.fake.attempts_named("escalate_issue").is_empty());
+    assert!(w.fake.attempts_named("supersede_escalation").is_empty());
+    let notes = w.fake.calls_named("add_issue_note");
+    assert_eq!(notes.len(), 1);
+    assert!(
+        notes[0].args["text"]
+            .as_str()
+            .unwrap()
+            .contains("will not merge it")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_escalation_list_keeps_the_close_waiting() {
+    let w = in_review("[handoff]\nafter_merge = \"close\"\n", Vec::new()).await;
+    w.forge.answer(Ok(open(GATED)));
+    w.forge.answer(Ok(merged()));
+    w.fake.refuse_tool("list_escalations", "insufficient_scope");
+    let person = async {
+        tokio::time::sleep(Duration::from_secs(12 * 60)).await;
+        w.fake.allow_tool("list_escalations");
+        w.fake.decide_escalation(&w.open_ids()[0]);
+    };
+    let (end, ()) = tokio::join!(w.watch(), person);
+    assert!(matches!(end, WatchEnd::Merged { .. }));
+    // Blocked at 5 and 10 minutes with the list refused, closed at 15.
+    assert_eq!(w.fake.attempts_named("close_issue").len(), 3);
+    assert_eq!(w.fake.job_status("job-9"), Some("completed"));
+    assert!(w.fake.failure_of("job-9").is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ask_tracker_will_not_let_the_runner_replace_stays_tracked_and_is_noted() {
+    let w = in_review("[handoff]\nafter_merge = \"close\"\n", Vec::new()).await;
+    w.forge.answer(Ok(open(GATED)));
+    w.forge.answer(Ok(open(MOVED)));
+    w.forge.answer(Ok(open(GATED)));
+    w.forge.answer(Ok(merged()));
+    w.fake
+        .refuse_tool("supersede_escalation", "too_many_supersedes");
+    let person = async {
+        tokio::time::sleep(Duration::from_secs(22 * 60)).await;
+        w.fake.decide_escalation(&w.open_ids()[0]);
+    };
+    let (end, ()) = tokio::join!(w.watch(), person);
+    assert!(matches!(end, WatchEnd::Merged { .. }));
+    // One ask only: the refusals neither forget it nor raise another beside it.
+    assert_eq!(w.fake.calls_named("escalate_issue").len(), 1);
+    assert_eq!(w.fake.escalations().len(), 1);
+    let stale: Vec<String> = w
+        .fake
+        .calls_named("add_issue_note")
+        .into_iter()
+        .map(|n| n.args["text"].as_str().unwrap().to_owned())
+        .filter(|t| t.contains("could not replace its open action"))
+        .collect();
+    assert_eq!(stale.len(), 2, "moved, then back: {stale:?}");
+    assert!(stale[0].contains("too_many_supersedes"), "{}", stale[0]);
+    assert!(
+        stale[0].contains("merge request no longer applies"),
+        "{}",
+        stale[0]
+    );
+    // Back at the gated commit, the note itself carries the merge request.
+    assert!(
+        stale[1].contains(&format!("`gh pr merge 7 --match-head-commit {GATED}")),
+        "{}",
+        stale[1]
+    );
+    // The close waited on the tracked ask until the person recorded it.
+    assert_eq!(w.fake.job_status("job-9"), Some("completed"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closed_prs_ask_is_replaced_after_a_brief_outage() {
+    let w = in_review("", Vec::new()).await;
+    w.forge.answer(Ok(open(GATED)));
+    w.forge.answer(Ok(closed()));
+    let outage = async {
+        tokio::time::sleep(Duration::from_secs(4 * 60)).await;
+        w.fake.set_reachable(false);
+        tokio::time::sleep(Duration::from_secs(5 * 60)).await;
+        w.fake.set_reachable(true);
+    };
+    let (end, ()) = tokio::join!(w.watch(), outage);
+    assert_eq!(end, WatchEnd::Closed);
+    assert_eq!(w.fake.attempts_named("supersede_escalation").len(), 2);
+    assert_eq!(w.fake.calls_named("supersede_escalation").len(), 1);
+    assert!(w.record().ask.is_none());
+    assert_eq!(
+        w.open_ids().len(),
+        1,
+        "only the question about the closed PR"
+    );
+    assert_eq!(
+        w.fake.failure_of("job-9").map(|f| f.0),
+        Some("OTHER".to_owned())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn checks_read_only_in_part_say_so() {
+    let w = in_review("", Vec::new()).await;
+    *w.forge.checks_unread.lock().unwrap() = Some("check runs");
+    w.forge.answer(Ok(open(GATED)));
+    w.forge.answer(Ok(merged()));
+    assert!(matches!(w.watch().await, WatchEnd::Merged { .. }));
+    let ask = &w.fake.calls_named("escalate_issue")[0].args;
+    let why = ask["why"].as_str().unwrap();
+    assert!(why.contains("the check runs could not be read"), "{why}");
+    assert!(!why.contains("none reported"), "{why}");
 }
