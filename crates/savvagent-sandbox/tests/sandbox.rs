@@ -571,6 +571,25 @@ fn terminate_asks_the_command_to_stop() {
     child.terminate().expect("terminate again");
 }
 
+/// SIGKILLs every live process of the slot uid when dropped, so a failed stop test doesn't leave a
+/// setsid escapee looping on the host. The runner's user owns the slot's user namespace, so it may
+/// signal them.
+struct KillSlot(u32);
+
+impl Drop for KillSlot {
+    fn drop(&mut self) {
+        for pid in live_processes_of(self.0) {
+            if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+        }
+    }
+}
+
+fn file_len(path: &Path) -> u64 {
+    fs::metadata(path).map_or(0, |m| m.len())
+}
+
 /// Wait up to 5 s for every process of the slot uid to be gone.
 fn assert_slot_empties(slot_uid: u32, what: &str) {
     let since = Instant::now();
@@ -593,6 +612,7 @@ fn assert_slot_empties(slot_uid: u32, what: &str) {
 fn a_stop_flag_set_mid_run_kills_the_command_and_everything_it_started() {
     let f = fixture(38);
     let slot_uid = f.exec.config().slot.uid;
+    let _reap = KillSlot(slot_uid);
     // As in the AC-4 timeout test: a setsid writer that escapes the command's session, and a
     // child that ignores SIGTERM. Each announces itself with a file.
     let script = "setsid sh -c 'while :; do echo >> tick; sleep 0.1; done' & \
@@ -604,16 +624,15 @@ fn a_stop_flag_set_mid_run_kills_the_command_and_everything_it_started() {
 
     let tick = f.workspace.join("tick");
     let stubborn = f.workspace.join("stubborn");
-    let tick_len = move || fs::metadata(&tick).map_or(0, |m| m.len());
     // Set the flag once both background processes are running, or after 60 s regardless, so a
     // command that never got that far fails the assertions below instead of hanging the test.
     let tripper = {
         let stop = Arc::clone(&stop);
-        let tick_len = tick_len.clone();
+        let tick = tick.clone();
         thread::spawn(move || {
             let started = Instant::now();
             let ready = loop {
-                if tick_len() > 0 && stubborn.exists() {
+                if file_len(&tick) > 0 && stubborn.exists() {
                     break true;
                 }
                 if started.elapsed() > Duration::from_secs(60) {
@@ -640,9 +659,9 @@ fn a_stop_flag_set_mid_run_kills_the_command_and_everything_it_started() {
         returned.duration_since(tripped)
     );
     assert_slot_empties(slot_uid, "the stop");
-    let first = tick_len();
+    let first = file_len(&tick);
     thread::sleep(Duration::from_millis(800));
-    assert_eq!(first, tick_len(), "a process outlived the stop");
+    assert_eq!(first, file_len(&tick), "a process outlived the stop");
 }
 
 // RUN-59 AC-3: a flag already set when `Executor::run` is called stops the command at once.
@@ -650,6 +669,7 @@ fn a_stop_flag_set_mid_run_kills_the_command_and_everything_it_started() {
 fn a_stop_flag_set_before_run_stops_the_command_at_once() {
     let f = fixture(39);
     let slot_uid = f.exec.config().slot.uid;
+    let _reap = KillSlot(slot_uid);
     let req = ExecRequest::new("sleep", &f.workspace, Duration::from_secs(600))
         .args(["300"])
         .stop_on(Arc::new(AtomicBool::new(true)));
@@ -668,6 +688,8 @@ fn a_stop_flag_set_before_run_stops_the_command_at_once() {
 #[test]
 fn a_stop_flag_never_set_leaves_the_result_unchanged() {
     let f = fixture(40);
+    let slot_uid = f.exec.config().slot.uid;
+    let _reap = KillSlot(slot_uid);
     let script = "echo done; exit 3";
     let plain = ExecRequest::new("sh", &f.workspace, Duration::from_secs(600)).args(["-c", script]);
     let flagged = ExecRequest::new("sh", &f.workspace, Duration::from_secs(600))
@@ -690,6 +712,7 @@ fn a_stop_flag_never_set_leaves_the_result_unchanged() {
         with_took < without_took + Duration::from_secs(5),
         "with a flag {with_took:?}, without {without_took:?}"
     );
+    assert_slot_empties(slot_uid, "the command exited");
 }
 
 #[test]
