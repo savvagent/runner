@@ -13,6 +13,8 @@ use std::net::TcpListener;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -529,6 +531,130 @@ fn ac4_timeout_kills_the_command_and_everything_it_started() {
     let first = tick_len();
     thread::sleep(Duration::from_millis(800));
     assert_eq!(first, tick_len(), "a process outlived the timeout");
+}
+
+/// Waits until no live process of `uid` is left, failing after `within`.
+fn wait_for_no_processes_of(uid: u32, within: Duration, what: &str) {
+    let since = Instant::now();
+    loop {
+        let left = live_processes_of(uid);
+        if left.is_empty() {
+            return;
+        }
+        assert!(
+            since.elapsed() < within,
+            "still running {within:?} after {what}: slot processes {left:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// RUN-23: a request's stop flag kills the whole sandbox through `Executor::run`, escapees
+// included, long before its timeout.
+#[test]
+fn stop_on_kills_the_command_and_everything_it_started_through_run() {
+    let f = fixture(38);
+    let slot_uid = f.exec.config().slot.uid;
+    // As in the timeout test: the writer appends (RUN-17) and each background process announces
+    // itself with a file.
+    let script = "setsid sh -c 'while :; do echo >> tick; sleep 0.1; done' & \
+                  sh -c 'trap \"\" TERM HUP; : > stubborn; sleep 300' & sleep 300";
+    let stop = Arc::new(AtomicBool::new(false));
+    let req = ExecRequest::new("sh", &f.workspace, Duration::from_secs(600))
+        .args(["-c", script])
+        .stop_on(Arc::clone(&stop));
+
+    let tick = f.workspace.join("tick");
+    let stubborn = f.workspace.join("stubborn");
+    let tick_len = {
+        let tick = tick.clone();
+        move || fs::metadata(&tick).map_or(0, |m| m.len())
+    };
+    let setter = {
+        let stop = Arc::clone(&stop);
+        let tick_len = tick_len.clone();
+        thread::spawn(move || {
+            // Sandbox setup is slow on a loaded host; give it plenty of room (RUN-17).
+            let started = Instant::now();
+            let announced = loop {
+                if tick_len() > 0 && stubborn.exists() {
+                    break true;
+                }
+                if started.elapsed() > Duration::from_secs(60) {
+                    break false;
+                }
+                thread::sleep(Duration::from_millis(20));
+            };
+            // Set the flag either way, so a failure here doesn't hold `run` for 600 s.
+            stop.store(true, Ordering::SeqCst);
+            (announced, Instant::now())
+        })
+    };
+
+    let out = run(&f, &req);
+    let returned = Instant::now();
+    let (announced, set_at) = setter.join().expect("stop setter");
+    assert!(
+        announced,
+        "the background processes never announced themselves"
+    );
+    assert_eq!(out.status, ExecStatus::Signaled(9));
+    assert!(
+        returned.duration_since(set_at) < Duration::from_secs(10),
+        "run returned {:?} after the flag was set",
+        returned.duration_since(set_at)
+    );
+    wait_for_no_processes_of(slot_uid, Duration::from_secs(5), "the stop");
+    let first = tick_len();
+    assert!(first > 0, "the writer never ticked");
+    thread::sleep(Duration::from_millis(800));
+    assert_eq!(first, tick_len(), "a process outlived the stop");
+}
+
+// RUN-23: a flag already set when `run` starts stops the command at once.
+#[test]
+fn stop_on_set_before_run_kills_the_command() {
+    let f = fixture(39);
+    let slot_uid = f.exec.config().slot.uid;
+    let stop = Arc::new(AtomicBool::new(true));
+    let req = ExecRequest::new("sleep", &f.workspace, Duration::from_secs(600))
+        .args(["300"])
+        .stop_on(stop);
+    let started = Instant::now();
+    let out = run(&f, &req);
+    assert_eq!(out.status, ExecStatus::Signaled(9));
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    wait_for_no_processes_of(slot_uid, Duration::from_secs(5), "the stop");
+}
+
+// RUN-23: a flag that is never set changes nothing about a command that ends on its own.
+#[test]
+fn stop_on_never_set_leaves_the_command_alone() {
+    let f = fixture(40);
+    let script = "echo done; exit 3";
+    let plain = ExecRequest::new("sh", &f.workspace, Duration::from_secs(600)).args(["-c", script]);
+    let started = Instant::now();
+    let without = run(&f, &plain);
+    let without_took = started.elapsed();
+    assert_eq!(without.status, ExecStatus::Exited(3));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let req = plain.clone().stop_on(Arc::clone(&stop));
+    let started = Instant::now();
+    let out = run(&f, &req);
+    let took = started.elapsed();
+    assert_eq!(out.status, ExecStatus::Exited(3));
+    assert_eq!(stdout(&out), "done\n");
+    assert!(!stop.load(Ordering::SeqCst));
+    // Sandbox setup time varies on a loaded host: allow generous slack over the flagless run.
+    assert!(
+        took < without_took + Duration::from_secs(10) && took < Duration::from_secs(60),
+        "with a flag {took:?}, without {without_took:?}"
+    );
 }
 
 #[test]
