@@ -2,6 +2,8 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use savvagent_runner_config::RunnerConfig;
@@ -22,13 +24,16 @@ pub(crate) const SANDBOX_FAILED: i32 = 125;
 
 /// What every repo command gets in the sandbox besides its cwd: the environment, the egress
 /// allowlist and any extra directories to expose, writable or read-only (a toolchain under the
-/// runner's home, say).
+/// runner's home, say), and the job's stop flag.
 #[derive(Debug, Clone)]
 pub struct SandboxCommand {
     pub env: EnvPolicy,
     pub egress: EgressAllowlist,
     pub expose: Vec<PathBuf>,
     pub expose_read_only: Vec<PathBuf>,
+    /// The slot's stop flag: once it is true, a running command's sandbox is killed
+    /// ([`ExecRequest::stop_on`]) instead of running to its timeout.
+    pub stop: Option<Arc<AtomicBool>>,
 }
 
 impl SandboxCommand {
@@ -39,6 +44,7 @@ impl SandboxCommand {
             egress: EgressAllowlist::new(),
             expose: Vec::new(),
             expose_read_only: Vec::new(),
+            stop: None,
         }
     }
 
@@ -56,6 +62,9 @@ impl SandboxCommand {
         }
         for dir in &self.expose_read_only {
             req = req.expose_read_only(dir.clone());
+        }
+        if let Some(stop) = &self.stop {
+            req = req.stop_on(Arc::clone(stop));
         }
         req
     }
@@ -290,6 +299,7 @@ mod tests {
                 .expect("egress rule"),
             expose: vec![PathBuf::from("/srv/rw")],
             expose_read_only: vec![PathBuf::from("/opt/rustup")],
+            stop: Some(Arc::new(AtomicBool::new(false))),
         };
         let req = command.shell(Path::new("/w"), Duration::from_secs(5), "true", &[]);
         let debug = format!("{req:?}");
@@ -299,6 +309,10 @@ mod tests {
         assert!(
             debug.contains("expose_read_only: [\"/opt/rustup\"]"),
             "{debug}"
+        );
+        assert!(
+            debug.contains("stop: true"),
+            "the stop flag is carried: {debug}"
         );
     }
 

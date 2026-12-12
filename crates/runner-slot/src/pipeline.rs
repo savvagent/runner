@@ -495,6 +495,10 @@ impl Pipeline {
         {
             cleanup.worktree = Some((worktree.clone(), branch.clone()));
         }
+        // A lost claim killed the bootstrap or the baseline gate: not a red baseline.
+        if self.lost() {
+            return Ended::Lost;
+        }
         if err.failure_kind() == savvagent_runner_prepare::FailureKind::GateFailed {
             let detail = self.run.redact_text(&err.to_string());
             tracing::warn!(job = %self.job, %detail, "the baseline is red");
@@ -533,10 +537,13 @@ impl Pipeline {
         cleanup.cache = Some(cache.clone());
         // One command for every repository command of the job: bootstrap, gates, evidence. The
         // host configuration checked the egress rules at startup, so this fails only on a bug.
-        let command = match self.repo.sandbox.command(&cache) {
+        let mut command = match self.repo.sandbox.command(&cache) {
             Ok(command) => command,
             Err(err) => return self.tool_error("prepare", &err),
         };
+        // A lost claim kills whatever repository command is running (a quick or full gate, a
+        // bootstrap, an evidence command) instead of letting it run to its own timeout.
+        command.stop = Some(self.flag.shared());
         let slug = attempt_slug(&branch_slug(&info.title), self.attempts);
         let worktree = run.dir().join("wt");
         let prepared = match workshop.prepare(&PrepareInputs {
@@ -725,6 +732,10 @@ impl Pipeline {
                     now: OffsetDateTime::now_utc(),
                 });
                 drop(sandbox);
+                // A lost claim killed the gate: its verdict says nothing about the change.
+                if self.lost() {
+                    return Ended::Lost;
+                }
                 let mut delivery = match verdict {
                     Ok(Verdict::Deliver(mut delivery)) => {
                         delivery.follow_ups.splice(0..0, carried.drain(..));
@@ -790,8 +801,8 @@ impl Pipeline {
                     }
                     Next::End(ended) => return ended,
                 }
-                // Past this point a lost claim is a documented window: a running gate or push
-                // is not interrupted.
+                // From here a lost claim kills the full gate's sandbox, and deliver checks it
+                // again right before the push (`DeliverStep::Stopped`).
                 if self.lost() {
                     return Ended::Lost;
                 }
@@ -819,6 +830,7 @@ impl Pipeline {
                         forge: &*self.repo.forge,
                         gate: &mut *gate,
                         now: &OffsetDateTime::now_utc,
+                        stop: &|| self.lost(),
                     },
                     &delivery,
                 );
@@ -852,6 +864,9 @@ impl Pipeline {
                     Ok(DeliverStep::Fail { kind, note }) => {
                         return self.failed(kind, note, "delivery failed");
                     }
+                    Ok(DeliverStep::Stopped) => return Ended::Lost,
+                    // The stop's kill can surface as an error (the gate's sandbox, say).
+                    Err(_) if self.lost() => return Ended::Lost,
                     Err(err) => return self.tool_error("deliver", &err),
                 }
             }

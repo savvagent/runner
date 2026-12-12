@@ -287,11 +287,16 @@ impl Forge for FakeForge {
 pub struct ScriptedGate {
     pub exits: VecDeque<i32>,
     pub runs: usize,
+    /// Tripped while the gate runs: the slot's stop arrives mid-gate.
+    pub trips: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl FullGate for ScriptedGate {
     fn run(&mut self, _root: &Path, _config: &RunnerConfig) -> Result<FullGateRun, DeliverError> {
         self.runs += 1;
+        if let Some(flag) = &self.trips {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let code = self.exits.pop_front().expect("a scripted gate exit");
         Ok(FullGateRun {
             status: ExecStatus::Exited(code),

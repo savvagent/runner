@@ -174,12 +174,53 @@ pub enum Quick {
     Green,
     /// Red: `EVIDENCE_TEST` failed, a failure the baseline did not have.
     Red,
+    /// Runs until the command's stop flag trips (as the sandbox does, it is then killed), or
+    /// for [`HANG_CAP`] of real time.
+    HangsUntilStopped,
+}
+
+/// The longest a hanging fake gate runs when nothing stops it, in real time.
+pub const HANG_CAP: Duration = Duration::from_secs(30);
+
+/// How a hanging fake gate ended.
+#[derive(Debug, Clone, Copy)]
+pub struct GateEnd {
+    /// `quick` or `full`.
+    pub gate: &'static str,
+    /// When it began, in real time.
+    pub started: Instant,
+    /// When it ended, in real time.
+    pub ended: Instant,
+    /// Whether its stop flag ended it (false: it ran to [`HANG_CAP`]).
+    pub stopped: bool,
+}
+
+/// Waits like a sandboxed command whose request carries `stop`: until the flag trips (the
+/// sandbox is killed) or [`HANG_CAP`] passes. Polls as often as the real executor does.
+fn hang(gate: &'static str, stop: Option<&Arc<AtomicBool>>, ends: &Mutex<Vec<GateEnd>>) -> bool {
+    let started = Instant::now();
+    let stopped = loop {
+        if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+            break true;
+        }
+        if started.elapsed() >= HANG_CAP {
+            break false;
+        }
+        std::thread::sleep(savvagent_sandbox::STOP_POLL);
+    };
+    ends.lock().unwrap().push(GateEnd {
+        gate,
+        started,
+        ended: Instant::now(),
+        stopped,
+    });
+    stopped
 }
 
 fn junit(outcome: Quick) -> TestResults {
     let xml = match outcome {
         Quick::Green => "<testsuite><testcase classname=\"slot\" name=\"evidence\"/></testsuite>",
-        Quick::Red => {
+        Quick::Red | Quick::HangsUntilStopped => {
             "<testsuite><testcase classname=\"slot\" name=\"evidence\"><failure/></testcase></testsuite>"
         }
     };
@@ -193,6 +234,12 @@ pub struct FakeWorkshop {
     home_root: PathBuf,
     pub quick: Mutex<VecDeque<Quick>>,
     pub full_exits: Arc<Mutex<VecDeque<i32>>>,
+    /// The next full gate hangs until it is stopped.
+    pub full_hangs: Arc<AtomicBool>,
+    /// Every hanging gate that ended, and how.
+    pub gate_ends: Arc<Mutex<Vec<GateEnd>>>,
+    /// The hanging gates running now.
+    pub gates_hanging: Arc<AtomicUsize>,
     pub discarded: Mutex<Vec<String>>,
     pub homes_released: Mutex<Vec<PathBuf>>,
     /// The job caches released, apart from the homes.
@@ -212,6 +259,9 @@ impl FakeWorkshop {
             home_root,
             quick: Mutex::new(VecDeque::new()),
             full_exits: Arc::new(Mutex::new(VecDeque::new())),
+            full_hangs: Arc::new(AtomicBool::new(false)),
+            gate_ends: Arc::new(Mutex::new(Vec::new())),
+            gates_hanging: Arc::new(AtomicUsize::new(0)),
             discarded: Mutex::new(Vec::new()),
             homes_released: Mutex::new(Vec::new()),
             caches_released: Mutex::new(Vec::new()),
@@ -324,7 +374,10 @@ impl Workshop for FakeWorkshop {
             .lock()
             .unwrap()
             .push(("gate", command.clone()));
-        Box::new(ScriptedSandbox { shop: self })
+        Box::new(ScriptedSandbox {
+            shop: self,
+            stop: command.stop.clone(),
+        })
     }
 
     fn full_gate<'a>(&'a self, command: &'a SandboxCommand) -> Box<dyn FullGate + 'a> {
@@ -334,6 +387,10 @@ impl Workshop for FakeWorkshop {
             .push(("full", command.clone()));
         Box::new(ScriptedFullGate {
             exits: Arc::clone(&self.full_exits),
+            hangs: Arc::clone(&self.full_hangs),
+            ends: Arc::clone(&self.gate_ends),
+            hanging: Arc::clone(&self.gates_hanging),
+            stop: command.stop.clone(),
         })
     }
 
@@ -389,6 +446,7 @@ impl Workshop for FakeWorkshop {
 
 struct ScriptedSandbox<'a> {
     shop: &'a FakeWorkshop,
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl GateSandbox for ScriptedSandbox<'_> {
@@ -410,6 +468,15 @@ impl GateSandbox for ScriptedSandbox<'_> {
             .unwrap()
             .pop_front()
             .unwrap_or(Quick::Green);
+        if matches!(outcome, Quick::HangsUntilStopped) {
+            self.shop.gates_hanging.fetch_add(1, Ordering::SeqCst);
+            let stopped = hang("quick", self.stop.as_ref(), &self.shop.gate_ends);
+            self.shop.gates_hanging.fetch_sub(1, Ordering::SeqCst);
+            if stopped {
+                // As `ExecutorSandbox` answers a gate its stop killed.
+                return Err(VerifyError::Stopped);
+            }
+        }
         let results = junit(outcome);
         let failures = results
             .failed()
@@ -441,10 +508,25 @@ impl GateSandbox for ScriptedSandbox<'_> {
 
 struct ScriptedFullGate {
     exits: Arc<Mutex<VecDeque<i32>>>,
+    hangs: Arc<AtomicBool>,
+    ends: Arc<Mutex<Vec<GateEnd>>>,
+    hanging: Arc<AtomicUsize>,
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl FullGate for ScriptedFullGate {
     fn run(&mut self, _root: &Path, _config: &RunnerConfig) -> Result<FullGateRun, DeliverError> {
+        if self.hangs.swap(false, Ordering::SeqCst) {
+            self.hanging.fetch_add(1, Ordering::SeqCst);
+            let stopped = hang("full", self.stop.as_ref(), &self.ends);
+            self.hanging.fetch_sub(1, Ordering::SeqCst);
+            if stopped {
+                return Ok(FullGateRun {
+                    status: ExecStatus::Signaled(9),
+                    log: b"status: killed by signal 9\n".to_vec(),
+                });
+            }
+        }
         let code = self.exits.lock().unwrap().pop_front().unwrap_or(0);
         Ok(FullGateRun {
             status: ExecStatus::Exited(code),

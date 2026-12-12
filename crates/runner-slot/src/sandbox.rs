@@ -97,6 +97,7 @@ impl RepoSandbox {
             egress: self.allowlist()?,
             expose: Vec::new(),
             expose_read_only: self.expose.clone(),
+            stop: None,
         })
     }
 }
