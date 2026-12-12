@@ -335,6 +335,29 @@ pub struct NewIssue {
     pub spec: IssueSpec,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub body: String,
+    /// Files the issue held (SVC-310): its job is not ready, so nobody claims it, until a person
+    /// releases the hold. `None` files it ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<Hold>,
+}
+
+/// A hold on a newly filed issue, with the runner's reason for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hold {
+    pub reason: String,
+}
+
+/// The reason every follow-up the runner files is held for: it is an untriaged runner follow-up.
+pub const FOLLOW_UP_HOLD_REASON: &str = "Untriaged runner follow-up: the runner filed it from an \
+     agent's report, so it waits for a person to triage it before any job on it is claimed";
+
+impl Hold {
+    /// The hold on a follow-up the runner files ([`FOLLOW_UP_HOLD_REASON`]).
+    pub fn untriaged_follow_up() -> Self {
+        Self {
+            reason: FOLLOW_UP_HOLD_REASON.to_owned(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

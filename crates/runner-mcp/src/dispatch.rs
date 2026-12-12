@@ -7,7 +7,9 @@
 //!
 //! While the endpoint is unreachable, dispatch backs off (5 s doubling to 5 minutes); with no
 //! claimable job it polls every minute. A refused `claim_jobs` (someone else took the job, its
-//! issue closed, a lost race) moves on to the next ready job.
+//! issue closed, a lost race) moves on to the next ready job. So does one refused `job_held` (a
+//! person has not released the job's hold yet, SVC-310): that is no work, not an error, and it is
+//! logged once per job, not on every poll.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -159,6 +161,8 @@ pub struct Dispatcher {
     board: Arc<SlotBoard>,
     /// True once [`Dispatcher::stop_claiming`] was called; a slot waiting for work watches it.
     stopped: tokio::sync::watch::Sender<bool>,
+    /// Jobs a `claim_jobs` was refused `job_held` for, already logged.
+    held_logged: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl Dispatcher {
@@ -202,6 +206,7 @@ impl Dispatcher {
             runner_name,
             board,
             stopped: tokio::sync::watch::Sender::new(false),
+            held_logged: std::sync::Mutex::default(),
         })
     }
 
@@ -365,6 +370,19 @@ impl Dispatcher {
             .await
         {
             Ok(claimed) => claimed,
+            // Held until a person triages it: no work here, not an error. Logged the first time
+            // only, as the idle poll asks again every minute.
+            Err(err) if err.is_job_held() => {
+                let first = self
+                    .held_logged
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(job.id.clone());
+                if first {
+                    tracing::info!(job = %job.id, "job is held; leaving it for a person to release");
+                }
+                return Ok(Attempt::Next);
+            }
             // Someone else got it, or it moved on: try the next job.
             Err(err)
                 if err.is_claim_refusal()

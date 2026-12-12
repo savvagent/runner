@@ -4,7 +4,7 @@
 
 use savvagent_run_store::Run;
 use savvagent_runner_config::RunnerConfig;
-use savvagent_runner_mcp::tower::Escalation;
+use savvagent_runner_mcp::tower::{Escalation, Hold};
 use savvagent_runner_mcp::{DispatchError, Dispatcher};
 use savvagent_runner_verify::triage::Prefixes;
 
@@ -12,9 +12,9 @@ use crate::DeliverError;
 use crate::record::DeliveryRecord;
 
 /// Sends what [`deliver`](crate::deliver) left in `delivery.json` for `job` (in review):
-/// `record_evidence` for each check, `file_issue` for each follow-up (each new one gets a
-/// decision escalation, so a person triages it before anyone works on it), then a note that the
-/// PR is in review.
+/// `record_evidence` for each check, `file_issue` for each follow-up (filed held, and each new
+/// one gets a decision escalation, so a person triages it before anyone works on it), then a
+/// note that the PR is in review.
 pub async fn send_delivery(
     dispatcher: &Dispatcher,
     job: &str,
@@ -50,7 +50,11 @@ pub async fn send_delivery(
         record.follow_up_in_flight = true;
         record.save(run)?;
         let number = record.follow_ups_filed + 1;
-        let issue = &record.follow_ups[record.follow_ups_filed];
+        // Every follow-up is filed held, so no job on it is claimed before a person triages it
+        // (also one a `delivery.json` from before holds recorded without one).
+        let mut issue = record.follow_ups[record.follow_ups_filed].clone();
+        issue.hold = Some(Hold::untriaged_follow_up());
+        let issue = &issue;
         // Tracker refusing the request itself (`invalid_argument`) would refuse every retry:
         // note it and go on, so the review note and the PR watcher are never held up by it.
         match api.file_issue(issue).await {

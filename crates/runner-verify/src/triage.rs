@@ -8,7 +8,8 @@
 use savvagent_run_store::Run;
 use savvagent_runner_config::RunnerConfig;
 use savvagent_runner_mcp::tower::{
-    Check, Escalation, IssueSpec, IssueType, MAX_ACTION_TITLE_CHARS, NewIssue, Priority, clip_chars,
+    Check, Escalation, Hold, IssueSpec, IssueType, MAX_ACTION_TITLE_CHARS, NewIssue, Priority,
+    clip_chars,
 };
 
 /// Tracker's bounds on a decision's options: 2 to 5 labels of at most 80 characters.
@@ -267,6 +268,7 @@ pub fn follow_up_issue(f: &FollowUp, target: &FileTarget, run: &Run, reason: &st
             quote(&title),
             quote(&outbound(run, &f.why)),
         ),
+        hold: Some(Hold::untriaged_follow_up()),
     }
 }
 

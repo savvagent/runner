@@ -1618,6 +1618,72 @@ async fn two_follow_ups_are_filed_triaged_and_the_pr_is_still_watched() {
     host.assert_resolved_once("job-1", "RUN-70");
 }
 
+/// Every follow-up the runner files is filed held, with a reason naming it an untriaged runner
+/// follow-up: Tower's `ready` omits its job, so no slot claims it before a person triages it.
+/// The agent's words in it stay marked as the agent's and unverified.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn follow_ups_are_filed_held_and_never_claimed() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-73");
+    host.adapter.script("job-1", [two_follow_ups()]);
+    host.forge.set_mode(PrMode::MergeAfter(1));
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("awaiting-deploy")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    // Polls past the filing: the slot is free and looks for work, finding none.
+    let filed_at = host.fake.calls_named("file_issue").last().unwrap().at;
+    tokio::time::sleep(3 * MINUTE).await;
+    running.stop().await;
+
+    let filed = host.fake.calls_named("file_issue");
+    assert_eq!(filed.len(), 2);
+    for call in &filed {
+        let reason = call.args["hold"]["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.starts_with("Untriaged runner follow-up"),
+            "{:?}",
+            call.args
+        );
+        assert_eq!(reason, savvagent_runner_mcp::tower::FOLLOW_UP_HOLD_REASON);
+        let body = call.args["body"].as_str().unwrap();
+        assert!(
+            body.contains(savvagent_runner_verify::triage::AGENT_WRITTEN),
+            "{body}"
+        );
+    }
+    for key in ["RUN-901", "RUN-902"] {
+        let job = host
+            .fake
+            .job_for_issue(key)
+            .expect("a job for the follow-up");
+        assert!(
+            host.fake
+                .hold_of(&job)
+                .is_some_and(|r| r.starts_with("Untriaged runner follow-up")),
+            "{job} is held"
+        );
+        assert_eq!(host.fake.job_status(&job), Some("pending"));
+        assert!(host.fake.claim_of(&job).is_none(), "{job} never claimed");
+    }
+    let later_polls = host
+        .fake
+        .calls_named("ready")
+        .into_iter()
+        .filter(|c| c.at > filed_at)
+        .count();
+    assert!(later_polls >= 1, "the free slot polled after the filing");
+    assert!(
+        host.fake
+            .calls_named("claim_jobs")
+            .iter()
+            .all(|c| c.args["jobs"] == json!(["job-1"])),
+        "only job-1 was ever claimed"
+    );
+    host.assert_resolved_once("job-1", "RUN-73");
+}
+
 /// The `escalate_issue` calls split into the merge asks on `key` (RUN-50, merge = human) and
 /// the rest.
 fn split_merge_asks(
