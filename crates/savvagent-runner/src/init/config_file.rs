@@ -115,6 +115,34 @@ pub fn append_repo(existing: &str, repo: &NewRepo) -> Result<String, String> {
     Ok(text)
 }
 
+/// `existing` with its top-level `claude = ...` line replaced by `claude`, every other line (and
+/// comment) kept. An error when there is no such line before the first table.
+pub fn set_claude(existing: &str, claude: &Path) -> Result<String, String> {
+    let line = format!("claude = {}", quoted(path_str("claude", claude)?));
+    let mut done = false;
+    let mut in_table = false;
+    let mut out = Vec::new();
+    for current in existing.split_inclusive('\n') {
+        let trimmed = current.trim_start();
+        in_table |= trimmed.starts_with('[');
+        let is_claude = trimmed
+            .strip_prefix("claude")
+            .is_some_and(|rest| rest.trim_start().starts_with('='));
+        if !done && !in_table && is_claude {
+            out.push(line.clone());
+            out.push(if current.ends_with('\n') { "\n" } else { "" }.to_owned());
+            done = true;
+        } else {
+            out.push(current.to_owned());
+        }
+    }
+    if done {
+        Ok(out.concat())
+    } else {
+        Err("the configuration has no top-level `claude = ...` line to update".to_owned())
+    }
+}
+
 /// The configured entry for the GitHub repository `github`, if any. An entry that holds `slug`
 /// for another repository is an error naming the conflict.
 pub fn configured<'a>(
@@ -222,6 +250,32 @@ mod tests {
             trunk: "main".to_owned(),
             rust_home: None,
         }
+    }
+
+    /// AC-1: `claude` is pointed at the copy; every other line, comments included, is kept.
+    #[test]
+    fn claude_is_set_to_the_copy_and_the_rest_is_kept() {
+        let text = format!(
+            "# my runner\n{}",
+            render_new(&host(), &repo("runner", "savvagent/runner")).expect("renders")
+        );
+        let copy = Path::new("/opt/savvagent-runner/claude/2.1.341/claude");
+        let updated = set_claude(&text, copy).expect("set");
+        assert_eq!(parse(&updated).claude, copy);
+        assert!(
+            updated.starts_with("# my runner\nslots = 1\nclaude = "),
+            "{updated}"
+        );
+        assert_eq!(
+            updated.replace(
+                "\"/opt/savvagent-runner/claude/2.1.341/claude\"",
+                "\"/opt/claude/2.1.341/claude\""
+            ),
+            text
+        );
+        // Only the top-level key: a `claude` inside a table is not it.
+        assert!(set_claude("slots = 1\n[x]\nclaude = \"/a\"\n", copy).is_err());
+        assert!(set_claude("claude_x = 1\n", copy).is_err());
     }
 
     fn parse(text: &str) -> HostConfig {

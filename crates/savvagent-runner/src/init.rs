@@ -16,6 +16,7 @@
 //! A repository already configured is left as it is (configuration and clone): init says so and
 //! only runs the checks, so it is safe to run again.
 
+mod claude_copy;
 mod config_file;
 mod discover;
 mod host;
@@ -38,6 +39,7 @@ use crate::commands::printable;
 use crate::host_config::{DEFAULT_ENDPOINT, HostConfig, default_path_from_env};
 use crate::run::{RunError, client_for, ctx, refresh_token, start_session};
 
+pub use claude_copy::DEFAULT_DIR as DEFAULT_CLAUDE_DIR;
 pub use config_file::{NewHost, NewRepo};
 
 /// Something `run` will need that this host lacks, and what to do about it.
@@ -256,11 +258,11 @@ fn check_claude(claude: &Path) -> Vec<Problem> {
                 claude.display()
             ),
             fix: format!(
-                "copy claude to a directory every user can read, for example \
-                 `sudo install -D -m 0755 {} /opt/claude/{}/claude`, and set `claude` in the \
-                 configuration to the copy",
-                claude.display(),
-                savvagent_runner_agent::claude::version::MIN_SUPPORTED
+                "let init copy it to a directory every user can read and point `claude` at the \
+                 copy: `savvagent-runner init --claude-dir` (default {}; make it once with \
+                 `sudo install -d -o \"$USER\" -m 0755 {}`), or pass `--claude-dir <dir>`",
+                claude_copy::DEFAULT_DIR,
+                claude_copy::DEFAULT_DIR
             ),
         });
     }
@@ -519,6 +521,7 @@ pub fn run(
     config: Option<PathBuf>,
     runs_dir: Option<PathBuf>,
     no_browser: bool,
+    claude_dir: Option<PathBuf>,
 ) -> Result<(), RunError> {
     let cwd = std::env::current_dir().map_err(ctx("current directory"))?;
     let checkout = Checkout::find(&cwd).map_err(RunError::new)?;
@@ -706,10 +709,45 @@ pub fn run(
         Err(problem) => problems.push(problem),
     }
     problems.extend(host::check(&host::RealHost));
+    let claude = match (claude, claude_dir) {
+        (Some(claude), Some(dir)) => Some(match use_copy(&path, &claude, &dir) {
+            Ok(copy) => copy,
+            Err(problem) => {
+                problems.push(problem);
+                claude
+            }
+        }),
+        (claude, _) => claude,
+    };
     if let Some(claude) = claude {
         problems.extend(check_claude(&claude));
     }
     finish(&problems)
+}
+
+/// `init --claude-dir`: copies `claude` (the configured or discovered one) to `dir` and points
+/// `claude` in the configuration at `config` to the copy. The original install is only read.
+fn use_copy(config: &Path, claude: &Path, dir: &Path) -> Result<PathBuf, Problem> {
+    let copy = claude_copy::copy(claude, dir, discover::claude_version)?;
+    let fix = |what: String| Problem {
+        what,
+        fix: format!(
+            "set `claude = \"{}\"` in {} by hand",
+            copy.display(),
+            config.display()
+        ),
+    };
+    let text = std::fs::read_to_string(config)
+        .map_err(|err| fix(format!("cannot read {}: {err}", config.display())))?;
+    let text = config_file::set_claude(&text, &copy).map_err(fix)?;
+    config_file::write(config, &text).map_err(fix)?;
+    say(&format!(
+        "claude: copied {} to {} (0755) and set `claude` in {} to it; the original is unchanged",
+        claude.display(),
+        copy.display(),
+        config.display()
+    ));
+    Ok(copy)
 }
 
 #[cfg(test)]

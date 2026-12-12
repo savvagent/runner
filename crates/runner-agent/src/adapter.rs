@@ -21,6 +21,20 @@ pub enum AgentError {
         found: String,
         supported: String,
     },
+    /// The slot's uid cannot reach the agent's binary: `closed` is the first directory above it
+    /// (or the binary itself) that other users cannot get through or run.
+    #[error(
+        "the slot user cannot read {} (on the way to {}): copy {agent} to a directory every user \
+         can read (`savvagent-runner init --claude-dir`) or open that directory to others \
+         (`chmod o+x`)",
+        closed.display(),
+        program.display()
+    )]
+    Unreachable {
+        agent: &'static str,
+        closed: std::path::PathBuf,
+        program: std::path::PathBuf,
+    },
     /// The request or the adapter's configuration can't be used.
     #[error("invalid configuration: {0}")]
     Invalid(String),

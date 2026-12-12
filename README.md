@@ -122,10 +122,15 @@ runner's user only), or give the clone an SSH remote whose key is in the runner'
 `init` says so when the check fails.
 
 The default Claude Code install sits under `~/.local/share/claude/`, in directories only their
-owner can enter, so a slot cannot run it: `init` names the closed directory. Copy the supported
-version somewhere every user can read (`sudo install -D -m 0755
-~/.local/share/claude/versions/<version> /opt/claude/<version>/claude`) and set `claude` to the
-copy.
+owner can enter, so a slot cannot run it: `init` names the closed directory, and `run`'s
+preflight fails with "the slot user cannot read <dir>" rather than an unknown version.
+`init --claude-dir [DIR]` fixes it: it copies the supported version (mode 0755) to
+`<DIR>/<version>/claude`, making any missing directory 0755, and sets `claude` in the
+configuration to the copy; the original install is only read. `DIR` defaults to
+`/opt/savvagent-runner/claude`; make it once, owned by the runner's user, with
+`sudo install -d -o "$USER" -m 0755 /opt/savvagent-runner/claude`. A directory others can write
+is refused, and a copy the slot still cannot reach is reported with the closed directory. Run it
+again after upgrading Claude Code to a newly supported version.
 
 `run` takes jobs only from the configured repository whose checkout (or runner clone) it is started
 in; `run --all` takes them from every configured repository, in order. Started anywhere else
