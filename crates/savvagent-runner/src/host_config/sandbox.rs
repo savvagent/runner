@@ -26,6 +26,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 
 use savvagent_runner_slot::{EnvValue, RepoSandbox};
 use savvagent_sandbox::EgressAllowlist;
@@ -153,7 +154,8 @@ pub(crate) fn parse(key: &str, raw: RawSandbox) -> Result<RepoSandbox, String> {
         if !egress_rule_ok(rule) {
             return Err(format!(
                 "{key}.egress[{i}]: must be a DNS name with at least two labels (`host`, \
-                 `host:port`, `*.domain` or `*.domain:port`), not an IP address"
+                 `host:port`, `*.domain` or `*.domain:port`), not an IP address, and a \
+                 wildcard's domain must not be a public suffix (such as `co.uk` or `github.io`)"
             ));
         }
     }
@@ -222,8 +224,8 @@ fn value_rule() -> String {
 
 /// `host`, `host:port`, `*.domain` or `*.domain:port`, where the name has at least two labels
 /// (two after `*.`), each 1 to 63 letters, digits and inner `-`, and the last is not all digits
-/// (an IPv4 literal). An IPv6 literal (`[...]`) has no place here. The sandbox's own parser must
-/// accept it too.
+/// (an IPv4 literal). An IPv6 literal (`[...]`) has no place here. A wildcard's domain must not
+/// be a public suffix (`*.co.uk`, `*.github.io`). The sandbox's own parser must accept it too.
 pub(crate) fn egress_rule_ok(rule: &str) -> bool {
     if rule.trim() != rule || rule.contains('[') {
         return false;
@@ -252,7 +254,58 @@ pub(crate) fn egress_rule_ok(rule: &str) -> bool {
         && labels
             .last()
             .is_some_and(|tld| !tld.bytes().all(|b| b.is_ascii_digit()));
-    labels_ok && EgressAllowlist::new().allow(rule).is_ok()
+    labels_ok
+        && !host
+            .strip_prefix("*.")
+            .is_some_and(|suffix| is_public_suffix(&suffix.to_ascii_lowercase()))
+        && EgressAllowlist::new().allow(rule).is_ok()
+}
+
+/// The Public Suffix List (<https://publicsuffix.org/list/>), vendored as published.
+const PUBLIC_SUFFIX_LIST: &str = include_str!("public_suffix_list.dat");
+
+/// The list's rules, exact (`co.uk`), wildcard (`*.ck`, kept as `ck`) and exception (`!www.ck`,
+/// kept as `www.ck`).
+struct PublicSuffixes {
+    exact: HashSet<&'static str>,
+    wildcard: HashSet<&'static str>,
+    exception: HashSet<&'static str>,
+}
+
+static PUBLIC_SUFFIXES: LazyLock<PublicSuffixes> = LazyLock::new(|| {
+    let mut list = PublicSuffixes {
+        exact: HashSet::new(),
+        wildcard: HashSet::new(),
+        exception: HashSet::new(),
+    };
+    for line in PUBLIC_SUFFIX_LIST.lines() {
+        let rule = line.split_whitespace().next().unwrap_or("");
+        if rule.is_empty() || rule.starts_with("//") {
+            continue;
+        }
+        if let Some(rest) = rule.strip_prefix('!') {
+            list.exception.insert(rest);
+        } else if let Some(rest) = rule.strip_prefix("*.") {
+            list.wildcard.insert(rest);
+        } else {
+            list.exact.insert(rule);
+        }
+    }
+    list
+});
+
+/// Whether `name` (lowercase, no trailing dot) is itself a public suffix, so `*.name` would
+/// reach every unrelated party registered under it (`github.io`, `co.uk`). A single label is a
+/// top-level domain and always one.
+fn is_public_suffix(name: &str) -> bool {
+    let list = &*PUBLIC_SUFFIXES;
+    if list.exception.contains(name) {
+        return false;
+    }
+    let Some((_, parent)) = name.split_once('.') else {
+        return true;
+    };
+    list.exact.contains(name) || list.wildcard.contains(parent)
 }
 
 /// Absolute, with only normal components after the root, and written that way (no trailing `/`,
@@ -512,8 +565,40 @@ env = { RUSTUP_HOME = "/home/r/.rustup", CARGO_HOME = "{job_cache}/cargo", JOB =
         let err = refusal("egress = [\"index.crates.io\", \"10.0.0.1\"]");
         assert!(err.starts_with("repos[0].sandbox.egress[1]:"), "{err}");
         assert!(!err.contains("10.0.0.1"), "the value is not echoed: {err}");
+        let err = refusal("egress = [\"*.github.io\"]");
+        assert!(err.contains("public suffix"), "{err}");
         let many = format!("egress = [{}]", vec!["\"a.io\""; MAX_EGRESS + 1].join(","));
         assert!(refusal(&many).contains("at most"));
+    }
+
+    #[test]
+    fn egress_wildcards_over_public_suffixes_are_refused() {
+        for bad in [
+            "*.github.io",
+            "*.co.uk",
+            "*.CO.UK",
+            "*.co.uk:443",
+            "*.com.au",
+            "*.herokuapp.com",
+            "*.s3.amazonaws.com",
+            // `*.ck` makes every `x.ck` a public suffix.
+            "*.anything.ck",
+        ] {
+            assert!(!egress_rule_ok(bad), "{bad}");
+        }
+        for good in [
+            "*.crates.io",
+            "*.example.co.uk",
+            "*.user.github.io",
+            // An exception rule: `www.ck` is registrable.
+            "*.www.ck",
+            // Only wildcards are checked: a public suffix's own host is one host.
+            "github.io",
+        ] {
+            assert!(egress_rule_ok(good), "{good}");
+        }
+        assert!(is_public_suffix("io") && is_public_suffix("github.io"));
+        assert!(!is_public_suffix("crates.io"));
     }
 
     #[test]
