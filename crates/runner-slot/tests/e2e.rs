@@ -1597,7 +1597,8 @@ async fn two_follow_ups_are_filed_triaged_and_the_pr_is_still_watched() {
     running.stop().await;
 
     assert_eq!(host.fake.calls_named("file_issue").len(), 2);
-    let escalations = host.fake.calls_named("escalate_issue");
+    let (asks, escalations) = split_merge_asks("RUN-70", host.fake.calls_named("escalate_issue"));
+    assert_eq!(asks.len(), 1, "one merge ask (merge = human): {asks:?}");
     assert_eq!(escalations.len(), 2, "{escalations:?}");
     for (call, key) in escalations.iter().zip(["RUN-901", "RUN-902"]) {
         assert_eq!(call.args["key"], key);
@@ -1617,6 +1618,24 @@ async fn two_follow_ups_are_filed_triaged_and_the_pr_is_still_watched() {
     host.assert_resolved_once("job-1", "RUN-70");
 }
 
+/// The `escalate_issue` calls split into the merge asks on `key` (RUN-50, merge = human) and
+/// the rest.
+fn split_merge_asks(
+    key: &str,
+    calls: Vec<savvagent_runner_mcp::testkit::Call>,
+) -> (
+    Vec<savvagent_runner_mcp::testkit::Call>,
+    Vec<savvagent_runner_mcp::testkit::Call>,
+) {
+    let prefix = format!("ACTION: merge {PR_URL} ");
+    calls.into_iter().partition(|c| {
+        c.args["key"] == key
+            && c.args["reason"]
+                .as_str()
+                .is_some_and(|r| r.starts_with(&prefix))
+    })
+}
+
 /// RUN-53: Tracker refusing the triage decisions (`invalid_argument`) is noted and skipped:
 /// each is tried once and the watcher still starts.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -1634,7 +1653,10 @@ async fn a_refused_triage_decision_is_noted_and_skipped() {
     running.stop().await;
 
     assert_eq!(host.fake.calls_named("file_issue").len(), 2);
-    assert_eq!(host.fake.calls_named("escalate_issue").len(), 2);
+    let (asks, triage) = split_merge_asks("RUN-71", host.fake.calls_named("escalate_issue"));
+    assert_eq!(triage.len(), 2, "{triage:?}");
+    // The merge ask is refused too: tried at each check of the open PR, never failing the job.
+    assert!(!asks.is_empty());
     let notes = host.notes("RUN-71");
     assert_eq!(
         notes
@@ -1664,7 +1686,9 @@ async fn a_refused_follow_up_is_noted_and_skipped() {
     running.stop().await;
 
     assert_eq!(host.fake.calls_named("file_issue").len(), 2);
-    assert!(host.fake.calls_named("escalate_issue").is_empty());
+    let (asks, triage) = split_merge_asks("RUN-72", host.fake.calls_named("escalate_issue"));
+    assert!(triage.is_empty(), "{triage:?}");
+    assert_eq!(asks.len(), 1, "{asks:?}");
     let notes = host.notes("RUN-72");
     assert_eq!(
         notes
