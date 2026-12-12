@@ -1758,3 +1758,83 @@ async fn a_scan_finding_ends_the_job_blocked_on_an_action() {
     assert_eq!(host.repos.remote_branches(), ["main"]);
     host.assert_resolved_once("job-1", "RUN-74");
 }
+
+/// RUN-54: a claim lost while the check right before the push is riding out an outage ends the
+/// slot at once: the retries stop, nothing is pushed, and Tower is told nothing.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_claim_lost_during_the_wait_before_the_push_stops_it_at_once() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-73");
+    // The agent starts only once job-2 is claimed, so the check before the push comes well
+    // after the first renewal and the claim is lost (at the second) inside the wait.
+    host.adapter
+        .script("job-1", [Script::delivers().after_claim_of("job-2")]);
+    host.adapter.script("job-2", [Script::hangs()]);
+    // The check before verify reads the job once; every read after it is unreachable.
+    host.fake.get_job_unreachable_after("job-1", 1, usize::MAX);
+    let running = host.start(2, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, host.renewals("job-1") >= 1);
+    // Five minutes on, the claim's next renewal is refused, and job-2 lets the agent go.
+    idle_for(&host, &["job-1"], 5).await;
+    host.fake.refuse_renewals("job-1", "not_claim_holder");
+    host.add_job("job-2", "RUN-74");
+    pump!(host, ["job-1", "job-2"], SECOND, {
+        host.fake
+            .attempts_named("get_job")
+            .iter()
+            .any(|c| c.args["job"] == "job-1" && !c.reached)
+    });
+    let missed = |host: &Host| -> Vec<_> {
+        host.fake
+            .attempts_named("get_job")
+            .into_iter()
+            .filter(|c| c.args["job"] == "job-1" && !c.reached)
+            .collect()
+    };
+    let waiting_since = missed(&host)[0].at;
+    let lost_note = "runner: failed: claim lost; slot stopped".to_owned();
+    pump!(host, ["job-1", "job-2"], SECOND, {
+        host.notes("RUN-73").contains(&lost_note)
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    let stopped = tokio::time::Instant::now();
+    let refused = host
+        .fake
+        .calls_named("renew_claim")
+        .into_iter()
+        .rfind(|c| c.args["job"] == "job-1")
+        .unwrap()
+        .at;
+    running.stop().await;
+
+    // The claim was lost inside the wait, and the slot stopped then, not when the wait ran out.
+    assert!(refused > waiting_since, "lost before the wait began");
+    assert!(
+        refused - waiting_since < Duration::from_secs(540),
+        "lost too late in the wait to tell: {:?}",
+        refused - waiting_since
+    );
+    assert!(
+        stopped - refused < Duration::from_secs(30),
+        "stopped {:?} after the claim was lost",
+        stopped - refused
+    );
+    assert!(
+        missed(&host)
+            .iter()
+            .all(|c| c.at <= refused + Duration::from_secs(1)),
+        "get_job retried after the claim was lost"
+    );
+    assert_eq!(host.phase("job-1"), Phase::Failed);
+    assert_eq!(host.repos.remote_branches(), ["main"]);
+    assert!(host.forge.opened.lock().unwrap().is_empty());
+    assert!(host.fake.calls_named("record_evidence").is_empty());
+    assert!(
+        host.fake
+            .calls_named("fail_job")
+            .iter()
+            .all(|c| c.args["job"] != "job-1")
+    );
+    assert_eq!(host.fake.job_status("job-1"), Some("in-progress"));
+    host.assert_not_resolved("job-1", "RUN-73");
+}

@@ -381,8 +381,9 @@ impl Pipeline {
         Ended::Cancelled
     }
 
-    /// Asks the async half whether the job may go on to delivery. `None` when nobody answers
-    /// (the job future was dropped: the runner is stopping).
+    /// Asks the async half whether the job may go on to delivery. `None` when nobody answers:
+    /// the claim was lost during the check (RUN-54), or the job future was dropped (the runner
+    /// is stopping).
     fn ask_recheck(&self, last: bool) -> Option<Recheck> {
         let (reply, answer) = oneshot::channel();
         self.rechecks.send(RecheckRequest { last, reply }).ok()?;

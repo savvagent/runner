@@ -185,21 +185,27 @@ async fn post_progress(
     }
 }
 
-/// Answers one check before delivery. A Tower call can be slow; a claim lost meanwhile still
-/// trips the stop flag at once. The answer always runs to its end (it is never dropped for the
-/// watch), so the blocking half is never told `Lost` for a claim that is still held.
+/// Answers one check before delivery. A Tower call can be slow, and the check right before the
+/// push may retry an unreachable `get_job` for minutes (RUN-47). A claim lost meanwhile trips
+/// the stop flag and drops the answer at once (RUN-54): the request's reply goes unanswered, so
+/// the blocking half ends the run as `Lost`, as it does for a loss seen after an answer. Only
+/// the watch firing drops it, so a claim that is still held always gets its answer.
 async fn answer_recheck(
     rechecker: &mut Rechecker,
     api: &TowerApi,
     watch: &mut ClaimWatch,
     request: RecheckRequest,
 ) {
-    let answer = rechecker.answer(api, request.last);
-    tokio::pin!(answer);
-    let answer = loop {
-        tokio::select! {
-            answer = &mut answer => break answer,
-            () = watch.lost() => {}
+    // Once seen, `watch.lost()` never completes again, so the select below could not cut the
+    // answer short: a claim already lost gets no answer at all.
+    if watch.reason.is_some() {
+        return;
+    }
+    let answer = tokio::select! {
+        answer = rechecker.answer(api, request.last) => answer,
+        () = watch.lost() => {
+            tracing::info!(job = %watch.job, "dropping the check before delivery: the claim was lost");
+            return;
         }
     };
     // The receiver is gone only when the job's thread is: nobody waits for the answer.
@@ -916,5 +922,66 @@ mod tests {
         assert_eq!(fake.calls_named("add_issue_note").len(), 1);
         drop(notifier);
         Arc::try_unwrap(dispatcher).unwrap().shutdown().await;
+    }
+
+    /// RUN-54: a check asked for after the claim was already seen lost is not answered and
+    /// reads nothing, rather than waiting out the retries before the push.
+    #[tokio::test(start_paused = true)]
+    async fn a_check_after_the_claim_was_lost_is_not_answered() {
+        use savvagent_runner_mcp::McpClient;
+        use savvagent_runner_mcp::state::StateDir;
+        use savvagent_runner_mcp::testkit::FakeTower;
+
+        let fake = FakeTower::new();
+        fake.add_job("job-1", "RUN-1", "runner");
+        let tmp = tempfile::tempdir().unwrap();
+        let dispatcher = Dispatcher::start(
+            Arc::new(TowerApi::new(McpClient::new(fake.transport()))),
+            savvagent_runner_mcp::DispatchConfig {
+                repos: vec!["runner".to_owned()],
+                slots: 1,
+                host: "h".to_owned(),
+                name_prefix: "runner".to_owned(),
+            },
+            StateDir::open(tmp.path().join("state")).unwrap(),
+            RunStore::open(tmp.path().join("runs")),
+        )
+        .await
+        .unwrap();
+        let handle = dispatcher.next_claim(1).await.unwrap();
+        // Every read of the job would be retried for the whole wait before the push.
+        fake.get_job_unreachable_after("job-1", 0, usize::MAX);
+        let mut rechecker = Rechecker {
+            job: "job-1".to_owned(),
+            key: "RUN-1".to_owned(),
+            repo: "runner".to_owned(),
+            seen: None,
+        };
+        let mut watch = ClaimWatch {
+            job: "job-1".to_owned(),
+            signal: handle.lost.clone(),
+            flag: StopFlag::new(),
+            reason: Some(LostReason::Expired),
+        };
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let api = Arc::clone(dispatcher.api());
+
+        let checked = tokio::time::timeout(
+            Duration::from_secs(1),
+            answer_recheck(
+                &mut rechecker,
+                &api,
+                &mut watch,
+                RecheckRequest { last: true, reply },
+            ),
+        )
+        .await;
+        assert!(checked.is_ok(), "the check waited on a lost claim");
+        assert!(
+            answer.await.is_err(),
+            "a lost claim's check is not answered"
+        );
+        assert!(fake.attempts_named("get_job").is_empty());
+        dispatcher.shutdown().await;
     }
 }

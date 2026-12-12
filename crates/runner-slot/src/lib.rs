@@ -29,7 +29,9 @@
 //!    before the push. A cancel request ends the run and cancels the job; an issue changed since
 //!    the claim is read again, and when its text differs the agent is resumed with it, so the
 //!    work is verified against the new acceptance checks (no resume left: a person decides). A
-//!    cancel requested after the last check, once the push has started, is not seen.
+//!    cancel requested after the last check, once the push has started, is not seen. A claim
+//!    lost while a check is still being answered (the one before the push may retry an
+//!    unreachable Tower for minutes) ends the check at once, and the run with it (RUN-54).
 //! 5. The job's end decides what Tower is told. A job failed or escalated then uploads its failing
 //!    phase's redacted output tail ([`joblog::upload_failure_tail`]), best effort.
 //!
