@@ -22,7 +22,7 @@ use savvagent_runner_agent::{
 };
 use savvagent_runner_config::RunnerConfig;
 use savvagent_runner_deliver::{
-    CheckState, DeliverError, Forge, ForgeError, FullGate, FullGateRun, GitPusher, NewPr, PrRef,
+    CheckReport, DeliverError, Forge, ForgeError, FullGate, FullGateRun, GitPusher, NewPr, PrRef,
     PrState, PrStatus,
 };
 use savvagent_runner_mcp::state::StateDir;
@@ -949,8 +949,8 @@ impl Forge for FakeForge {
         Ok(())
     }
 
-    fn checks(&self, _sha: &str) -> Result<Vec<CheckState>, ForgeError> {
-        Ok(Vec::new())
+    fn checks(&self, _sha: &str) -> Result<CheckReport, ForgeError> {
+        Ok(CheckReport::default())
     }
 
     fn merge_command(&self, number: u64, head_sha: &str, _key: &str) -> String {

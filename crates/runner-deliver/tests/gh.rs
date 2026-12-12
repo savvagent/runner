@@ -289,8 +289,10 @@ fn a_commits_checks_are_read() {
         "state": "pending",
         "statuses": [{"context": "ci/deploy", "state": "pending"}],
     }));
-    let checks = gh.cli(None).checks(HEAD).unwrap();
-    let pairs: Vec<(&str, &str)> = checks
+    let report = gh.cli(None).checks(HEAD).unwrap();
+    assert_eq!(report.unread, None);
+    let pairs: Vec<(&str, &str)> = report
+        .checks
         .iter()
         .map(|c| (c.name.as_str(), c.state.as_str()))
         .collect();

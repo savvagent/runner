@@ -843,7 +843,9 @@ pull request as the final check. A gate that exits 0 without a usable JUnit file
    restart) and replaced when the PR moves off the gated commit (review it, or close it), comes
    back, closes unmerged (re-pend the job?) or is merged elsewhere. An open escalation blocks the
    issue's close, so after the merge the runner notes that it waits and tries the close again at
-   each read until the person records the action Done. A failed escalation call is logged and
+   each read until the person records the action Done. With `after_merge = "await_deploy"` the
+   runner hands the job on without waiting, and whoever closes the issue after the deploy needs
+   the action recorded Done first (its last step says so). A failed escalation call is logged and
    tried again at the next read; it never fails the job. With `handoff.merge = "auto"`, the
    runner merges only while the PR's head is the
    gated commit and its base is the trunk, with its own commit message (`Refs <issue>`), never the

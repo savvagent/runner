@@ -71,6 +71,15 @@ pub struct CheckState {
     pub state: String,
 }
 
+/// The checks on a commit, as far as they could be read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckReport {
+    pub checks: Vec<CheckState>,
+    /// What could not be read (`"check runs"` or `"commit statuses"`), when one of the two
+    /// reads failed: `checks` then holds only the other.
+    pub unread: Option<&'static str>,
+}
+
 /// A forge call that failed. `detail` is the tool's output, printable and trimmed; redact it
 /// before it leaves the machine.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -100,9 +109,9 @@ pub trait Forge: Send + Sync {
     /// squash commit's message is the runner's own (`<key>: ...`, `Refs <key>`), never the PR's
     /// title or body, so no agent text reaches the trunk's history.
     fn merge(&self, number: u64, head_sha: &str, key: &str) -> Result<(), ForgeError>;
-    /// The checks on commit `sha`: its check runs and commit statuses. Whatever of the two can
-    /// be read; an error only when neither can.
-    fn checks(&self, sha: &str) -> Result<Vec<CheckState>, ForgeError>;
+    /// The checks on commit `sha`: its check runs and commit statuses, whichever of the two can
+    /// be read (the report names the one that could not); an error only when neither can.
+    fn checks(&self, sha: &str) -> Result<CheckReport, ForgeError>;
     /// The command [`Forge::merge`] runs for these arguments, for a person to run instead
     /// (`merge = human`). It never carries a credential.
     fn merge_command(&self, number: u64, head_sha: &str, key: &str) -> String;
@@ -508,7 +517,7 @@ impl Forge for GhCli {
         self.gh("merge the PR", &args, None).map(drop)
     }
 
-    fn checks(&self, sha: &str) -> Result<Vec<CheckState>, ForgeError> {
+    fn checks(&self, sha: &str) -> Result<CheckReport, ForgeError> {
         if !is_full_sha(sha) {
             return Err(forge_error(
                 "read the checks",
@@ -520,9 +529,12 @@ impl Forge for GhCli {
         let runs = self.api_json::<CheckRunsOut>("read the checks", &["api", &runs_path], None);
         let status_path = format!("repos/{}/commits/{sha}/status?per_page=100", self.repo);
         let statuses = self.api_json::<StatusOut>("read the checks", &["api", &status_path], None);
-        if let (Err(err), Err(_)) = (&runs, &statuses) {
-            return Err(err.clone());
-        }
+        let unread = match (&runs, &statuses) {
+            (Err(err), Err(_)) => return Err(err.clone()),
+            (Err(_), Ok(_)) => Some("check runs"),
+            (Ok(_), Err(_)) => Some("commit statuses"),
+            (Ok(_), Ok(_)) => None,
+        };
         let mut checks: Vec<CheckState> = runs
             .map(|runs| runs.check_runs)
             .unwrap_or_default()
@@ -542,7 +554,7 @@ impl Forge for GhCli {
                     state: status.state,
                 }),
         );
-        Ok(checks)
+        Ok(CheckReport { checks, unread })
     }
 
     fn merge_command(&self, number: u64, head_sha: &str, key: &str) -> String {

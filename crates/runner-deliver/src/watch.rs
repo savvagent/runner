@@ -20,7 +20,7 @@ use savvagent_runner_verify::triage::{Prefixes, outbound};
 use time::OffsetDateTime;
 
 use crate::DeliverError;
-use crate::forge::{CheckState, Forge, ForgeError, PrState, PrStatus};
+use crate::forge::{CheckReport, CheckState, Forge, ForgeError, PrState, PrStatus};
 use crate::record::{AskKind, DeliveryRecord, OpenAsk};
 
 /// After this many failed polls in a row, the watcher notes it on the issue (once).
@@ -31,8 +31,6 @@ pub const CLOSED_UNMERGED: &str = "PR closed by reviewer";
 const MAX_CHECKS: usize = 30;
 /// The longest check name a merge ask shows, in characters.
 const MAX_CHECK_NAME: usize = 100;
-/// The longest check state a merge ask shows, in characters.
-const MAX_CHECK_STATE: usize = 40;
 
 /// How a watch ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +71,9 @@ pub async fn watch_pr(
     let mut tick = tokio::time::interval(period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut failures = 0u32;
+    // Tracker calls a closed PR's or a merged PR's handling waits on, failed in a row.
+    let mut close_retries = 0u32;
+    let mut list_failures = 0u32;
     loop {
         tokio::select! {
             biased;
@@ -84,8 +85,18 @@ pub async fn watch_pr(
         }
         // Merged (seen now, or before a restart): finish it, or wait for the person whose ask
         // still blocks the close, trying again each check without reading the PR.
-        if let Some(merge_sha) = record.merge_sha.clone() {
-            match finish_merge(dispatcher, job, run, config, &mut record, merge_sha, &now).await? {
+        if record.merge_sha.is_some() {
+            let finished = finish_merge(
+                dispatcher,
+                job,
+                run,
+                config,
+                &mut record,
+                &now,
+                &mut list_failures,
+            )
+            .await?;
+            match finished {
                 Some(end) => return Ok(end),
                 None => continue,
             }
@@ -129,7 +140,14 @@ pub async fn watch_pr(
                 tick.reset_immediately();
             }
             PrState::Closed => {
-                supersede_on_close(api, job, run, config, &mut record, &pr.url).await?;
+                // A merge ask left open on a closed PR would block the issue's later close: a
+                // replacement that may still go through is tried for a few more checks first.
+                let settled =
+                    supersede_on_close(api, job, run, config, &mut record, &pr.url).await?;
+                if !settled && close_retries + 1 < UNREADABLE_POLLS {
+                    close_retries += 1;
+                    continue;
+                }
                 // Terminal already: a restart after the phase was written, before `fail_job`.
                 if !run.summary()?.current.is_terminal() {
                     run.set_phase(Phase::Failed, now())?;
@@ -260,6 +278,8 @@ async fn merged_ungated(
     );
     let api = dispatcher.api();
     // The open ask (merge, or review the moved PR) is replaced by this one, not left beside it.
+    // A crash after the supersede and before the record is saved raises it again on restart
+    // (the old id is refused, so `escalate_issue` runs): a repeated ask, never a missing one.
     let superseded = match record.ask.as_ref().and_then(|ask| ask.id.clone()) {
         Some(id) => match api.supersede_escalation(&id, &escalation).await {
             Ok(_) => true,
@@ -305,7 +325,7 @@ async fn merged_ungated(
     Ok(WatchEnd::MergedUngated { merge_sha })
 }
 
-/// Records the merge SHA on each check, writes `done` and hands the job on. `None` when the
+/// Records the record's merge SHA on each check, writes `done` and hands the job on. `None` when the
 /// close is blocked by the runner's own ask, still open: a person has merged but not yet
 /// recorded it, so the watcher tries again at its next check.
 async fn finish_merge(
@@ -314,9 +334,12 @@ async fn finish_merge(
     run: &Run,
     config: &RunnerConfig,
     record: &mut DeliveryRecord,
-    merge_sha: String,
     now: &impl Fn() -> OffsetDateTime,
+    list_failures: &mut u32,
 ) -> Result<Option<WatchEnd>, DeliverError> {
+    let Some(merge_sha) = record.merge_sha.clone() else {
+        return Err(DeliverError::Record("no merge commit to finish".to_owned()));
+    };
     let url = record.pr.as_ref().map(|pr| pr.url.clone());
     // One `merge_sha` per acceptance check; an issue with no checks has nothing to prove.
     while record.merge_evidence_sent < record.evidence.len() {
@@ -361,7 +384,7 @@ async fn finish_merge(
         }
         Err(DispatchError::Mcp(err))
             if err.kind() == Some("close_blocked")
-                && waiting_on_ask(dispatcher.api(), job, record).await =>
+                && waiting_on_ask(dispatcher.api(), job, record, list_failures).await =>
         {
             if !record.close_wait_noted {
                 let noted = dispatcher
@@ -393,27 +416,41 @@ async fn finish_merge(
 }
 
 /// Whether the runner's ask is what may still block the close: open (any open escalation when
-/// its id is unknown), or unknown because the list could not be read. An unreadable list keeps
-/// the watcher waiting rather than failing the job (a failed Tracker call never does).
-async fn waiting_on_ask(api: &TowerApi, job: &str, record: &DeliveryRecord) -> bool {
+/// its id is unknown), or unknown because the list could not be read. A list that cannot be
+/// read for now keeps the watcher waiting; one refused [`UNREADABLE_POLLS`] times in a row
+/// stops the wait, so a refusal that never clears does not hold the claim for ever.
+async fn waiting_on_ask(
+    api: &TowerApi,
+    job: &str,
+    record: &DeliveryRecord,
+    failures: &mut u32,
+) -> bool {
     let Some(ask) = &record.ask else {
         return false;
     };
     match api.open_escalation_ids(&record.key).await {
-        Ok(open) => match &ask.id {
-            Some(id) => open.contains(id),
-            None => !open.is_empty(),
-        },
+        Ok(open) => {
+            *failures = 0;
+            match &ask.id {
+                Some(id) => open.contains(id),
+                None => !open.is_empty(),
+            }
+        }
         Err(err) => {
             log_failed(job, "list the issue's open escalations", &err);
-            true
+            if retry_later(&err) {
+                return true;
+            }
+            *failures += 1;
+            *failures < UNREADABLE_POLLS
         }
     }
 }
 
 /// The PR was closed unmerged: the open ask is replaced by a question for a person, who
-/// decides whether the issue is worked again. A failure is logged; one worth retrying is kept
-/// for a restart.
+/// decides whether the issue is worked again. `false` when the call failed and may succeed at
+/// a later check (the ask is kept); a refusal for good is noted on the issue, so nobody acts on
+/// the stale ask.
 async fn supersede_on_close(
     api: &TowerApi,
     job: &str,
@@ -421,14 +458,15 @@ async fn supersede_on_close(
     config: &RunnerConfig,
     record: &mut DeliveryRecord,
     url: &str,
-) -> Result<(), DeliverError> {
+) -> Result<bool, DeliverError> {
     let Some(ask) = record.ask.clone() else {
-        return Ok(());
+        return Ok(true);
     };
     let Some(id) = ask.id else {
+        note_stale_ask(api, job, &record.key, url, "it has no id").await;
         record.ask = None;
         record.save(run)?;
-        return Ok(());
+        return Ok(true);
     };
     let prefixes = Prefixes::from_config(config);
     let decision = Escalation::decision(
@@ -444,13 +482,41 @@ async fn supersede_on_close(
         Ok(_) => {}
         Err(err) if retry_later(&err) => {
             log_failed(job, "supersede the merge ask of a closed PR", &err);
-            return Ok(());
+            return Ok(false);
         }
-        Err(err) => log_failed(job, "supersede the merge ask of a closed PR", &err),
+        Err(err) => {
+            log_failed(job, "supersede the merge ask of a closed PR", &err);
+            if !ask_gone(&err) {
+                let why = format!("Tracker refused it: {}", err.kind().unwrap_or("no code"));
+                note_stale_ask(api, job, &record.key, url, &why).await;
+            }
+        }
     }
     record.ask = None;
     record.save(run)?;
-    Ok(())
+    Ok(true)
+}
+
+/// Notes on `key` (best effort) that the runner could not replace its open action about `url`
+/// (`why`), so what that action asks no longer applies.
+async fn note_stale_ask(api: &TowerApi, job: &str, key: &str, url: &str, why: &str) {
+    let text = format!(
+        "runner: the PR {url} changed (it moved, closed or was merged elsewhere), but the runner \
+         could not replace its open action on this issue ({why}). What that action asks, \
+         including its merge command, no longer applies."
+    );
+    if let Err(err) = api.add_issue_note(key, &text).await {
+        log_failed(job, "note a stale ask", &err);
+    }
+}
+
+/// Whether a supersede refusal means the ask is no longer open: a person decided it, or it is
+/// gone. Any other refusal leaves it open.
+fn ask_gone(err: &McpError) -> bool {
+    matches!(
+        err.kind(),
+        Some("escalation_decided" | "escalation_not_found")
+    )
 }
 
 /// The ask for a person while the PR waits on them (`merge = human`).
@@ -521,10 +587,25 @@ impl Ask<'_> {
                     Err(err) if retry_later(&err) => {
                         log_failed(self.job, "supersede the open ask", &err);
                     }
-                    // Decided or otherwise no longer the runner's to change.
-                    Err(err) => {
+                    // Decided or gone: nothing open to track; a later merge ask is a new one.
+                    Err(err) if ask_gone(&err) => {
                         log_failed(self.job, "supersede the open ask", &err);
                         record.ask = None;
+                        record.save(self.run)?;
+                    }
+                    // Still open, but Tracker will not let the runner replace it (too many
+                    // supersedes, a relayed decision): it stays tracked, so the close still
+                    // waits on it and no second ask is raised beside it, and the issue says its
+                    // text is stale.
+                    Err(err) => {
+                        log_failed(self.job, "supersede the open ask", &err);
+                        let why =
+                            format!("Tracker refused it: {}", err.kind().unwrap_or("no code"));
+                        note_stale_ask(api, self.job, &record.key, self.url, &why).await;
+                        record.ask = Some(OpenAsk {
+                            id: Some(id),
+                            kind: want,
+                        });
                         record.save(self.run)?;
                     }
                 }
@@ -551,14 +632,15 @@ impl Ask<'_> {
                         "The runner delivered {url} for {key} at commit {gated}, where the \
                          repository's full gate passed. The runner is configured with \
                          `[handoff] merge = \"human\"`, so a person merges it; the code ships \
-                         only after the merge. Checks on {gated}:\n{checks}"
+                         only after the merge. Checks on {gated} as the forge reports them (the \
+                         names are the repository's CI configuration, unverified):\n{checks}"
                     ),
                     vec![
                         format!(
                             "Review {url}, and its checks above, against {key}'s acceptance checks"
                         ),
                         format!(
-                            "Merge it at {gated}, as the runner would with merge = auto: {command}"
+                            "Merge it at {gated}, as the runner would with merge = auto: `{command}`"
                         ),
                         format!(
                             "Record this action Done once it is merged: the runner then records \
@@ -603,26 +685,32 @@ impl Ask<'_> {
         }
     }
 
-    /// The gated commit's checks, one per line, as outbound text: redacted, one line each,
-    /// invisible characters replaced, clipped.
+    /// The gated commit's checks, one per line, as quoted data: each name redacted, on one
+    /// line, clipped and in a code span with its backticks removed (a CI configuration the
+    /// agent wrote names them); each state one of GitHub's, or `other`.
     async fn checks(&self) -> String {
         let sha = self.gated.to_owned();
         match blocking(self.forge, move |f| f.checks(&sha)).await {
-            Ok(checks) if checks.is_empty() => "- none reported".to_owned(),
-            Ok(checks) => {
+            Ok(CheckReport { checks, unread }) => {
                 let mut lines: Vec<String> = checks
                     .iter()
                     .take(MAX_CHECKS)
                     .map(|CheckState { name, state }| {
+                        let name = one_line(&outbound(self.run, name)).replace('`', "'");
                         format!(
-                            "- {}: {}",
-                            clip(&one_line(&outbound(self.run, name)), MAX_CHECK_NAME),
-                            clip(&one_line(&outbound(self.run, state)), MAX_CHECK_STATE)
+                            "- `{}`: {}",
+                            clip(&name, MAX_CHECK_NAME),
+                            known_state(state)
                         )
                     })
                     .collect();
                 if checks.len() > MAX_CHECKS {
                     lines.push(format!("- and {} more", checks.len() - MAX_CHECKS));
+                }
+                if let Some(what) = unread {
+                    lines.push(format!("- the {what} could not be read; see the PR"));
+                } else if checks.is_empty() {
+                    lines.push("- none reported".to_owned());
                 }
                 lines.join("\n")
             }
@@ -636,6 +724,32 @@ impl Ask<'_> {
             }
         }
     }
+}
+
+/// A check state as shown to a person: one of GitHub's check-run conclusions, statuses and
+/// commit-status states, else `other`, so the forge's text cannot add words of its own.
+fn known_state(state: &str) -> &'static str {
+    const KNOWN: [&str; 14] = [
+        "success",
+        "failure",
+        "neutral",
+        "cancelled",
+        "skipped",
+        "timed_out",
+        "action_required",
+        "stale",
+        "pending",
+        "error",
+        "queued",
+        "in_progress",
+        "completed",
+        "waiting",
+    ];
+    KNOWN
+        .iter()
+        .find(|known| state.eq_ignore_ascii_case(known))
+        .copied()
+        .unwrap_or("other")
 }
 
 /// Whether a failed call may succeed later: the endpoint was unreachable, refused the token

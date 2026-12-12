@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use savvagent_run_store::{Phase, Run, RunStore};
 use savvagent_runner_config::RunnerConfig;
 use savvagent_runner_deliver::{
-    CheckState, DeliverError, Forge, ForgeError, FullGate, FullGateRun, NewPr, PrRef, PrState,
-    PrStatus,
+    CheckReport, CheckState, DeliverError, Forge, ForgeError, FullGate, FullGateRun, NewPr, PrRef,
+    PrState, PrStatus,
 };
 use savvagent_sandbox::ExecStatus;
 use savvagent_test_support::write_script;
@@ -193,6 +193,8 @@ pub struct FakeForge {
     pub checks: Mutex<Vec<CheckState>>,
     /// While true, `checks` fails.
     pub checks_unreadable: Mutex<bool>,
+    /// What `checks` reports it could not read.
+    pub checks_unread: Mutex<Option<&'static str>>,
 }
 
 pub const PR_URL: &str = "https://github.com/acme/widgets/pull/7";
@@ -262,14 +264,17 @@ impl Forge for FakeForge {
         Ok(())
     }
 
-    fn checks(&self, _sha: &str) -> Result<Vec<CheckState>, ForgeError> {
+    fn checks(&self, _sha: &str) -> Result<CheckReport, ForgeError> {
         if *self.checks_unreadable.lock().unwrap() {
             return Err(ForgeError {
                 action: "read the checks",
                 detail: "HTTP 502".to_owned(),
             });
         }
-        Ok(self.checks.lock().unwrap().clone())
+        Ok(CheckReport {
+            checks: self.checks.lock().unwrap().clone(),
+            unread: *self.checks_unread.lock().unwrap(),
+        })
     }
 
     fn merge_command(&self, number: u64, head_sha: &str, key: &str) -> String {
