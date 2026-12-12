@@ -350,6 +350,59 @@ Notes:
   `systemctl --user show savvagent-runner -p TasksMax` and
   `systemctl show user-$(id -u).slice -p TasksMax`.
 
+### How the runner chooses jobs
+
+The runner ranks nothing itself: Tower orders the work, and each slot claims the first job it can
+(`crates/runner-mcp/src/dispatch.rs`).
+
+**Which repositories.** `run` takes jobs only from the configured repository whose checkout or
+runner clone it is started in (under systemd, the unit's `WorkingDirectory=`); `run --all` takes
+them from every `[[repos]]` entry, in the order the host configuration lists them.
+
+**Each slot's loop.** Every slot works on its own, as its own agent identity
+(`runner@<host>.<slot>`):
+
+1. For each repository in order, it calls Tower's `ready`, which lists the claimable jobs in the
+   order to take them: priority (urgent, high, normal, low), then defects, features and tasks,
+   then oldest first. A job whose dependencies are unfinished is not listed.
+2. It calls `claim_jobs` on the first job, for an hour (renewed every 10 minutes while held).
+3. A claim Tower refuses for that job (already claimed, wrong status, gone, issue closed) moves
+   on to the next job, then to the next repository. Any other claim error (out of scope, an auth
+   error) ends the round, and the slot starts again from the top after a minute.
+4. When nothing could be claimed, the slot waits a minute and starts again. While Tower cannot be
+   reached it backs off instead, from 5 seconds doubling to 5 minutes.
+
+A slot is free again once its job's pull request is open: the review (watching the PR to its
+merge) runs without a slot, so the slot claims its next job meanwhile. Tower's claim is atomic,
+so no two slots or runners hold the same live claim; a claim not renewed within its hour lapses
+and the job can be claimed again (a slot re-checks its job before it pushes).
+
+What follows from this:
+
+- **No filter in the runner.** It does not skip jobs by type, size or label: whatever `ready`
+  lists for a repository, whatever agent type the job names, it tries to claim, and that job's
+  ticket text reaches the agent. Anyone who can add or re-pend a job in a configured repository
+  can therefore have the runner act on it: limit that with Tower and Tracker permissions, and
+  keep human review on the PR.
+- **Steering a runner.** An owner or admin can scope it to named tickets with Tower's
+  `set_session_scope`: `ready` then lists, and `claim_jobs` accepts, only those. This is
+  coordination, not a security control. Prefer `account:<user id>` with an account dedicated to
+  the runner: a `client:` scope ends when `login` registers a new OAuth client, and an
+  `identity:runner@<host>.<slot>` scope covers only that slot, so a slot added later is unscoped.
+- **Repository order is strict.** With `--all`, a later repository is reached only when no job in
+  the ones before it could be claimed, so an urgent job in the second repository waits behind a
+  low-priority one in the first, and a busy (or flooded) first repository can hold every slot.
+  When that matters, give a repository its own runner (on another host, or as another user: one
+  runner per user holds the state lock).
+- **When it stops claiming.** On SIGINT or SIGTERM, or when the Savvagent session ends, it
+  claims nothing more and stops (see the Stopping note under
+  [Running as a systemd user service](#running-as-a-systemd-user-service)). When the model API
+  refuses the credential, it stops claiming on every slot, hands that job back to the queue
+  (`repend_job`, or fails it if Tower will not take it back) and stays up idle until it is
+  restarted with a working credential; jobs other slots hold run on.
+- **After a restart**, before it claims anything, it resolves the claims it held: a job that was
+  mid-run is failed (`OTHER`: runner restarted), and a job in review is watched again.
+
 ### A repository's network and toolchain
 
 By default a repository's commands (its bootstrap, gates and evidence commands) and its agent run
