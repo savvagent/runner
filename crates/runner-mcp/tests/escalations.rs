@@ -205,7 +205,7 @@ async fn escalations_are_superseded_listed_and_block_the_close() {
 
     let first = escalation_id(&api.escalate_issue(&action()).await.expect("raised")).expect("id");
     assert_eq!(
-        api.open_escalation_ids("RUN-1").await.unwrap(),
+        api.open_escalation_ids("RUN-1").await.expect("listed"),
         vec![first.clone()]
     );
 
@@ -220,28 +220,33 @@ async fn escalations_are_superseded_listed_and_block_the_close() {
     assert_eq!(call["id"], first.as_str());
     assert!(call.get("key").is_none(), "{call}");
     assert_eq!(
-        api.open_escalation_ids("RUN-1").await.unwrap(),
+        api.open_escalation_ids("RUN-1").await.expect("listed"),
         vec![second.clone()]
     );
     // The old one is closed: superseding it again is refused.
     let refused = api
         .supersede_escalation(&first, &action())
         .await
-        .unwrap_err();
+        .expect_err("refused");
     assert_eq!(refused.kind(), Some("escalation_decided"));
 
     // Open, it blocks the close; decided, the close goes through.
     let blocked = d
         .hand_off("job-1", "RUN-1", HandOff::Close)
         .await
-        .unwrap_err();
+        .expect_err("refused");
     assert!(blocked.to_string().contains("close_blocked"), "{blocked}");
     assert!(
         d.claim("job-1").is_some(),
         "a blocked close keeps the claim"
     );
     fake.decide_escalation(&second);
-    assert!(api.open_escalation_ids("RUN-1").await.unwrap().is_empty());
+    assert!(
+        api.open_escalation_ids("RUN-1")
+            .await
+            .expect("listed")
+            .is_empty()
+    );
     d.hand_off("job-1", "RUN-1", HandOff::Close)
         .await
         .expect("closed");

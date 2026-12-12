@@ -29,7 +29,7 @@ pub use forge::{
 };
 pub use gate::{ExecutorFullGate, FullGate, FullGateRun};
 pub use git::{GitPusher, PushError, PushRequest, Pusher, bare_git, clone_with_helper, git_output};
-pub use record::DeliveryRecord;
+pub use record::{AskKind, DeliveryRecord, OpenAsk};
 pub use send::send_delivery;
 pub use watch::{WatchEnd, watch_pr};
 

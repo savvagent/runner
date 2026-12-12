@@ -6,21 +6,24 @@ use std::time::Duration;
 
 use savvagent_run_store::{Phase, Run};
 use savvagent_runner_config::{AfterMerge, MergeMode, RunnerConfig};
-use savvagent_runner_mcp::tower::{Escalation, Evidence, EvidenceKind};
+use savvagent_runner_mcp::tower::{Escalation, Evidence, EvidenceKind, TowerApi, escalation_id};
 use savvagent_runner_mcp::{
-    DispatchError, Dispatcher, FailureKind, HandOff, LostSignal, Resolution,
+    DispatchError, Dispatcher, FailureKind, HandOff, LostSignal, McpError, Resolution,
 };
 use savvagent_runner_verify::triage::{Prefixes, outbound};
 use time::OffsetDateTime;
 
 use crate::DeliverError;
-use crate::forge::{Forge, ForgeError, PrState, PrStatus};
-use crate::record::DeliveryRecord;
+use crate::forge::{CheckState, Forge, ForgeError, PrState, PrStatus};
+use crate::record::{AskKind, DeliveryRecord, OpenAsk};
 
 /// After this many failed polls in a row, the watcher notes it on the issue (once).
 const UNREADABLE_POLLS: u32 = 6;
 /// The `fail_job` error for a PR closed without a merge (AC-4).
 pub const CLOSED_UNMERGED: &str = "PR closed by reviewer";
+/// The most check states an ask lists, and the longest name it shows.
+const MAX_CHECKS: usize = 30;
+const MAX_CHECK_NAME: usize = 100;
 
 /// How a watch ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,10 +59,6 @@ pub async fn watch_pr(
             "delivery.json has no gated PR".to_owned(),
         ));
     };
-    // A restart after the merge was seen goes straight to finishing it.
-    if let Some(merge_sha) = record.merge_sha.clone() {
-        return finish_merge(dispatcher, job, run, config, &mut record, merge_sha, &now).await;
-    }
     let api = dispatcher.api();
     let period = Duration::from_secs(u64::from(config.handoff.poll_minutes.max(1)) * 60);
     let mut tick = tokio::time::interval(period);
@@ -73,6 +72,14 @@ pub async fn watch_pr(
         }
         if dispatcher.claim(job).is_none() {
             return lose(run, &now);
+        }
+        // Merged (seen now, or before a restart): finish it, or wait for the person whose ask
+        // still blocks the close, trying again each check without reading the PR.
+        if let Some(merge_sha) = record.merge_sha.clone() {
+            match finish_merge(dispatcher, job, run, config, &mut record, merge_sha, &now).await? {
+                Some(end) => return Ok(end),
+                None => continue,
+            }
         }
         let status = blocking(&forge, move |f| f.pr_status(pr.number)).await;
         let status: PrStatus = match status {
@@ -103,16 +110,17 @@ pub async fn watch_pr(
             PrState::Merged { merge_sha }
                 if status.head_sha != gated || !on_trunk(&record, &status) =>
             {
-                return merged_ungated(dispatcher, job, run, config, &record, merge_sha, &now)
+                return merged_ungated(dispatcher, job, run, config, &mut record, merge_sha, &now)
                     .await;
             }
             PrState::Merged { merge_sha } => {
-                record.merge_sha = Some(merge_sha.clone());
+                // The loop's next turn finishes it at once.
+                record.merge_sha = Some(merge_sha);
                 record.save(run)?;
-                return finish_merge(dispatcher, job, run, config, &mut record, merge_sha, &now)
-                    .await;
+                tick.reset_immediately();
             }
             PrState::Closed => {
+                supersede_on_close(api, job, run, config, &mut record, &pr.url).await?;
                 // Terminal already: a restart after the phase was written, before `fail_job`.
                 if !run.summary()?.current.is_terminal() {
                     run.set_phase(Phase::Failed, now())?;
@@ -149,7 +157,30 @@ pub async fn watch_pr(
                         record.head_moved_noted = true;
                         record.save(run)?;
                     }
-                } else if config.handoff.merge == MergeMode::Auto {
+                    if config.handoff.merge == MergeMode::Human {
+                        let ask = Ask {
+                            job,
+                            run,
+                            config,
+                            forge: &forge,
+                            url: &pr.url,
+                            number: pr.number,
+                            gated: &gated,
+                        };
+                        ask.keep(api, &mut record, AskKind::Moved).await?;
+                    }
+                } else if config.handoff.merge == MergeMode::Human {
+                    let ask = Ask {
+                        job,
+                        run,
+                        config,
+                        forge: &forge,
+                        url: &pr.url,
+                        number: pr.number,
+                        gated: &gated,
+                    };
+                    ask.keep(api, &mut record, AskKind::Merge).await?;
+                } else {
                     let head = gated.clone();
                     let merge_key = record.key.clone();
                     if let Err(err) =
@@ -189,7 +220,7 @@ async fn merged_ungated(
     job: &str,
     run: &Run,
     config: &RunnerConfig,
-    record: &DeliveryRecord,
+    record: &mut DeliveryRecord,
     merge_sha: String,
     now: &impl Fn() -> OffsetDateTime,
 ) -> Result<WatchEnd, DeliverError> {
@@ -199,28 +230,43 @@ async fn merged_ungated(
         .as_ref()
         .map(|pr| pr.url.clone())
         .unwrap_or_default();
-    dispatcher
-        .api()
-        .escalate_issue(&Escalation::action(
-            record.key.clone(),
-            format!(
-                "{} Check the merged code: {url} was merged at {merge_sha}, not at the commit \
+    let escalation = Escalation::action(
+        record.key.clone(),
+        format!(
+            "{} Check the merged code: {url} was merged at {merge_sha}, not at the commit \
                  the full gate passed on",
-                prefixes.action
-            ),
-            format!(
-                "The runner's evidence is for commit {}; the PR was merged after its head or \
+            prefixes.action
+        ),
+        format!(
+            "The runner's evidence is for commit {}; the PR was merged after its head or \
                  target branch changed, so the runner recorded no evidence for the merge.",
-                record.gated.as_deref().unwrap_or("?")
-            ),
-            vec![
-                "Review what was merged against the issue's acceptance checks".to_owned(),
-                "Record evidence and close the issue, or reopen the work".to_owned(),
-            ],
-            "The issue's evidence matches the merged commit",
-            "About fifteen minutes to review the merged change against the acceptance checks",
-        ))
-        .await?;
+            record.gated.as_deref().unwrap_or("?")
+        ),
+        vec![
+            "Review what was merged against the issue's acceptance checks".to_owned(),
+            "Record evidence and close the issue, or reopen the work".to_owned(),
+        ],
+        "The issue's evidence matches the merged commit",
+        "About fifteen minutes to review the merged change against the acceptance checks",
+    );
+    let api = dispatcher.api();
+    // The open ask (merge, or review the moved PR) is replaced by this one, not left beside it.
+    let superseded = match record.ask.as_ref().and_then(|ask| ask.id.clone()) {
+        Some(id) => match api.supersede_escalation(&id, &escalation).await {
+            Ok(_) => true,
+            Err(err) => {
+                log_failed(job, "supersede the open ask after an ungated merge", &err);
+                false
+            }
+        },
+        None => false,
+    };
+    if !superseded {
+        api.escalate_issue(&escalation).await?;
+    }
+    if record.ask.take().is_some() {
+        record.save(run)?;
+    }
     if !run.summary()?.current.is_terminal() {
         run.set_phase(Phase::Escalated, now())?;
     }
@@ -250,7 +296,9 @@ async fn merged_ungated(
     Ok(WatchEnd::MergedUngated { merge_sha })
 }
 
-/// Records the merge SHA on each check, writes `done` and hands the job on.
+/// Records the merge SHA on each check, writes `done` and hands the job on. `None` when the
+/// close is blocked by the runner's own ask, still open: a person has merged but not yet
+/// recorded it, so the watcher tries again at its next check.
 async fn finish_merge(
     dispatcher: &Dispatcher,
     job: &str,
@@ -259,7 +307,7 @@ async fn finish_merge(
     record: &mut DeliveryRecord,
     merge_sha: String,
     now: &impl Fn() -> OffsetDateTime,
-) -> Result<WatchEnd, DeliverError> {
+) -> Result<Option<WatchEnd>, DeliverError> {
     let url = record.pr.as_ref().map(|pr| pr.url.clone());
     // One `merge_sha` per acceptance check; an issue with no checks has nothing to prove.
     while record.merge_evidence_sent < record.evidence.len() {
@@ -302,9 +350,305 @@ async fn finish_merge(
                 "the merged job's claim was refused at hand-off; nothing more to do"
             );
         }
+        Err(DispatchError::Mcp(err))
+            if err.kind() == Some("close_blocked")
+                && waiting_on_ask(dispatcher.api(), job, record).await =>
+        {
+            if !record.close_wait_noted {
+                let noted = dispatcher
+                    .api()
+                    .add_issue_note(
+                        &record.key,
+                        &format!(
+                            "runner: {} is merged at {merge_sha}; closing the issue waits for \
+                             the runner's merge action on it to be recorded Done. The runner \
+                             tries the close again every {} minute(s).",
+                            url.as_deref().unwrap_or("the PR"),
+                            config.handoff.poll_minutes
+                        ),
+                    )
+                    .await;
+                match noted {
+                    Ok(_) => {
+                        record.close_wait_noted = true;
+                        record.save(run)?;
+                    }
+                    Err(err) => log_failed(job, "note the close wait", &err),
+                }
+            }
+            return Ok(None);
+        }
         Err(err) => return Err(err.into()),
     }
-    Ok(WatchEnd::Merged { merge_sha })
+    Ok(Some(WatchEnd::Merged { merge_sha }))
+}
+
+/// Whether the runner's ask is what may still block the close: open (any open escalation when
+/// its id is unknown), or unknown because the list could not be read for now.
+async fn waiting_on_ask(api: &TowerApi, job: &str, record: &DeliveryRecord) -> bool {
+    let Some(ask) = &record.ask else {
+        return false;
+    };
+    match api.open_escalation_ids(&record.key).await {
+        Ok(open) => match &ask.id {
+            Some(id) => open.contains(id),
+            None => !open.is_empty(),
+        },
+        Err(err) => {
+            log_failed(job, "list the issue's open escalations", &err);
+            retry_later(&err)
+        }
+    }
+}
+
+/// The PR was closed unmerged: the open ask is replaced by a question for a person, who
+/// decides whether the issue is worked again. A failure is logged; one worth retrying is kept
+/// for a restart.
+async fn supersede_on_close(
+    api: &TowerApi,
+    job: &str,
+    run: &Run,
+    config: &RunnerConfig,
+    record: &mut DeliveryRecord,
+    url: &str,
+) -> Result<(), DeliverError> {
+    let Some(ask) = record.ask.clone() else {
+        return Ok(());
+    };
+    let Some(id) = ask.id else {
+        record.ask = None;
+        record.save(run)?;
+        return Ok(());
+    };
+    let prefixes = Prefixes::from_config(config);
+    let decision = Escalation::decision(
+        record.key.clone(),
+        format!(
+            "{} {url} for {} was closed without being merged, so the runner failed its job and \
+             no merge is wanted any more. Re-pend the job so a runner works {} again?",
+            prefixes.decision, record.key, record.key
+        ),
+        Vec::new(),
+    );
+    match api.supersede_escalation(&id, &decision).await {
+        Ok(_) => {}
+        Err(err) if retry_later(&err) => {
+            log_failed(job, "supersede the merge ask of a closed PR", &err);
+            return Ok(());
+        }
+        Err(err) => log_failed(job, "supersede the merge ask of a closed PR", &err),
+    }
+    record.ask = None;
+    record.save(run)?;
+    Ok(())
+}
+
+/// The ask for a person while the PR waits on them (`merge = human`).
+struct Ask<'a> {
+    job: &'a str,
+    run: &'a Run,
+    config: &'a RunnerConfig,
+    forge: &'a Arc<dyn Forge>,
+    url: &'a str,
+    number: u64,
+    gated: &'a str,
+}
+
+impl Ask<'_> {
+    /// Brings the record's open ask to `want`: raises the merge ask when there is none, and
+    /// supersedes an ask of the other kind. A failed call is logged and tried again at the next
+    /// check; it never fails the watch.
+    async fn keep(
+        &self,
+        api: &TowerApi,
+        record: &mut DeliveryRecord,
+        want: AskKind,
+    ) -> Result<(), DeliverError> {
+        let open = record.ask.clone();
+        match open {
+            Some(ask) if ask.kind == want => {}
+            // A PR that moved before anything was asked has its note; nothing to replace.
+            None if want == AskKind::Moved => {}
+            None => {
+                let escalation = self.escalation(&record.key, want).await;
+                match api.escalate_issue(&escalation).await {
+                    Ok(answer) => {
+                        let id = escalation_id(&answer);
+                        if id.is_none() {
+                            tracing::warn!(
+                                job = self.job,
+                                "the merge ask carries no id; it cannot be superseded"
+                            );
+                        }
+                        record.ask = Some(OpenAsk { id, kind: want });
+                        record.save(self.run)?;
+                    }
+                    Err(err) => log_failed(self.job, "raise the merge ask", &err),
+                }
+            }
+            Some(OpenAsk { id: None, .. }) => {
+                tracing::warn!(
+                    job = self.job,
+                    "the open ask has no id and cannot be superseded"
+                );
+                record.ask = Some(OpenAsk {
+                    id: None,
+                    kind: want,
+                });
+                record.save(self.run)?;
+            }
+            Some(OpenAsk { id: Some(id), .. }) => {
+                let escalation = self.escalation(&record.key, want).await;
+                match api.supersede_escalation(&id, &escalation).await {
+                    Ok(answer) => {
+                        record.ask = Some(OpenAsk {
+                            id: escalation_id(&answer),
+                            kind: want,
+                        });
+                        record.save(self.run)?;
+                    }
+                    Err(err) if retry_later(&err) => {
+                        log_failed(self.job, "supersede the open ask", &err);
+                    }
+                    // Decided or otherwise no longer the runner's to change.
+                    Err(err) => {
+                        log_failed(self.job, "supersede the open ask", &err);
+                        record.ask = None;
+                        record.save(self.run)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn escalation(&self, key: &str, kind: AskKind) -> Escalation {
+        let prefixes = Prefixes::from_config(self.config);
+        let (url, gated) = (self.url, self.gated);
+        let after = match self.config.handoff.after_merge {
+            AfterMerge::Close => format!("closes {key}"),
+            AfterMerge::AwaitDeploy => format!("hands {key} on to await its deploy"),
+        };
+        match kind {
+            AskKind::Merge => {
+                let checks = self.checks().await;
+                let command = self.forge.merge_command(self.number, gated, key);
+                Escalation::action(
+                    key,
+                    format!("{} merge {url} ({key})", prefixes.action),
+                    format!(
+                        "The runner delivered {url} for {key} at commit {gated}, where the \
+                         repository's full gate passed. The runner is configured with \
+                         `[handoff] merge = \"human\"`, so a person merges it; the code ships \
+                         only after the merge. Checks on {gated}:\n{checks}"
+                    ),
+                    vec![
+                        format!(
+                            "Review {url}, and its checks above, against {key}'s acceptance checks"
+                        ),
+                        format!(
+                            "Merge it at {gated}, as the runner would with merge = auto: {command}"
+                        ),
+                        format!(
+                            "Record this action Done once it is merged: the runner then records \
+                             the merge commit as evidence on each acceptance check and {after}"
+                        ),
+                    ],
+                    format!(
+                        "{url} is merged at {gated}, and the runner has recorded the merge commit \
+                         as evidence on {key}'s acceptance checks and {after}"
+                    ),
+                    format!(
+                        "No recurring cost. Until it is merged, {key} stays in review and a \
+                         runner keeps its claim. A merge at any other commit records no evidence \
+                         and asks a person to check the merged code instead."
+                    ),
+                )
+            }
+            AskKind::Moved => Escalation::action(
+                key,
+                format!(
+                    "{} check {url} ({key}): it moved off the gated commit",
+                    prefixes.action
+                ),
+                format!(
+                    "The runner delivered {url} for {key} at commit {gated}, where the full gate \
+                     passed. Its head or target branch has changed since, so the runner will not \
+                     merge it, and records no evidence if it is merged."
+                ),
+                vec![
+                    format!("Review what changed on {url} after {gated}"),
+                    format!(
+                        "Either close the PR and re-pend {key}'s job so a runner delivers it \
+                         again, or merge it yourself, then record evidence and close {key} by hand"
+                    ),
+                ],
+                format!(
+                    "{url} is closed and {key}'s job is pending again, or {key} is closed with \
+                     evidence for the merged commit"
+                ),
+                format!("No recurring cost. Until this is done, {key} stays in review."),
+            ),
+        }
+    }
+
+    /// The gated commit's checks, one per line, as outbound text: redacted, one line each,
+    /// invisible characters replaced, clipped.
+    async fn checks(&self) -> String {
+        let sha = self.gated.to_owned();
+        match blocking(self.forge, move |f| f.checks(&sha)).await {
+            Ok(checks) if checks.is_empty() => "- none reported".to_owned(),
+            Ok(checks) => {
+                let mut lines: Vec<String> = checks
+                    .iter()
+                    .take(MAX_CHECKS)
+                    .map(|CheckState { name, state }| {
+                        format!(
+                            "- {}: {}",
+                            clip(&one_line(&outbound(self.run, name)), MAX_CHECK_NAME),
+                            clip(&one_line(&outbound(self.run, state)), 40)
+                        )
+                    })
+                    .collect();
+                if checks.len() > MAX_CHECKS {
+                    lines.push(format!("- and {} more", checks.len() - MAX_CHECKS));
+                }
+                lines.join("\n")
+            }
+            Err(err) => {
+                tracing::warn!(
+                    job = self.job,
+                    error = %self.run.redact_text(&err.to_string()),
+                    "cannot read the PR's checks"
+                );
+                "- the check states could not be read; see the PR".to_owned()
+            }
+        }
+    }
+}
+
+/// Whether a failed call may succeed later: the endpoint was unreachable, refused the token
+/// (a refresh may fix it), or Tower said it is retriable.
+fn retry_later(err: &McpError) -> bool {
+    err.is_transient() || matches!(err, McpError::Unauthorized(_))
+}
+
+/// Logs a failed Tracker call by its kind and Tower code, without the server's words.
+fn log_failed(job: &str, what: &str, err: &McpError) {
+    let kind = match err {
+        McpError::Unreachable(_) => "the endpoint is unreachable",
+        McpError::Unauthorized(_) => "the endpoint refused the token",
+        McpError::Rpc { .. } => "Tower refused the call",
+        McpError::Tool { .. } => "the tool failed",
+        McpError::Protocol(_) => "unexpected answer",
+    };
+    tracing::warn!(
+        job,
+        kind,
+        code = err.kind().unwrap_or("none"),
+        call = what,
+        "a Tracker call failed; the watch goes on"
+    );
 }
 
 fn lose(run: &Run, now: &impl Fn() -> OffsetDateTime) -> Result<WatchEnd, DeliverError> {
@@ -328,6 +672,10 @@ async fn blocking<T: Send + 'static>(
                 detail: err.to_string(),
             })
         })
+}
+
+fn clip(text: &str, max: usize) -> String {
+    savvagent_runner_mcp::tower::clip_chars(text, max)
 }
 
 fn one_line(text: &str) -> String {
