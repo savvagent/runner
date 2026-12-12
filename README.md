@@ -468,7 +468,21 @@ sandbox: the tests that start real sandboxes (the `savvagent-sandbox`, `runner-p
 `runner-verify` integration tests) cannot run in one, since the sandbox has no nested user
 namespaces, and `cargo deny` is left out, since it fetches the advisory database from
 github.com, which the sandbox does not reach. The merge gate (`just ci` on the host) runs both
-before a person merges. The host configuration entry (with the runner's user `runner`, home `/home/runner`):
+before a person merges.
+
+The quick gate runs the tests with [cargo-nextest](https://nexte.st)'s `ci` profile
+([`.config/nextest.toml`](.config/nextest.toml)), so it writes JUnit to
+`target/nextest/ci/junit.xml` (`gate.junit`) and the runner can confirm `{"test": id}` evidence
+and name a red baseline's failing tests. A test id is nextest's binary id and the test's path,
+joined by `::`: `savvagent-runner-config::config::bad_glob` for an integration test,
+`savvagent-runner-verify::evidence::tests::<name>` for a unit test. nextest runs no doctests, so
+the gate runs them with `cargo test --doc`; the full gate and `just ci` stay on `cargo test`. The
+runner's user needs cargo-nextest in its `~/.cargo/bin` (`cargo install --locked cargo-nextest`,
+once per host; developed against 0.9.151). Without it, or with one too old for the gate's
+`kind()` and `binary()` filters, the baseline is red and every job on this repository stops
+before its agent starts.
+
+The host configuration entry (with the runner's user `runner`, home `/home/runner`):
 
 ```toml
 [[repos]]
