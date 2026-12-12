@@ -497,13 +497,13 @@ async fn supersede_on_close(
     Ok(true)
 }
 
-/// Notes on `key` (best effort) that the runner could not replace its open action about `url`
-/// (`why`), so what that action asks no longer applies.
+/// Notes on `key` (best effort) that the runner could not replace its open action about the
+/// closed PR `url` (`why`), so what that action asks no longer applies.
 async fn note_stale_ask(api: &TowerApi, job: &str, key: &str, url: &str, why: &str) {
     let text = format!(
-        "runner: the PR {url} changed (it moved, closed or was merged elsewhere), but the runner \
-         could not replace its open action on this issue ({why}). What that action asks, \
-         including its merge command, no longer applies."
+        "runner: {url} was closed without being merged, but the runner could not replace its \
+         open action on this issue ({why}). What that action asks, including its merge command, \
+         no longer applies."
     );
     if let Err(err) = api.add_issue_note(key, &text).await {
         log_failed(job, "note a stale ask", &err);
@@ -601,7 +601,7 @@ impl Ask<'_> {
                         log_failed(self.job, "supersede the open ask", &err);
                         let why =
                             format!("Tracker refused it: {}", err.kind().unwrap_or("no code"));
-                        note_stale_ask(api, self.job, &record.key, self.url, &why).await;
+                        self.note_unreplaced(api, &record.key, want, &why).await;
                         record.ask = Some(OpenAsk {
                             id: Some(id),
                             kind: want,
@@ -612,6 +612,32 @@ impl Ask<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Notes on `key` (best effort) what the open action, which Tracker would not let the
+    /// runner replace (`why`), should now say: for `want` merge, the merge request itself.
+    async fn note_unreplaced(&self, api: &TowerApi, key: &str, want: AskKind, why: &str) {
+        let (url, gated) = (self.url, self.gated);
+        let text = match want {
+            AskKind::Merge => {
+                let command = self.forge.merge_command(self.number, gated, key);
+                format!(
+                    "runner: {url} is back at commit {gated}, where the full gate passed, but the \
+                     runner could not replace its open action on this issue ({why}), which still \
+                     asks to review a moved PR. Merge it as the runner would with merge = auto: \
+                     `{command}`. Then record that action Done, so the issue can close."
+                )
+            }
+            AskKind::Moved => format!(
+                "runner: {url} moved off commit {gated}, where the full gate passed, but the \
+                 runner could not replace its open action on this issue ({why}). Its merge \
+                 request no longer applies: the runner will not merge the PR, and records no \
+                 evidence if it is merged."
+            ),
+        };
+        if let Err(err) = api.add_issue_note(key, &text).await {
+            log_failed(self.job, "note an ask it could not replace", &err);
+        }
     }
 
     async fn escalation(&self, key: &str, kind: AskKind) -> Escalation {

@@ -768,23 +768,25 @@ async fn an_ask_tracker_will_not_let_the_runner_replace_stays_tracked_and_is_not
     // One ask only: the refusals neither forget it nor raise another beside it.
     assert_eq!(w.fake.calls_named("escalate_issue").len(), 1);
     assert_eq!(w.fake.escalations().len(), 1);
-    let stale: Vec<_> = w
+    let stale: Vec<String> = w
         .fake
         .calls_named("add_issue_note")
         .into_iter()
-        .filter(|n| {
-            n.args["text"]
-                .as_str()
-                .unwrap()
-                .contains("no longer applies")
-        })
+        .map(|n| n.args["text"].as_str().unwrap().to_owned())
+        .filter(|t| t.contains("could not replace its open action"))
         .collect();
     assert_eq!(stale.len(), 2, "moved, then back: {stale:?}");
+    assert!(stale[0].contains("too_many_supersedes"), "{}", stale[0]);
     assert!(
-        stale[0].args["text"]
-            .as_str()
-            .unwrap()
-            .contains("too_many_supersedes")
+        stale[0].contains("merge request no longer applies"),
+        "{}",
+        stale[0]
+    );
+    // Back at the gated commit, the note itself carries the merge request.
+    assert!(
+        stale[1].contains(&format!("`gh pr merge 7 --match-head-commit {GATED}")),
+        "{}",
+        stale[1]
     );
     // The close waited on the tracked ask until the person recorded it.
     assert_eq!(w.fake.job_status("job-9"), Some("completed"));
