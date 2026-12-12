@@ -2,7 +2,7 @@
 //! and the tree moves between the slot and the runner around them.
 //!
 //! Like the other sandbox tests these need the sandbox host setup (README, "Sandbox host setup";
-//! CI's test job does it) and the `savvagent-sandbox-helper` binary, which `cargo test
+//! `just ci` needs it on the host) and the `savvagent-sandbox-helper` binary, which `cargo test
 //! --workspace` builds. Without either they fail with the reason; they never skip.
 
 #![allow(clippy::unwrap_used)]

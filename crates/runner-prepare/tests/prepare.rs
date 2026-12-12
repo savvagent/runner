@@ -2,7 +2,7 @@
 //! RUN-6.
 //!
 //! Like RUN-5's sandbox tests, these need the sandbox host setup (README, "Sandbox host setup";
-//! CI's test job does it) and the `savvagent-sandbox-helper` binary, which `cargo test
+//! `just ci` needs it on the host) and the `savvagent-sandbox-helper` binary, which `cargo test
 //! --workspace` builds. Without either they fail with the reason; they never skip.
 //!
 //! Every fixture lives in a tempdir whose `Drop` takes slot-owned files back and removes the

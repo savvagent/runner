@@ -52,10 +52,9 @@ Savvagent only over the public MCP endpoint.
   failure. Its end-to-end tests drive every exit path against the fake Tower with no sandbox
   host.
 - `rust-toolchain.toml`: the pinned toolchain (stable). The workspace uses edition 2024.
-- `.github/workflows/ci.yml`: the CI gates (fmt, clippy, test, deny) on pull requests and pushes
-  to `main`.
 - `deny.toml`: the cargo-deny policy (advisories, licenses, bans, sources).
-- `justfile`: `just ci` runs the same gates locally.
+- `justfile`: `just ci` runs every gate (fmt, clippy, test, deny). There is no GitHub Actions CI:
+  the gate runs on the host (RUN-51).
 
 ## Development Workflow
 
@@ -77,8 +76,8 @@ Savvagent only over the public MCP endpoint.
   it once in the main checkout (`git -C <main checkout> config user.email rob@savvagent.com`;
   worktrees share it) and pass it on every merge.
 - merge: `gh pr merge <pr> --repo savvagent/runner --squash --delete-branch --author-email
-  rob@savvagent.com`. Agents may merge their own PR once CI is green on the head and the review
-  loop is done.
+  rob@savvagent.com`. Agents may merge their own PR once the merge gate (Ship) is
+  met on the head and the review loop is done.
 - after merge: `git branch -D <branch>`
 
 ### Worktree
@@ -91,20 +90,20 @@ Paths are relative to the main checkout (the directory holding this repo's prima
 ### Gates
 Run from the worktree root, before opening the PR and after every review fix.
 - format: `cargo fmt --all --check`
-- lint: `cargo clippy --workspace --all-targets -- -D warnings`
-- test: `cargo test --workspace`
+- lint: `cargo clippy --workspace --all-targets --locked -- -D warnings`
+- test: `cargo test --workspace --locked` (after `cargo build --workspace --locked`)
 - deny: `cargo deny --locked check` (dependency advisories, licenses, bans and sources, per
   `deny.toml`; must end `advisories ok, bans ok, licenses ok, sources ok`)
 - all: `just ci` (runs format, lint, test and deny in that order, stopping at the first failure)
 - evidence: report the test counts from `cargo test`; an ignored or skipped test is not a pass.
 - known red: none
-- toolchain: stable via `rust-toolchain.toml` (with rustfmt and clippy); CI installs the same
-  toolchain from that file with `rustup toolchain install` on ubuntu-latest and caches with
-  `Swatinem/rust-cache` (saved from `main` only). CI adds `--locked`, so a stale `Cargo.lock`
-  fails there. Third-party actions are pinned to commit SHAs. cargo-deny 0.22.2 is a one-time
-  install on every agent or developer machine (`cargo install --locked cargo-deny@0.22.2`;
-  `just ci` needs it); CI runs the same version through `EmbarkStudios/cargo-deny-action`, whose
-  image installs the toolchain from `rust-toolchain.toml`. Upgrade both together.
+- toolchain: stable via `rust-toolchain.toml` (with rustfmt and clippy). Clippy, build and test
+  run `--locked`, so a stale `Cargo.lock` fails. cargo-deny 0.22.2 is a one-time install on every
+  agent or developer machine (`cargo install --locked cargo-deny@0.22.2`; `just ci` checks the
+  version). The sandbox integration tests need the host setup in the README's "Sandbox host
+  setup" (user namespaces, `newuidmap`, a subordinate id range).
+- where: on the host, never in the runner's sandbox (it has no nested user namespaces and does not
+  reach github.com). No GitHub Actions run in this repository (RUN-51).
 
 ### Design docs
 - mode: tracker (the spec and plan go in the PR body)
@@ -125,11 +124,13 @@ Run from the worktree root, before opening the PR and after every review fix.
 
 ### Ship
 - deploy: none (no service: a merge to `main` is the finish line)
-- merge gate: the `CI` workflow's check runs `fmt`, `clippy`, `test` and `deny` (shown in the UI
-  as `CI / fmt` and so on) all green on the PR's head SHA
+- merge gate: `just ci` passed on a clean checkout of the PR's head SHA on the host, recorded as a
+  PR comment that names the full SHA, the `cargo test` totals (passed, failed, ignored) and the
+  deny line (`advisories ok, bans ok, licenses ok, sources ok`). No merge without one for the
+  current head; a push after it needs a new run.
 - merge gate ignore: none
 - pre-merge checks: none
-- verify: the merge gate on the merge commit (`CI` on the push to `main`)
+- verify: `just ci` on the merge commit (`origin/main` after the merge), on the host
 - release: none in v1. Publishing releases or crates is human-only.
 - version files: `crates/savvagent-runner/Cargo.toml` (inherits `workspace.package.version` from
   the root `Cargo.toml`)

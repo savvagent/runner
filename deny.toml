@@ -1,5 +1,5 @@
-# cargo-deny policy (RUN-13). CI runs `cargo deny --locked check` against it on every pull
-# request and push to main (the `CI / deny` check); `just deny` runs the same check locally.
+# cargo-deny policy (RUN-13). `just deny` runs `cargo deny --locked check` against it, as part of
+# the merge gate (`just ci` on the host, CLAUDE.md "Ship").
 # Schema: https://embarkstudios.github.io/cargo-deny/checks/cfg.html
 
 [graph]

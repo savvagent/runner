@@ -2,7 +2,7 @@
 //!
 //! These need what production needs: unprivileged user namespaces, a subordinate uid/gid range
 //! for the user running the tests, `newuidmap`/`newgidmap`, util-linux `unshare` and iproute2
-//! (README, "Sandbox host setup"; CI's test job sets the same up). Where that is missing they fail
+//! (README, "Sandbox host setup"; `just ci` needs it on the host). Where that is missing they fail
 //! with the setup error; they never skip.
 
 use std::collections::HashMap;

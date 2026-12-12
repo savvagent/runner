@@ -38,17 +38,18 @@ cargo build --release
 ./target/release/savvagent-runner --help
 ```
 
-The same checks CI runs:
+The merge gate, run on the host (there is no GitHub Actions CI):
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --workspace --locked
+cargo test --workspace --locked
 cargo deny --locked check
 ```
 
 or, with [just](https://github.com/casey/just), `just ci`. The dependency check needs
-[cargo-deny](https://github.com/EmbarkStudios/cargo-deny) at the version CI uses:
+[cargo-deny](https://github.com/EmbarkStudios/cargo-deny) at the pinned version:
 `cargo install --locked cargo-deny@0.22.2`. Its policy (advisories, licenses, bans, sources) is in
 `deny.toml`.
 
@@ -413,8 +414,8 @@ This repository's own [`.savvagent/runner.toml`](.savvagent/runner.toml) runs `c
 sandbox: the tests that start real sandboxes (the `savvagent-sandbox`, `runner-prepare` and
 `runner-verify` integration tests) cannot run in one, since the sandbox has no nested user
 namespaces, and `cargo deny` is left out, since it fetches the advisory database from
-github.com, which the sandbox does not reach. CI runs both on every pull request, and a person
-merges. The host configuration entry (with the runner's user `runner`, home `/home/runner`):
+github.com, which the sandbox does not reach. The merge gate (`just ci` on the host) runs both
+before a person merges. The host configuration entry (with the runner's user `runner`, home `/home/runner`):
 
 ```toml
 [[repos]]
@@ -585,7 +586,7 @@ The sandbox needs no root at run time, but the host must provide (one-time, by a
 
 Slot `n` runs as `start + n` of the user's first range (`SubordinateIds::slot`). The sandbox's
 integration tests (`cargo test -p savvagent-sandbox`) need the same setup and fail, rather than
-skip, without it; CI's test job applies it on the GitHub runner.
+skip, without it; `just ci` needs it on the host.
 
 The tests hand temporary directories to slot uids and take them back when they finish. Older
 versions of them left slot-owned `slot-home` directories under `/tmp/.tmp*` that the runner's
@@ -662,7 +663,7 @@ They are ignored by default (run them with `--ignored`) and need `SAVVAGENT_TEST
 `SAVVAGENT_TEST_HELPER`, `SAVVAGENT_TEST_SLOT_HOME` and `SAVVAGENT_TEST_RUNTIME_DIR` (a short
 path: socket paths must fit in 108 bytes). `live_claude_reads_a_file_in_the_sandbox` also needs
 `ANTHROPIC_API_KEY`; `live_the_model_api_is_reached_through_the_runner` uses a deliberately invalid
-key and checks that the API's own authentication error comes back. CI doesn't run them.
+key and checks that the API's own authentication error comes back. `just ci` doesn't run them.
 
 ## Supervisor
 
@@ -769,7 +770,7 @@ pull request as the final check. A gate that exits 0 without a usable JUnit file
 
 v1 (Linux only, `merge = "human"` by default) is merged to `main`; there is no tagged release.
 Every piece is tested against a fake Tower, a fake `gh`, local bare remotes and a fake agent;
-nothing in CI talks to a real Savvagent, GitHub or model endpoint.
+nothing in `just ci` talks to a real Savvagent, GitHub or model endpoint.
 
 | Area | Directory under `crates/` |
 |---|---|
