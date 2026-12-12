@@ -131,6 +131,8 @@ fn follow_up(title: &str) -> NewIssue {
             guardrails: Vec::new(),
         },
         body: String::new(),
+        // As a `delivery.json` from before holds records it: `send_delivery` holds it anyway.
+        hold: None,
     }
 }
 
@@ -164,8 +166,18 @@ async fn the_delivery_is_sent_once_with_follow_ups_held_for_triage() {
     assert_eq!(evidence[1].args["evidence"]["check"], "AC-2");
     assert_eq!(evidence[0].args["claim_token"], token.as_str());
 
-    assert_eq!(w.fake.calls_named("file_issue").len(), 2);
-    // Only the newly filed one is held for triage.
+    let filed = w.fake.calls_named("file_issue");
+    assert_eq!(filed.len(), 2);
+    // Every follow-up is filed held as an untriaged runner follow-up.
+    for call in &filed {
+        assert_eq!(
+            call.args["hold"]["reason"],
+            savvagent_runner_mcp::tower::FOLLOW_UP_HOLD_REASON,
+            "{:?}",
+            call.args
+        );
+    }
+    // Only the newly filed one gets a triage decision.
     let escalations = w.fake.calls_named("escalate_issue");
     assert_eq!(escalations.len(), 1);
     assert_eq!(escalations[0].args["key"], "RUN-901");

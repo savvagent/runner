@@ -30,6 +30,7 @@ savvagent-test-support = { path = "../test-support" }
 savvagent-runner-mcp = { path = ".", features = ["testkit"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

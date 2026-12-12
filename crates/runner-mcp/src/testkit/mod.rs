@@ -84,6 +84,9 @@ struct FakeJob {
     ticket_changes: u32,
     /// `claim_jobs` answers no context and this `contextError`.
     context_error: Option<String>,
+    /// The hold's reason while the job is held (SVC-310): `ready` omits it and `claim_jobs`
+    /// refuses it `job_held`.
+    held: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -289,7 +292,37 @@ impl FakeTower {
             ticket_changed_at: None,
             ticket_changes: 0,
             context_error: None,
+            held: None,
         });
+    }
+
+    /// Holds `job` with `reason` (SVC-310): `ready` omits it and `claim_jobs` refuses it
+    /// `job_held` until [`FakeTower::release_hold`].
+    pub fn hold_job(&self, job: &str, reason: &str) {
+        self.with_job(job, |j| j.held = Some(reason.to_owned()));
+    }
+
+    /// Releases `job`'s hold.
+    pub fn release_hold(&self, job: &str) {
+        self.with_job(job, |j| j.held = None);
+    }
+
+    /// Why `job` is held, or `None` when it is not.
+    pub fn hold_of(&self, job: &str) -> Option<String> {
+        self.lock()
+            .jobs
+            .iter()
+            .find(|j| j.id == job)
+            .and_then(|j| j.held.clone())
+    }
+
+    /// The job a created `file_issue` linked to issue `key` (`job-<key>`), if any.
+    pub fn job_for_issue(&self, key: &str) -> Option<String> {
+        self.lock()
+            .jobs
+            .iter()
+            .find(|j| j.ticket == key)
+            .map(|j| j.id.clone())
     }
 
     fn with_job(&self, job: &str, f: impl FnOnce(&mut FakeJob)) {
@@ -357,6 +390,11 @@ impl FakeTower {
         self.lock()
             .refuse_claims
             .insert(job.to_owned(), code.to_owned());
+    }
+
+    /// Stop refusing claims of `job` (undoes [`FakeTower::refuse_claims`]).
+    pub fn allow_claims(&self, job: &str) {
+        self.lock().refuse_claims.remove(job);
     }
 
     /// Refuse every `complete_job` and `fail_job` of `job` with Tower code `code` (not
@@ -687,6 +725,7 @@ impl Inner {
                     .jobs
                     .iter()
                     .filter(|j| repo.is_none_or(|r| r == j.repo))
+                    .filter(|j| j.held.is_none())
                     .filter(|j| {
                         j.status == "pending"
                             || (j.status == "in-progress"
@@ -761,6 +800,42 @@ impl Inner {
                     }));
                 }
                 let key = format!("RUN-{}", 900 + self.filed);
+                // Like Tracker, a created issue gets a pending job, held when the request asks
+                // (SVC-310: `hold.reason`, required and non-empty).
+                let held = match args.get("hold") {
+                    None | Some(Value::Null) => None,
+                    Some(hold) => Some(
+                        hold["reason"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|r| !r.is_empty())
+                            .ok_or_else(|| refuse("invalid_argument"))?
+                            .to_owned(),
+                    ),
+                };
+                let repo = args["repo"].as_str().unwrap_or("").to_owned();
+                let id = format!("job-{key}");
+                self.jobs.push(FakeJob {
+                    id: id.clone(),
+                    ticket: key.clone(),
+                    repo,
+                    status: "pending",
+                    attempts: 0,
+                    claim: None,
+                    failure: None,
+                    result: None,
+                    failed_claim: None,
+                    cancel_requested_at: None,
+                    cancel_at_get_job: None,
+                    change_at_get_job: None,
+                    get_job_calls: 0,
+                    get_job_outage: None,
+                    ticket_stale: false,
+                    ticket_changed_at: None,
+                    ticket_changes: 0,
+                    context_error: None,
+                    held,
+                });
                 Ok(json!({
                     "filed": {"result": "created", "issue": {"key": key}},
                     "job": {"job": "linked"},
@@ -852,6 +927,9 @@ impl Inner {
                 return Err(refuse(code));
             }
             let job = self.job_mut(id)?;
+            if job.held.is_some() {
+                return Err(refuse("job_held"));
+            }
             let lapsed = job.claim.as_ref().is_some_and(|c| c.expires_at <= now);
             if !(job.status == "pending" || (job.status == "in-progress" && lapsed)) {
                 return Err(refuse("already_claimed"));

@@ -377,6 +377,112 @@ async fn a_refused_claim_moves_on_to_the_next_ready_job() {
     assert_eq!(handle.job, "job-2");
 }
 
+/// The log lines a test's dispatcher writes, captured.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log lock").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().expect("log lock")).into_owned()
+    }
+}
+
+/// A `claim_jobs` refused `job_held` (the job was held after `ready` listed it) is no
+/// work: the dispatcher logs it once, never fails or backs off for it, polls on at the idle
+/// pace and claims the job once a person releases the hold.
+#[tokio::test(start_paused = true)]
+async fn a_held_job_is_no_work_logged_once_not_an_error() {
+    let log = Captured::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer({
+                let log = log.clone();
+                move || log.clone()
+            })
+            .finish(),
+    );
+    let fake = FakeTower::new();
+    fake.add_job("job-1", "RUN-1", REPO);
+    fake.refuse_claims("job-1", "job_held");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let d = Arc::new(
+        dispatcher(
+            &fake,
+            &tmp.path().join("state"),
+            &tmp.path().join("runs"),
+            1,
+        )
+        .await,
+    );
+    let waiting = tokio::spawn({
+        let d = Arc::clone(&d);
+        async move { d.next_claim(1).await }
+    });
+    // Three idle polls' worth: each round asks again, a minute apart (not the 5 s backoff).
+    sleep(minutes(3) + Duration::from_secs(1)).await;
+    assert!(!waiting.is_finished(), "a held job is not an error");
+    let claims = fake.attempts_named("claim_jobs");
+    assert_eq!(claims.len(), 4, "one claim per idle poll");
+    for pair in claims.windows(2) {
+        assert_eq!(pair[1].at - pair[0].at, Duration::from_secs(60));
+    }
+    let text = log.text();
+    assert_eq!(text.matches("job is held").count(), 1, "{text}");
+    assert!(!text.contains("backing off"), "{text}");
+    assert!(!text.contains("claim refused"), "{text}");
+
+    // Released, it is claimed at the next poll.
+    fake.allow_claims("job-1");
+    let handle = timeout(minutes(2), waiting)
+        .await
+        .expect("claims once released")
+        .expect("joins")
+        .expect("claims");
+    assert_eq!(handle.job, "job-1");
+}
+
+/// The fake Tower's `ready` omits a held job (SVC-310), and `claim_jobs` refuses it `job_held`,
+/// so a held job and a ready one: the ready one is claimed, the held one never asked for.
+#[tokio::test(start_paused = true)]
+async fn ready_omits_a_held_job() {
+    let fake = FakeTower::new();
+    fake.add_job("job-1", "RUN-1", REPO);
+    fake.add_job("job-2", "RUN-2", REPO);
+    fake.hold_job("job-1", "Untriaged runner follow-up");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let d = dispatcher(
+        &fake,
+        &tmp.path().join("state"),
+        &tmp.path().join("runs"),
+        1,
+    )
+    .await;
+    let handle = d.next_claim(1).await.expect("claims");
+    assert_eq!(handle.job, "job-2");
+    let claimed: Vec<_> = fake
+        .calls_named("claim_jobs")
+        .into_iter()
+        .map(|c| c.args["jobs"].clone())
+        .collect();
+    assert_eq!(claimed, [json!(["job-2"])]);
+    assert_eq!(fake.job_status("job-1"), Some("pending"));
+    assert_eq!(
+        fake.hold_of("job-1").as_deref(),
+        Some("Untriaged runner follow-up")
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_claim_without_a_token_is_failed_not_kept() {
     let fake = FakeTower::new();

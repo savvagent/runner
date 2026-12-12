@@ -22,6 +22,9 @@ pub const CLAIM_REFUSAL_CODES: [&str; 5] = [
     "issue_closed",
 ];
 
+/// Tower's code for a claim of a held job (SVC-310): a person has not released it yet.
+pub const JOB_HELD: &str = "job_held";
+
 /// Why a tool call failed. Messages come from the server or the transport; none carries a
 /// request body or header, so no token.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -71,6 +74,12 @@ impl McpError {
     pub fn is_claim_refusal(&self) -> bool {
         matches!(self, Self::Rpc { kind: Some(kind), retriable: false, .. }
             if CLAIM_REFUSAL_CODES.contains(&kind.as_str()))
+    }
+
+    /// Whether Tower refused a claim because the job is held (`job_held`, SVC-310): no work for
+    /// now, not an error.
+    pub fn is_job_held(&self) -> bool {
+        self.kind() == Some(JOB_HELD)
     }
 
     /// Tower's code, when the server sent one.
