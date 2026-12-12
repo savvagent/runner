@@ -146,8 +146,15 @@ fn check_escalation(args: &Value) -> Result<(), (String, bool)> {
     let text = |field: &str| args.get(field).and_then(Value::as_str).map(str::trim);
     let hidden = |t: &str| {
         t.chars().any(|c| {
-            matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+            matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}')
         })
+    };
+    // Control characters: none in a one-line field, only line breaks and tabs in the others.
+    let controls = |t: &str, multi: bool| {
+        t.chars()
+            .any(|c| c.is_control() && !(multi && (c == '\n' || c == '\t')))
     };
     if args.get("key").and_then(Value::as_str).is_none() {
         return Err(bad());
@@ -177,9 +184,14 @@ fn check_escalation(args: &Value) -> Result<(), (String, bool)> {
                 let fine = (2..=5).contains(&options.len())
                     && options.iter().all(|o| {
                         (1..=80).contains(&o.chars().count())
-                            && !o.contains('\n')
+                            && !controls(o, false)
                             && !hidden(o)
-                            && seen.insert(o.to_lowercase())
+                            && seen.insert(
+                                o.split_whitespace()
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                                    .to_lowercase(),
+                            )
                     });
                 if !fine {
                     return Err(bad());
@@ -190,14 +202,14 @@ fn check_escalation(args: &Value) -> Result<(), (String, bool)> {
         Some("action") => {
             if !options.is_empty()
                 || reason.chars().count() > 200
-                || reason.contains('\n')
+                || controls(reason, false)
                 || hidden(reason)
             {
                 return Err(bad());
             }
             let required = |field: &str, max: usize| {
                 text(field)
-                    .filter(|t| !t.is_empty() && t.len() <= max)
+                    .filter(|t| !t.is_empty() && t.len() <= max && !controls(t, true))
                     .map(drop)
                     .ok_or_else(bad)
             };
@@ -212,7 +224,10 @@ fn check_escalation(args: &Value) -> Result<(), (String, bool)> {
             let mut total = 0;
             for step in steps {
                 let step = step.as_str().map(str::trim).ok_or_else(bad)?;
-                if !(1..=1000).contains(&step.chars().count()) || hidden(step) {
+                if !(1..=1000).contains(&step.chars().count())
+                    || hidden(step)
+                    || controls(step, true)
+                {
                     return Err(bad());
                 }
                 total += step.len();

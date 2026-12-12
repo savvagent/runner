@@ -8,7 +8,7 @@
 use savvagent_run_store::Run;
 use savvagent_runner_config::RunnerConfig;
 use savvagent_runner_mcp::tower::{
-    Check, Escalation, IssueSpec, IssueType, NewIssue, Priority, clip_chars,
+    Check, Escalation, IssueSpec, IssueType, MAX_ACTION_TITLE_CHARS, NewIssue, Priority, clip_chars,
 };
 
 /// Tracker's bounds on a decision's options: 2 to 5 labels of at most 80 characters.
@@ -129,14 +129,20 @@ pub fn escalation_request(
             quote(&tried).trim_start_matches("> ")
         ));
     }
-    let title = quote_inline(&opt(&e.title).unwrap_or_default());
+    // Clipped before it is quoted, so the closing quote that marks the agent's words survives.
+    let title_text = |prefix: &str| {
+        let room = MAX_ACTION_TITLE_CHARS.saturating_sub(prefix.chars().count() + 3);
+        clip_chars(&one_line(&opt(&e.title).unwrap_or_default()), room)
+    };
     if decision {
+        let title = quote_inline(&opt(&e.title).unwrap_or_default());
         // A decision carries a reason and options only: the agent's explanation is part of the
         // reason, still marked as the agent's.
         let mut options: Vec<String> = Vec::new();
         for o in e.options.iter().filter(|s| !s.trim().is_empty()) {
             let label = quote_inline(&clip_chars(&one_line(&clean(o)), MAX_OPTION_CHARS - 2));
-            if !options.contains(&label) && options.len() < MAX_OPTIONS {
+            let same = |l: &String| l.to_lowercase() == label.to_lowercase();
+            if !options.iter().any(same) && options.len() < MAX_OPTIONS {
                 options.push(label);
             }
         }
@@ -153,7 +159,7 @@ pub fn escalation_request(
         .steps
         .iter()
         .filter(|s| !s.trim().is_empty())
-        .map(|s| quote_inline(&clean(s)))
+        .map(|s| quote_inline(&clip_chars(&one_line(&clean(s)), 998)))
         .collect();
     // An action needs a cost: the agent's own, or a plain statement that it gave none.
     let cost = opt(&e.cost).map_or_else(
@@ -162,7 +168,11 @@ pub fn escalation_request(
     );
     Escalation::action(
         key,
-        format!("{} {title}", prefixes.action),
+        format!(
+            "{} {}",
+            prefixes.action,
+            quote_inline(&title_text(&prefixes.action))
+        ),
         why,
         steps,
         opt(&e.check).map(|t| quote(&t)).unwrap_or_default(),

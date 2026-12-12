@@ -118,3 +118,33 @@ fn an_action_title_is_cut_to_one_line_of_at_most_200_characters() {
     assert!(!e.reason().contains('\n'));
     assert!(escalation_accepted(&wire(&e)));
 }
+
+#[test]
+fn steps_and_a_decision_reason_are_cut_to_trackers_totals() {
+    let steps: Vec<String> = (0..40).map(|_| "\u{1f600}".repeat(900)).collect();
+    let e = Escalation::action("RUN-1", "ACTION: x", "why", steps, "check", "cost");
+    assert!(escalation_accepted(&wire(&e)));
+    assert!(e.steps().is_some_and(|s| s.len() <= 30));
+    let d = Escalation::decision("RUN-1", "r".repeat(40_000), Vec::new());
+    assert!(escalation_accepted(&wire(&d)));
+}
+
+#[test]
+fn control_and_hidden_characters_are_refused() {
+    let mut args = wire(&action());
+    args["reason"] = json!("tab\rtitle");
+    assert!(!escalation_accepted(&args));
+    let mut args = wire(&action());
+    args["why"] =
+        json!("soft\u{ad}hyphen is not hidden in why? it is a format char only in titles");
+    // `why` is free text: only control characters are refused there.
+    assert!(escalation_accepted(&args));
+    args["why"] = json!("bell\u{7}");
+    assert!(!escalation_accepted(&args));
+    let args = wire(&Escalation::decision(
+        "RUN-1",
+        "d",
+        vec!["a\u{ad}b".to_owned(), "c".to_owned()],
+    ));
+    assert!(!escalation_accepted(&args));
+}

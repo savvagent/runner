@@ -146,7 +146,7 @@ pub enum Escalation {
 }
 
 impl Escalation {
-    /// A decision on issue `key`.
+    /// A decision on issue `key`. A reason past Tracker's 16 KiB is cut.
     pub fn decision(
         key: impl Into<String>,
         reason: impl Into<String>,
@@ -154,7 +154,7 @@ impl Escalation {
     ) -> Self {
         Self::Decision {
             key: key.into(),
-            reason: reason.into(),
+            reason: clip_bytes(&reason.into(), MAX_DECISION_REASON_BYTES),
             options,
         }
     }
@@ -180,7 +180,7 @@ impl Escalation {
             key: key.into(),
             reason: clip_chars(&title, MAX_ACTION_TITLE_CHARS),
             why: clip_bytes(&why.into(), 4096),
-            steps: steps.iter().take(30).map(|s| clip_chars(s, 1000)).collect(),
+            steps: clip_steps(&steps),
             check: clip_bytes(&check.into(), 4096),
             cost: clip_bytes(&cost.into(), 2048),
         }
@@ -249,6 +249,30 @@ impl Escalation {
     }
 }
 
+/// Longest decision reason Tracker takes, in bytes.
+const MAX_DECISION_REASON_BYTES: usize = 16 * 1024;
+
+/// An action's steps within Tracker's bounds: at most 30 non-blank steps of 1000 characters, and
+/// 16 KiB together (the step that would pass it is cut to fit, the rest dropped).
+fn clip_steps(steps: &[String]) -> Vec<String> {
+    let mut left = 16 * 1024;
+    let mut out = Vec::new();
+    for step in steps
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .take(30)
+    {
+        let step = clip_bytes(&clip_chars(step, 1000), left);
+        if step.is_empty() {
+            break;
+        }
+        left -= step.len();
+        out.push(step);
+    }
+    out
+}
+
 /// Longest action title Tracker takes, in characters.
 pub const MAX_ACTION_TITLE_CHARS: usize = 200;
 
@@ -267,7 +291,10 @@ fn clip_bytes(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
     }
-    let mut end = max.saturating_sub('\u{2026}'.len_utf8());
+    if max < '\u{2026}'.len_utf8() {
+        return String::new();
+    }
+    let mut end = max - '\u{2026}'.len_utf8();
     while !text.is_char_boundary(end) {
         end -= 1;
     }

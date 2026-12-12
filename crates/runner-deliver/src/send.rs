@@ -72,10 +72,9 @@ pub async fn send_delivery(
                                 &key,
                                 &format!(
                                     "the triage decision on the follow-up {new_key} (number \
-                                     {number} of {})",
+                                     {number} of {}), which stays filed with no decision on it",
                                     record.follow_ups.len()
                                 ),
-                                &err,
                             )
                             .await?;
                         }
@@ -91,7 +90,6 @@ pub async fn send_delivery(
                         "follow-up {number} of {} the agent proposed",
                         record.follow_ups.len()
                     ),
-                    &err,
                 )
                 .await?;
             }
@@ -118,16 +116,18 @@ pub async fn send_delivery(
     Ok(())
 }
 
-/// Notes on `key` that Tracker refused `what` and the runner skipped it.
+/// Notes on `key` that Tracker refused `what` (`invalid_argument`) and the runner skipped it.
+/// Tracker's message is left out: it can echo the agent's text.
 async fn skipped(
     api: &savvagent_runner_mcp::tower::TowerApi,
     key: &str,
     what: &str,
-    err: &savvagent_runner_mcp::McpError,
 ) -> Result<(), DeliverError> {
     api.add_issue_note(
         key,
-        &format!("runner: Tracker refused {what} ({err}); the runner skipped it and went on"),
+        &format!(
+            "runner: Tracker refused {what} (invalid_argument); the runner skipped it and went on"
+        ),
     )
     .await?;
     Ok(())
