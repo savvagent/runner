@@ -1657,6 +1657,10 @@ async fn a_refused_triage_decision_is_noted_and_skipped() {
     assert_eq!(triage.len(), 2, "{triage:?}");
     // The merge ask is refused too: tried at each check of the open PR, never failing the job.
     assert!(!asks.is_empty());
+    assert!(
+        host.fake.escalations().is_empty(),
+        "every escalation was refused"
+    );
     let notes = host.notes("RUN-71");
     assert_eq!(
         notes

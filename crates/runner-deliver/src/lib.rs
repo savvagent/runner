@@ -9,7 +9,9 @@
 //!   `delivery.json` after a restart.
 //! - [`watch_pr`] polls the PR every `handoff.poll_minutes` until it is merged (merge SHA as
 //!   evidence, then `await_deploy` or `close_issue`), or closed unmerged (`OTHER`, "PR closed
-//!   by reviewer").
+//!   by reviewer"). With `merge = "human"` it keeps one action escalation on the issue asking a
+//!   person to merge the PR (with the merge command and the check states), replaced when the
+//!   PR moves or closes, and waits for it to be recorded before the issue's close.
 //!
 //! The runner never calls `confirm_merge_sha`: Tower confirms recorded merge SHAs itself.
 

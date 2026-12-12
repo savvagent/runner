@@ -311,6 +311,15 @@ fn a_commits_checks_are_read() {
         ]
     );
     assert!(gh.cli(None).checks("HEAD; id").is_err());
+
+    // Neither readable (a token without the checks and statuses permissions): an error.
+    fs::write(
+        gh.path().join("stderr"),
+        "HTTP 403: Resource not accessible\n",
+    )
+    .unwrap();
+    let err = gh.cli(None).checks(HEAD).unwrap_err();
+    assert!(err.detail.contains("HTTP 403"), "{err}");
 }
 
 #[test]

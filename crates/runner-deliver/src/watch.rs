@@ -1,5 +1,11 @@
 //! The PR watcher (design §6.8 steps 5 and 6): poll the PR every `handoff.poll_minutes` while
 //! the claim is held (the keeper renews it), until it is merged or closed.
+//!
+//! With `merge = "human"` it keeps one action escalation open on the issue while the PR waits
+//! on a person (RUN-50): the merge ask, raised the first time the PR is seen open at the gated
+//! commit, replaced when the PR moves, closes or is merged elsewhere, and recorded in
+//! `delivery.json`. An open escalation blocks Tracker's close, so after the merge the watcher
+//! waits for the person to record the ask before the issue can close.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,9 +27,12 @@ use crate::record::{AskKind, DeliveryRecord, OpenAsk};
 const UNREADABLE_POLLS: u32 = 6;
 /// The `fail_job` error for a PR closed without a merge (AC-4).
 pub const CLOSED_UNMERGED: &str = "PR closed by reviewer";
-/// The most check states an ask lists, and the longest name it shows.
+/// The most check states a merge ask lists.
 const MAX_CHECKS: usize = 30;
+/// The longest check name a merge ask shows, in characters.
 const MAX_CHECK_NAME: usize = 100;
+/// The longest check state a merge ask shows, in characters.
+const MAX_CHECK_STATE: usize = 40;
 
 /// How a watch ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -361,7 +370,7 @@ async fn finish_merge(
                         &record.key,
                         &format!(
                             "runner: {} is merged at {merge_sha}; closing the issue waits for \
-                             the runner's merge action on it to be recorded Done. The runner \
+                             the runner's open action on it to be recorded Done. The runner \
                              tries the close again every {} minute(s).",
                             url.as_deref().unwrap_or("the PR"),
                             config.handoff.poll_minutes
@@ -384,7 +393,8 @@ async fn finish_merge(
 }
 
 /// Whether the runner's ask is what may still block the close: open (any open escalation when
-/// its id is unknown), or unknown because the list could not be read for now.
+/// its id is unknown), or unknown because the list could not be read. An unreadable list keeps
+/// the watcher waiting rather than failing the job (a failed Tracker call never does).
 async fn waiting_on_ask(api: &TowerApi, job: &str, record: &DeliveryRecord) -> bool {
     let Some(ask) = &record.ask else {
         return false;
@@ -396,7 +406,7 @@ async fn waiting_on_ask(api: &TowerApi, job: &str, record: &DeliveryRecord) -> b
         },
         Err(err) => {
             log_failed(job, "list the issue's open escalations", &err);
-            retry_later(&err)
+            true
         }
     }
 }
@@ -457,7 +467,8 @@ struct Ask<'a> {
 impl Ask<'_> {
     /// Brings the record's open ask to `want`: raises the merge ask when there is none, and
     /// supersedes an ask of the other kind. A failed call is logged and tried again at the next
-    /// check; it never fails the watch.
+    /// check; it never fails the watch. As in `send.rs`, a call Tracker took whose answer was
+    /// lost (or a crash before the save) is sent again: a repeated ask, never a missing one.
     async fn keep(
         &self,
         api: &TowerApi,
@@ -606,7 +617,7 @@ impl Ask<'_> {
                         format!(
                             "- {}: {}",
                             clip(&one_line(&outbound(self.run, name)), MAX_CHECK_NAME),
-                            clip(&one_line(&outbound(self.run, state)), 40)
+                            clip(&one_line(&outbound(self.run, state)), MAX_CHECK_STATE)
                         )
                     })
                     .collect();

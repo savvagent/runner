@@ -701,3 +701,41 @@ async fn a_failed_ask_is_retried_at_the_next_check_without_failing_the_job() {
     assert!(w.fake.failure_of("job-9").is_none());
     assert_eq!(w.phase(), Phase::Done);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_pr_that_moved_before_any_ask_is_only_noted() {
+    let w = in_review("", Vec::new()).await;
+    w.forge.answer(Ok(open(MOVED)));
+    w.forge.answer(Ok(open(MOVED)));
+    w.forge.answer(Ok(closed()));
+    assert_eq!(w.watch().await, WatchEnd::Closed);
+    assert!(w.fake.attempts_named("escalate_issue").is_empty());
+    assert!(w.fake.attempts_named("supersede_escalation").is_empty());
+    let notes = w.fake.calls_named("add_issue_note");
+    assert_eq!(notes.len(), 1);
+    assert!(
+        notes[0].args["text"]
+            .as_str()
+            .unwrap()
+            .contains("will not merge it")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_escalation_list_keeps_the_close_waiting() {
+    let w = in_review("[handoff]\nafter_merge = \"close\"\n", Vec::new()).await;
+    w.forge.answer(Ok(open(GATED)));
+    w.forge.answer(Ok(merged()));
+    w.fake.refuse_tool("list_escalations", "insufficient_scope");
+    let person = async {
+        tokio::time::sleep(Duration::from_secs(12 * 60)).await;
+        w.fake.allow_tool("list_escalations");
+        w.fake.decide_escalation(&w.open_ids()[0]);
+    };
+    let (end, ()) = tokio::join!(w.watch(), person);
+    assert!(matches!(end, WatchEnd::Merged { .. }));
+    // Blocked at 5 and 10 minutes with the list refused, closed at 15.
+    assert_eq!(w.fake.attempts_named("close_issue").len(), 3);
+    assert_eq!(w.fake.job_status("job-9"), Some("completed"));
+    assert!(w.fake.failure_of("job-9").is_none());
+}

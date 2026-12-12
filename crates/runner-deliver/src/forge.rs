@@ -100,7 +100,8 @@ pub trait Forge: Send + Sync {
     /// squash commit's message is the runner's own (`<key>: ...`, `Refs <key>`), never the PR's
     /// title or body, so no agent text reaches the trunk's history.
     fn merge(&self, number: u64, head_sha: &str, key: &str) -> Result<(), ForgeError>;
-    /// The checks on commit `sha`: its check runs and commit statuses.
+    /// The checks on commit `sha`: its check runs and commit statuses. Whatever of the two can
+    /// be read; an error only when neither can.
     fn checks(&self, sha: &str) -> Result<Vec<CheckState>, ForgeError>;
     /// The command [`Forge::merge`] runs for these arguments, for a person to run instead
     /// (`merge = human`). It never carries a credential.
@@ -366,9 +367,11 @@ impl GhCli {
     }
 }
 
-/// `arg` as one shell word: bare when it is plain, else single-quoted.
+/// `arg` as one shell word: bare when it is plain, else single-quoted (a leading `=` too, which
+/// zsh expands).
 fn shell_quote(arg: &str) -> String {
     let plain = !arg.is_empty()
+        && !arg.starts_with('=')
         && arg
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_./:@+=,".contains(&b));
@@ -512,22 +515,33 @@ impl Forge for GhCli {
                 "the commit must be a full commit id",
             ));
         }
+        // Each read stands alone: a token that may read one of them still shows what it can.
         let runs_path = format!("repos/{}/commits/{sha}/check-runs?per_page=100", self.repo);
-        let runs: CheckRunsOut = self.api_json("read the checks", &["api", &runs_path], None)?;
+        let runs = self.api_json::<CheckRunsOut>("read the checks", &["api", &runs_path], None);
         let status_path = format!("repos/{}/commits/{sha}/status?per_page=100", self.repo);
-        let statuses: StatusOut = self.api_json("read the checks", &["api", &status_path], None)?;
+        let statuses = self.api_json::<StatusOut>("read the checks", &["api", &status_path], None);
+        if let (Err(err), Err(_)) = (&runs, &statuses) {
+            return Err(err.clone());
+        }
         let mut checks: Vec<CheckState> = runs
-            .check_runs
+            .map(|runs| runs.check_runs)
+            .unwrap_or_default()
             .into_iter()
             .map(|run| CheckState {
                 name: run.name,
                 state: run.conclusion.unwrap_or(run.status),
             })
             .collect();
-        checks.extend(statuses.statuses.into_iter().map(|status| CheckState {
-            name: status.context,
-            state: status.state,
-        }));
+        checks.extend(
+            statuses
+                .map(|out| out.statuses)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|status| CheckState {
+                    name: status.context,
+                    state: status.state,
+                }),
+        );
         Ok(checks)
     }
 
