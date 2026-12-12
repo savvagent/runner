@@ -189,7 +189,11 @@ fn version(check: bool) -> ExitCode {
         &mut out,
     )) {
         Ok(code) => ExitCode::from(code),
-        Err(_) => ExitCode::from(2),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::from(2),
+        Err(err) => {
+            eprintln!("savvagent-runner: cannot write the status: {err}");
+            ExitCode::from(2)
+        }
     }
 }
 

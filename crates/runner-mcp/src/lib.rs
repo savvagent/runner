@@ -33,6 +33,9 @@ pub mod state;
 pub mod testkit;
 pub mod tower;
 pub mod transport;
+/// The build's version stamp (RUN-58): used by `build.rs`, and by the runner only for
+/// [`version_stamp::is_commit`].
+#[doc(hidden)]
 pub mod version_stamp;
 
 pub use client::{McpClient, McpError};
