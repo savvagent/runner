@@ -185,21 +185,25 @@ async fn post_progress(
     }
 }
 
-/// Answers one check before delivery. A Tower call can be slow; a claim lost meanwhile still
-/// trips the stop flag at once. The answer always runs to its end (it is never dropped for the
-/// watch), so the blocking half is never told `Lost` for a claim that is still held.
+/// Answers one check before delivery. A Tower call can be slow, and the check right before the
+/// push may retry an unreachable `get_job` for minutes (RUN-47). A claim lost meanwhile trips
+/// the stop flag and drops the answer at once (RUN-54): the request's reply goes unanswered, so
+/// the blocking half ends the run as `Lost`, as it does for a loss seen after an answer. Only
+/// the watch firing drops it, so a claim that is still held always gets its answer.
 async fn answer_recheck(
     rechecker: &mut Rechecker,
     api: &TowerApi,
     watch: &mut ClaimWatch,
     request: RecheckRequest,
 ) {
-    let answer = rechecker.answer(api, request.last);
-    tokio::pin!(answer);
-    let answer = loop {
-        tokio::select! {
-            answer = &mut answer => break answer,
-            () = watch.lost() => {}
+    if watch.reason.is_some() {
+        return;
+    }
+    let answer = tokio::select! {
+        answer = rechecker.answer(api, request.last) => answer,
+        () = watch.lost() => {
+            tracing::info!(job = %watch.job, "the claim was lost during the check; not waiting for it");
+            return;
         }
     };
     // The receiver is gone only when the job's thread is: nobody waits for the answer.
