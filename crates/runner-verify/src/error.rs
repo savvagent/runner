@@ -28,6 +28,10 @@ pub enum VerifyError {
     },
     #[error("invalid input: {0}")]
     Invalid(String),
+    /// The slot's stop flag tripped (its claim was lost) and the sandbox was killed: what ran
+    /// says nothing about the change.
+    #[error("stopped: the slot's claim was lost")]
+    Stopped,
 }
 
 impl VerifyError {

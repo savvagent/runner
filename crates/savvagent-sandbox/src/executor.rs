@@ -8,6 +8,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,8 @@ use crate::subid::{SlotIds, SubordinateIds};
 
 /// The loopback port the egress bridge listens on inside the sandbox's own network namespace.
 pub const PROXY_PORT: u16 = 3128;
+/// How often [`Executor::run`] looks at a request's stop flag ([`ExecRequest::stop_on`]).
+pub const STOP_POLL: Duration = Duration::from_millis(100);
 /// Per-stream output kept by [`Executor::run`] unless configured otherwise.
 pub const DEFAULT_MAX_OUTPUT: usize = 16 * 1024 * 1024;
 
@@ -95,6 +98,7 @@ pub struct ExecRequest {
     stdin: Option<Vec<u8>>,
     parent_env: Option<HashMap<String, OsString>>,
     services: Vec<(u16, Arc<dyn LoopbackService>)>,
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl ExecRequest {
@@ -113,6 +117,7 @@ impl ExecRequest {
             stdin: None,
             parent_env: None,
             services: Vec::new(),
+            stop: None,
         }
     }
 
@@ -165,6 +170,14 @@ impl ExecRequest {
         self
     }
 
+    /// Kill the whole sandbox, from [`Executor::run`], within [`STOP_POLL`] of `stop` becoming
+    /// true (a slot whose claim was lost), instead of letting the command run to its timeout.
+    /// The status is then [`ExecStatus::Signaled`] with `SIGKILL`.
+    pub fn stop_on(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
     /// Resolve [`EnvPolicy::inherit`] names from this map instead of the runner's process
     /// environment.
     pub fn parent_env(mut self, vars: HashMap<String, OsString>) -> Self {
@@ -193,6 +206,7 @@ impl std::fmt::Debug for ExecRequest {
                 "parent_env_vars",
                 &self.parent_env.as_ref().map(HashMap::len),
             )
+            .field("stop", &self.stop.is_some())
             .finish()
     }
 }
@@ -583,7 +597,7 @@ impl Executor {
         Ok(sandboxed)
     }
 
-    /// Run a command to completion (or its timeout), collecting its output.
+    /// Run a command to completion (or its timeout, or its stop flag), collecting its output.
     pub fn run(&self, req: &ExecRequest) -> Result<ExecOutput> {
         let mut child = self.spawn(req)?;
         let max = self.config.max_output;
@@ -595,7 +609,10 @@ impl Executor {
                 let _ = stdin.write_all(&bytes);
             })
         });
-        let status = child.wait()?;
+        let status = match &req.stop {
+            Some(stop) => child.wait_or_stop(stop)?,
+            None => child.wait()?,
+        };
         let egress_denied = child.egress_denials();
         drop(child);
         if let Some(t) = input {
@@ -848,6 +865,21 @@ impl SandboxedChild {
         }
     }
 
+    /// Wait for the command like [`wait`](Self::wait), but kill the sandbox within
+    /// [`STOP_POLL`] of `stop` becoming true.
+    pub fn wait_or_stop(&mut self, stop: &AtomicBool) -> Result<ExecStatus> {
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                self.kill()?;
+                // Dead (or done on its own just before the kill): this returns at once.
+                return self.wait();
+            }
+            if let Some(st) = self.wait_timeout(STOP_POLL)? {
+                return Ok(st);
+            }
+        }
+    }
+
     /// Wait at most `max` for the command; `None` if it is still running. The request's timeout
     /// is enforced here too: past the deadline the sandbox is killed and `TimedOut` returned.
     pub fn wait_timeout(&mut self, max: Duration) -> Result<Option<ExecStatus>> {
@@ -909,6 +941,65 @@ mod tests {
         assert_eq!(home_from_passwd_line(line, 1001), None);
         assert_eq!(home_from_passwd_line("short:x:1000", 1000), None);
         assert_eq!(home_from_passwd_line("", 1000), None);
+    }
+
+    /// A child like [`Executor::spawn`]'s (its own process group), running `sleep` without a
+    /// sandbox: what [`SandboxedChild::wait_or_stop`] does needs no sandbox host.
+    fn sleeping_child(dir: &Path, timeout: Duration) -> SandboxedChild {
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sleep starts");
+        SandboxedChild {
+            pgid: child.id(),
+            stdin: child.stdin.take(),
+            child,
+            deadline: Instant::now() + timeout,
+            proxy: EgressProxy::start(dir, EgressAllowlist::new(), &[]).expect("proxy"),
+            done: None,
+        }
+    }
+
+    #[test]
+    fn a_tripped_stop_kills_the_sandbox_long_before_its_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut child = sleeping_child(dir.path(), Duration::from_secs(600));
+        let stop = Arc::new(AtomicBool::new(false));
+        let tripper = {
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(300));
+                stop.store(true, Ordering::SeqCst);
+            })
+        };
+        let started = Instant::now();
+        let status = child.wait_or_stop(&stop).expect("wait");
+        tripper.join().expect("tripper");
+        assert_eq!(status, ExecStatus::Signaled(9));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "stopped after {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            child.try_wait().expect("done"),
+            Some(ExecStatus::Signaled(9))
+        );
+    }
+
+    #[test]
+    fn an_untripped_stop_still_keeps_the_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut child = sleeping_child(dir.path(), Duration::from_millis(300));
+        let stop = AtomicBool::new(false);
+        assert_eq!(
+            child.wait_or_stop(&stop).expect("wait"),
+            ExecStatus::TimedOut
+        );
     }
 
     #[test]

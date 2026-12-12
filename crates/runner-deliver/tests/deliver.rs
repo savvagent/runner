@@ -6,11 +6,15 @@
 mod common;
 
 use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::*;
 use savvagent_run_store::{Phase, RunStore};
 use savvagent_runner_agent::contract::RetryReason;
-use savvagent_runner_deliver::{DeliverContext, DeliverStep, DeliveryRecord, GitPusher, deliver};
+use savvagent_runner_deliver::{
+    DeliverContext, DeliverStep, DeliveryRecord, GitPusher, PushError, PushRequest, Pusher, deliver,
+};
 use savvagent_runner_mcp::FailureKind;
 use savvagent_runner_mcp::tower::EscalationKind;
 use savvagent_runner_supervisor::{GitWorktree, Ledger, NoHandoff};
@@ -25,6 +29,32 @@ struct Job {
     ledger: Ledger,
     forge: std::sync::Arc<FakeForge>,
     gate: ScriptedGate,
+    /// The slot's stop flag, as deliver sees it.
+    stop: Arc<AtomicBool>,
+    /// The claim is lost while deliver checks the commits (after the pass started, before the
+    /// push): the flag trips then.
+    lose_during_commit_check: bool,
+}
+
+/// A pusher that trips `stop` (when asked to) while deliver checks the commits.
+struct LosingPusher<'a> {
+    inner: GitPusher,
+    stop: &'a AtomicBool,
+    lose: bool,
+}
+
+impl Pusher for LosingPusher<'_> {
+    fn push(&self, req: &PushRequest<'_>) -> Result<(), PushError> {
+        self.inner.push(req)
+    }
+
+    fn committers(&self, base: &str, head: &str) -> Result<Vec<(String, String)>, PushError> {
+        let found = self.inner.committers(base, head);
+        if self.lose {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+        found
+    }
 }
 
 fn job(extra: &str) -> Job {
@@ -42,6 +72,8 @@ fn job(extra: &str) -> Job {
         ledger,
         forge: FakeForge::new(),
         gate: ScriptedGate::default(),
+        stop: Arc::new(AtomicBool::new(false)),
+        lose_during_commit_check: false,
     }
 }
 
@@ -68,7 +100,12 @@ impl Job {
         let issue = issue();
         let identity = identity();
         let mut tree = GitWorktree::new(&self.repos.wt, &self.repos.base).unwrap();
-        let pusher = GitPusher::new(&self.repos.clone, "origin").unwrap();
+        let pusher = LosingPusher {
+            inner: GitPusher::new(&self.repos.clone, "origin").unwrap(),
+            stop: &self.stop,
+            lose: self.lose_during_commit_check,
+        };
+        let stop = &self.stop;
         let mut cx = DeliverContext {
             run: &self.run,
             config: &self.config,
@@ -87,6 +124,7 @@ impl Job {
             forge: self.forge.as_ref(),
             gate: &mut self.gate,
             now: &|| T0,
+            stop: &|| stop.load(Ordering::SeqCst),
         };
         deliver(&mut cx, delivery).expect("deliver runs")
     }
@@ -94,6 +132,46 @@ impl Job {
     fn phase(&self) -> Phase {
         self.run.summary().unwrap().current
     }
+}
+
+// AC-2: a claim lost after deliver started, before the push, pushes nothing.
+#[test]
+fn a_claim_lost_after_deliver_starts_pushes_nothing() {
+    let mut j = job("");
+    let commit = j
+        .repos
+        .commit_as_runner("widgets.rs", "pub fn works() {}\n");
+    j.gate.exits.push_back(0);
+    j.lose_during_commit_check = true;
+
+    let step = j.deliver(&delivery(&commit, "Made widgets work."));
+
+    assert_eq!(step, DeliverStep::Stopped);
+    assert_eq!(j.repos.remote_head(), None, "nothing was pushed");
+    assert_eq!(j.gate.runs, 0, "no full gate ran");
+    let log = j.forge.log.lock().unwrap();
+    assert!(log.opened.is_empty(), "no PR was opened");
+    // The phase is the caller's to end.
+    assert_eq!(j.phase(), Phase::Delivering);
+    let record = DeliveryRecord::load(&j.run).unwrap().unwrap();
+    assert_eq!(record.pushed, None);
+}
+
+#[test]
+fn a_stop_during_the_full_gate_takes_no_retry() {
+    let mut j = job("");
+    let commit = j
+        .repos
+        .commit_as_runner("widgets.rs", "pub fn works() {}\n");
+    // The gate's sandbox was killed by the stop: it looks red.
+    j.gate.exits.push_back(137);
+    j.gate.trips = Some(Arc::clone(&j.stop));
+
+    let step = j.deliver(&delivery(&commit, "Made widgets work."));
+
+    assert_eq!(step, DeliverStep::Stopped);
+    assert_eq!(j.gate.runs, 1);
+    assert_eq!(j.phase(), Phase::Delivering, "no retry was taken");
 }
 
 #[test]
