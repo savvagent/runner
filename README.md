@@ -234,8 +234,8 @@ clone = "/srv/savvagent-runner/clones/runner"
 # trunk = "main"
 ```
 
-Then start it, for example under a systemd user service (with `WorkingDirectory=` in the
-repository's checkout or runner clone, or with `--all`):
+Then start it, in a terminal or as a systemd user service (see
+[Running as a systemd user service](#running-as-a-systemd-user-service)):
 
 ```sh
 savvagent-runner run         # the repository of the current directory
@@ -268,6 +268,86 @@ Before it claims anything, the runner takes back and empties every slot's home, 
 a crashed runner (or an agent that could not be stopped) left behind is seen by a later job.
 
 `savvagent-runner status`, `show <job>` and `logs <job>` read the run store while it runs.
+
+### Running as a systemd user service
+
+To keep the runner up without a terminal, run it as a service of the runner user's own systemd
+instance (`systemctl --user`): it runs as that user, with its `XDG_RUNTIME_DIR`
+(`/run/user/<uid>`) and session D-Bus, which the keyring needs. Set the host up with `init`
+first. Then write `~/.config/systemd/user/savvagent-runner.service`:
+
+```ini
+[Unit]
+Description=savvagent-runner
+
+[Service]
+Type=exec
+# Every configured repository; or set WorkingDirectory= to one repository's
+# checkout or runner clone and drop --all.
+ExecStart=%h/.local/bin/savvagent-runner run --all
+# Let the runner stop its own agents on SIGTERM; anything still left is killed
+# when TimeoutStopSec runs out.
+KillMode=mixed
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=30
+# Never inherit a secret from the user manager's environment.
+UnsetEnvironment=ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN GH_TOKEN GITHUB_TOKEN SAVVAGENT_TOKEN
+# Room for every slot's sandbox tasks (1024 each by default) plus the runner.
+TasksMax=2048
+# Environment=SAVVAGENT_RUNNER_LOG=info,savvagent_runner_mcp=debug
+
+[Install]
+WantedBy=default.target
+```
+
+Point `ExecStart=` at wherever you installed the binary (`%h` is the user's home). Start it, and
+follow its log:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now savvagent-runner
+systemctl --user status savvagent-runner
+journalctl --user -u savvagent-runner -f
+```
+
+Notes:
+
+- **Stopping.** `systemctl --user stop` sends SIGTERM to the runner alone (`KillMode=mixed`); it
+  stops claiming, gives each agent 10 seconds to exit before killing it, and exits, normally
+  within about 15 seconds. The jobs it was working are failed (`OTHER`: runner restarted) when it
+  next starts. A second SIGTERM (`systemctl --user kill --kill-whom=main savvagent-runner`) exits at once.
+- **Running with nobody logged in.** A user's systemd instance, and its services, stop when their
+  last session ends. To keep the runner running after you log out, and start it at boot, enable
+  lingering once: `sudo loginctl enable-linger <runner-user>`.
+- **The keyring must be unlocked.** The Savvagent refresh token is read only from the keyring,
+  and a rotated one is written back to it while the runner runs, so the keyring has to answer
+  `secret-tool` (within 10 seconds) for as long as the service runs. A desktop session unlocks the
+  login keyring when you sign in; with lingering and nobody signed in (after a reboot, say), it
+  stays locked, and the runner refuses to start (`secret-tool` fails or times out). Sign in
+  once, or unlock it another way, and restart the service. Do not give the keyring an empty
+  password, and do not keep its password in a file, script or unit to unlock it unattended. `Restart=on-failure` retries every 30
+  seconds meanwhile.
+- **Secrets.** Keep them in the keyring, not in `Environment=` or `EnvironmentFile=` (both end
+  up in the process environment; see [Manual setup](#manual-setup-reference)). A user service
+  also inherits the user manager's environment, which a desktop session or `systemctl --user
+  import-environment` can fill from your shell, and a set variable wins over the keyring: the
+  unit's `UnsetEnvironment=` drops the runner's secret variables. Check the manager for them with
+  `systemctl --user show-environment`, and remove any with `systemctl --user unset-environment`.
+- **`login` and `init` need it stopped.** `login` takes the state directory's lock, and `init`
+  expects the runner stopped: `systemctl --user stop savvagent-runner` first, and start it again
+  after. When the Savvagent session has ended (a refresh token Savvagent refuses), the runner
+  exits with an error and the service retries every 30 seconds until you stop it and run
+  `login`.
+- **SSH remotes.** A clone that pushes over SSH needs the runner's `ssh-agent` socket, which a
+  user service does not inherit from your shell: set `Environment=SSH_AUTH_SOCK=...` to it (for
+  example `%t/ssh-agent.socket` with an `ssh-agent` user service). The HTTPS clone `init` makes
+  does not need it.
+- **Task limit.** Sandboxed processes count towards the service's `TasksMax` and the user
+  slice's (see [Sandbox](#sandbox)). Size the unit's for `slots` times the sandbox task limit plus
+  room for the runner's own threads, and check both with
+  `systemctl --user show savvagent-runner -p TasksMax` and
+  `systemctl show user-$(id -u).slice -p TasksMax`.
 
 ### A repository's network and toolchain
 
@@ -703,9 +783,9 @@ nothing in CI talks to a real Savvagent, GitHub or model endpoint.
 | Push, PR, full gate, watch and hand-off | `runner-deliver` |
 | N concurrent slots, phase notes and the job log, and the `run` command | `runner-slot`, `savvagent-runner` |
 
-Before a first live run, two open issues matter: the `run` command has no log subscriber yet, so
-library warnings and errors are dropped, and repos whose bootstrap or gates need network egress or
-a toolchain under the runner's home are not supported yet. Both are tracked in the RUN project.
+`run` logs to stderr (see [Running the runner](#running-the-runner)), and a repository whose
+bootstrap or gates need network egress or a toolchain under the runner's home gets them from the
+host configuration (see [A repository's network and toolchain](#a-repositorys-network-and-toolchain)).
 
 ## License
 
