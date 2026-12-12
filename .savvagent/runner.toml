@@ -10,6 +10,12 @@
 # - cargo-deny is left to the merge gate: it fetches the advisory database from github.com,
 #   which the sandbox does not reach. Whoever merges runs `just ci` on the host first.
 #
+# The quick gate runs the tests with cargo-nextest's `ci` profile (`.config/nextest.toml`), which
+# writes the JUnit at `junit`: the runner reads it for test-id evidence, the baseline and blame
+# (RUN-48). The filter leaves out the same integration tests as `gate.full`; nextest runs no
+# doctests, so `cargo test --doc` runs them. The runner's `~/.cargo/bin` needs cargo-nextest
+# (README, "Running the runner on this repository"); without it the gate is red, never green.
+#
 # The sandbox points the proxy variables at its egress proxy, which carries HTTPS only. The tests
 # that talk plain HTTP to a server they start on loopback (runner-mcp's) reach it directly, so
 # loopback is exempted for the test runs.
@@ -17,7 +23,8 @@
 bootstrap = []
 
 [gate]
-quick = "export NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 && cargo test --locked --workspace --exclude savvagent-sandbox --exclude savvagent-runner-prepare --exclude savvagent-runner-verify && cargo test --locked -p savvagent-sandbox --lib --bins && cargo test --locked -p savvagent-runner-prepare --lib && cargo test --locked -p savvagent-runner-verify --lib --test verify"
+quick = "export NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 && cargo nextest run --locked --workspace --profile ci -E 'not ((package(savvagent-sandbox) | package(savvagent-runner-prepare)) & kind(test)) & not (package(savvagent-runner-verify) & kind(test) & not binary(verify))' && cargo test --locked --workspace --doc"
+junit = "target/nextest/ci/junit.xml"
 full = "export NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 && cargo fmt --all --check && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo test --locked --workspace --exclude savvagent-sandbox --exclude savvagent-runner-prepare --exclude savvagent-runner-verify && cargo test --locked -p savvagent-sandbox --lib --bins && cargo test --locked -p savvagent-runner-prepare --lib && cargo test --locked -p savvagent-runner-verify --lib --test verify"
 quick_timeout_minutes = 30
 full_timeout_minutes = 45

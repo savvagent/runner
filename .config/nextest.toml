@@ -1,0 +1,12 @@
+# cargo-nextest configuration. The runner's quick gate (`.savvagent/runner.toml`) runs the `ci`
+# profile and reads its JUnit, `target/nextest/ci/junit.xml`, as the per-test results that test-id
+# evidence, the baseline and blame use (RUN-48). `just ci` and the merge gate run `cargo test`.
+
+[profile.ci]
+# Run every test even after a failure, so one gate run names every failing test.
+fail-fast = false
+# No retries: a test that fails and then passes must not read as passed.
+retries = 0
+
+[profile.ci.junit]
+path = "junit.xml"
