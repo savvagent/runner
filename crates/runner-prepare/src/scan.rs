@@ -34,7 +34,7 @@
 //! secret". A new file that holds a sample key (a test of a redactor, say) is a finding; that is
 //! for the human to judge.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -245,7 +245,7 @@ pub fn scan_push(
 
     let mut findings = Vec::new();
     // Where each new blob sits in the pushed commits, read only when a blob holds a token shape.
-    let mut blob_paths: Option<HashMap<String, Vec<String>>> = None;
+    let mut blob_paths: Option<ChangedBlobs> = None;
     let mut start = 0;
     while start < sized.len() {
         let mut end = start;
@@ -290,10 +290,15 @@ pub fn scan_push(
                         left()?;
                         blob_paths = Some(changed_blob_paths(&git, head, exclude));
                     }
-                    let paths = blob_paths
+                    let changed = blob_paths
                         .as_ref()
-                        .and_then(|m| m.get(sha))
-                        .map_or(&[][..], Vec::as_slice);
+                        .map(|c| (c.paths.get(sha), c.unlocated.contains(sha)));
+                    let (paths, unlocated) = changed.unwrap_or((None, true));
+                    let paths = if unlocated {
+                        &[][..]
+                    } else {
+                        paths.map_or(&[][..], Vec::as_slice)
+                    };
                     introduced_secret(&git, exclude, paths, &found, find, &left)?
                 }
             } else {
@@ -315,10 +320,21 @@ pub fn scan_push(
     Ok(findings)
 }
 
+/// The blobs the pushed commits write: where each is written, and the ones with a path that
+/// can't be compared.
+#[derive(Default)]
+struct ChangedBlobs {
+    /// Blob SHA to the paths it is written to.
+    paths: HashMap<String, Vec<String>>,
+    /// Blobs written to a path that isn't UTF-8: no base to compare with, so everything counts,
+    /// whatever other paths the blob has.
+    unlocated: HashSet<String>,
+}
+
 /// Every blob the pushed commits change, with the paths it is written to (`git log --raw`, so
-/// each commit's own changes, merges against each parent): blob SHA to paths. A listing failure
-/// gives an empty map, which makes every token shape count as introduced.
-fn changed_blob_paths(git: &Git, head: &str, exclude: &[&str]) -> HashMap<String, Vec<String>> {
+/// each commit's own changes, merges against each parent). A listing failure gives an empty
+/// result, which makes every token shape count as introduced.
+fn changed_blob_paths(git: &Git, head: &str, exclude: &[&str]) -> ChangedBlobs {
     let mut args = vec![
         "log",
         "--format=",
@@ -335,9 +351,9 @@ fn changed_blob_paths(git: &Git, head: &str, exclude: &[&str]) -> HashMap<String
         args.push("--not");
         args.extend(exclude.iter().copied());
     }
-    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut changed = ChangedBlobs::default();
     let Ok(out) = git.run("log", args) else {
-        return map;
+        return changed;
     };
     // ":<mode> <mode> <old> <new> <status>\0<path>\0" per changed path.
     let mut parts = out.split(|b| *b == 0);
@@ -347,17 +363,22 @@ fn changed_blob_paths(git: &Git, head: &str, exclude: &[&str]) -> HashMap<String
         };
         let Some(path) = parts.next() else { break };
         let meta = String::from_utf8_lossy(meta);
-        let mut f = meta.split(' ');
-        let new = f.nth(3).filter(|sha| is_full_sha(sha));
-        // A path that is not UTF-8 gets no entry, so its blob has no base to compare with.
-        if let (Some(new), Ok(path)) = (new, std::str::from_utf8(path)) {
-            let paths = map.entry(new.to_owned()).or_default();
-            if !paths.iter().any(|p| p == path) {
-                paths.push(path.to_owned());
+        let Some(new) = meta.split(' ').nth(3).filter(|sha| is_full_sha(sha)) else {
+            continue;
+        };
+        match std::str::from_utf8(path) {
+            Ok(path) => {
+                let paths = changed.paths.entry(new.to_owned()).or_default();
+                if !paths.iter().any(|p| p == path) {
+                    paths.push(path.to_owned());
+                }
+            }
+            Err(_) => {
+                changed.unlocated.insert(new.to_owned());
             }
         }
     }
-    map
+    changed
 }
 
 /// The kind of the first secret in `found` (what a new blob holds) that the change introduces, or
@@ -736,5 +757,61 @@ mod tests {
         let r = redactor();
         let all = r.find_all(FIXTURE.as_bytes());
         assert!(!format!("{all:?}").contains("abcdefgh"), "{all:?}");
+    }
+
+    #[test]
+    fn a_blob_at_two_paths_is_judged_at_each() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let body = format!("KEY={FIXTURE}\n");
+        let (seed, _) = origin_and_clone(tmp.path(), &[("ok.env", body.as_str())]);
+        let base = head(&seed);
+        // The edited file and a new copy of the same bytes: ok.env alone would pass.
+        fs::write(seed.join("ok.env"), format!("{body}x\n")).expect("write");
+        fs::write(seed.join("new.env"), format!("{body}x\n")).expect("write");
+        sh_git(&seed, &["add", "-A"]);
+        sh_git(&seed, &["commit", "--quiet", "-m", "both"]);
+        let found = scan(&seed, &base).expect("scan");
+        assert_eq!(found.len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn a_blob_also_written_to_a_non_utf8_path_is_found() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let body = format!("KEY={FIXTURE}\n");
+        let (seed, _) = origin_and_clone(tmp.path(), &[("ok.env", body.as_str())]);
+        let base = head(&seed);
+        fs::write(seed.join("ok.env"), format!("{body}x\n")).expect("write");
+        let odd = std::ffi::OsStr::from_bytes(b"bad\xff.env");
+        fs::write(seed.join(odd), format!("{body}x\n")).expect("write");
+        sh_git(&seed, &["add", "-A"]);
+        sh_git(&seed, &["commit", "--quiet", "-m", "both"]);
+        assert_eq!(scan(&seed, &base).expect("scan").len(), 1);
+    }
+
+    #[test]
+    fn a_glob_path_on_the_base_is_compared_as_a_literal_name() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let body = format!("KEY={FIXTURE}\n");
+        let (seed, _) = origin_and_clone(
+            tmp.path(),
+            &[("*.env", body.as_str()), ("other.env", "nothing\n")],
+        );
+        let base = head(&seed);
+        commit(
+            &seed,
+            "*.env",
+            &format!("{body}x\n"),
+            "edit the starred file",
+        );
+        commit(
+            &seed,
+            "other.env",
+            &format!("{body}y\n"),
+            "token into another file",
+        );
+        let found = scan(&seed, &base).expect("scan");
+        let paths: Vec<_> = found.iter().map(|f| f.path.as_deref()).collect();
+        assert_eq!(paths, vec![Some("other.env")], "{found:?}");
     }
 }
