@@ -69,6 +69,12 @@ impl StopFlag {
     pub fn is_tripped(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
+
+    /// The flag itself, for what watches it without this crate: a sandboxed command's
+    /// `ExecRequest::stop_on`, which kills the sandbox once it is true.
+    pub fn shared(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0)
+    }
 }
 
 /// How an attempt ended.

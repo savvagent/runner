@@ -58,6 +58,10 @@ pub struct DeliverContext<'a> {
     pub gate: &'a mut dyn FullGate,
     /// The time each phase and event is written at.
     pub now: &'a (dyn Fn() -> OffsetDateTime + Sync),
+    /// True once the slot must stop (its claim was lost, or the runner is stopping). Checked
+    /// right before the push, so a loss that arrived after the pass started pushes nothing, and
+    /// again after the full gate, whose sandbox the stop kills.
+    pub stop: &'a (dyn Fn() -> bool + Sync),
 }
 
 /// What the orchestrator (RUN-11) does after a deliver pass. Each step's phase is written.
@@ -78,6 +82,10 @@ pub enum DeliverStep {
     },
     /// Fail the job `kind` with `note`. Phase `failed`.
     Fail { kind: FailureKind, note: String },
+    /// [`DeliverContext::stop`] was true: before the push (nothing was pushed), or after the full
+    /// gate (its result is not acted on, no retry is taken). The phase is left as it was and
+    /// the tree is the runner's; the caller ends the run.
+    Stopped,
 }
 
 /// Delivers `delivery` (verify's [`Verdict::Deliver`](savvagent_runner_verify::Verdict)). The
@@ -207,7 +215,12 @@ fn deliver_pass(
         }
     }
 
-    // 3. Push exactly that commit, if the remote branch is where the runner left it.
+    // 3. Push exactly that commit, if the remote branch is where the runner left it. Not once
+    // the slot must stop: the claim may already be someone else's.
+    if (cx.stop)() {
+        event(cx, "stopped", "before the push; nothing was pushed")?;
+        return Ok(DeliverStep::Stopped);
+    }
     let pushed = cx.pusher.push(&PushRequest {
         sha: commit,
         branch: cx.branch,
@@ -282,6 +295,11 @@ fn deliver_pass(
         return Err(err.into());
     }
     cx.tree.reset_to(commit)?;
+    // A stop kills the gate's sandbox: its status says nothing about the commit.
+    if (cx.stop)() {
+        event(cx, "stopped", "during the full gate")?;
+        return Ok(DeliverStep::Stopped);
+    }
     let ran = ran?;
     cx.run.write_gate_output("full", &ran.log)?;
     if !ran.is_green() {

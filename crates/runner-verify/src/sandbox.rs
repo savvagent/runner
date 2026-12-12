@@ -2,6 +2,7 @@
 //! slot's sandbox. The trait lets the verifier be tested without a sandbox host.
 
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use savvagent_run_store::Run;
@@ -50,10 +51,21 @@ pub trait GateSandbox {
     ) -> Result<CommandRun, VerifyError>;
 }
 
-/// The real [`GateSandbox`]: the slot's [`Executor`].
+/// The real [`GateSandbox`]: the slot's [`Executor`]. A command running when the command's
+/// stop flag trips is killed, and the call fails [`VerifyError::Stopped`].
 pub struct ExecutorSandbox<'a> {
     pub exec: &'a Executor,
     pub command: &'a SandboxCommand,
+}
+
+impl ExecutorSandbox<'_> {
+    /// `Err(Stopped)` once the stop flag has tripped: a killed command's result is not used.
+    fn unless_stopped<T>(&self, result: Result<T, VerifyError>) -> Result<T, VerifyError> {
+        match &self.command.stop {
+            Some(stop) if stop.load(Ordering::SeqCst) => Err(VerifyError::Stopped),
+            _ => result,
+        }
+    }
 }
 
 impl GateSandbox for ExecutorSandbox<'_> {
@@ -64,17 +76,18 @@ impl GateSandbox for ExecutorSandbox<'_> {
         run: &Run,
         log_prefix: &str,
     ) -> Result<Option<String>, VerifyError> {
-        match run_bootstrap(self.exec, root, config, self.command, run, log_prefix) {
+        let ran = match run_bootstrap(self.exec, root, config, self.command, run, log_prefix) {
             Ok(()) => Ok(None),
             Err(PrepareError::Bootstrap { index, status }) => Ok(Some(format!(
                 "bootstrap[{index}] did not succeed: {status}"
             ))),
             Err(other) => Err(other.into()),
-        }
+        };
+        self.unless_stopped(ran)
     }
 
     fn quick_gate(&mut self, root: &Path, config: &RunnerConfig) -> Result<GateRun, VerifyError> {
-        match run_quick_gate(self.exec, root, config, self.command) {
+        let ran = match run_quick_gate(self.exec, root, config, self.command) {
             Ok(gate) => Ok(gate),
             // The agent's code wrote (or removed) the JUnit file: a red gate, not a runner
             // failure, so it costs the agent a retry instead of failing the job TOOL_ERROR.
@@ -86,7 +99,8 @@ impl GateSandbox for ExecutorSandbox<'_> {
                     .into_bytes(),
             }),
             Err(other) => Err(other.into()),
-        }
+        };
+        self.unless_stopped(ran)
     }
 
     fn evidence_command(
@@ -96,9 +110,11 @@ impl GateSandbox for ExecutorSandbox<'_> {
         command: &str,
         timeout: Duration,
     ) -> Result<CommandRun, VerifyError> {
-        let out = self
-            .exec
-            .run(&self.command.shell(root, timeout, command, &[]))?;
+        let out = self.unless_stopped(
+            self.exec
+                .run(&self.command.shell(root, timeout, command, &[]))
+                .map_err(VerifyError::from),
+        )?;
         if out.status == ExecStatus::Exited(SANDBOX_FAILED) {
             return Err(VerifyError::SandboxStart);
         }

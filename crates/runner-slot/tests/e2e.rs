@@ -8,7 +8,7 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::*;
 use std::sync::atomic::Ordering;
@@ -1865,4 +1865,96 @@ async fn a_claim_lost_during_the_wait_before_the_push_stops_it_at_once() {
     );
     assert_eq!(host.fake.job_status("job-1"), Some("in-progress"));
     host.assert_not_resolved("job-1", "RUN-73");
+}
+
+/// Loses `job`'s claim while one of its fake gates hangs, and runs the slot until it has
+/// stopped. Returns the gate's end and the real time by which the claim was lost.
+async fn lose_the_claim_during_a_gate(host: &Host, job: &str, key: &str) -> (GateEnd, Instant) {
+    let running = host.start(1, DRAIN).await;
+    pump!(host, [job], MINUTE, {
+        host.workshop.gates_hanging.load(Ordering::SeqCst) == 1 && host.renewals(job) >= 1
+    });
+    host.fake.refuse_renewals(job, "not_claim_holder");
+    let seen = host.renewals(job);
+    pump!(host, [job], MINUTE, host.renewals(job) > seen);
+    // The renewal was refused: the claim is lost by now (the slot may not have seen it yet).
+    let lost_by = Instant::now();
+    let lost_note = "runner: failed: claim lost; slot stopped".to_owned();
+    pump!(host, [job], SECOND, {
+        host.notes(key).contains(&lost_note) && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+    let ends = host.workshop.gate_ends.lock().unwrap().clone();
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    (ends[0], lost_by)
+}
+
+/// AC-1: a claim lost while the quick gate runs (verify) kills the gate's sandbox within the
+/// drain timeout, not at the gate's own timeout; the job ends lost and nothing is pushed.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_claim_lost_during_the_quick_gate_kills_its_sandbox_within_the_drain_timeout() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-75");
+    host.adapter.script("job-1", [Script::delivers()]);
+    host.workshop
+        .quick
+        .lock()
+        .unwrap()
+        .push_back(Quick::HangsUntilStopped);
+
+    let (end, lost_by) = lose_the_claim_during_a_gate(&host, "job-1", "RUN-75").await;
+
+    assert_eq!(end.gate, "quick");
+    assert!(end.stopped, "the gate ran to its own end: {end:?}");
+    let after = end.ended.saturating_duration_since(lost_by);
+    assert!(
+        after < DRAIN,
+        "the gate ended {after:?} after the claim was lost"
+    );
+    assert_eq!(host.phase("job-1"), Phase::Failed);
+    assert_eq!(host.repos.remote_branches(), ["main"]);
+    assert!(host.forge.opened.lock().unwrap().is_empty());
+    assert!(host.fake.calls_named("record_evidence").is_empty());
+    assert_eq!(host.fake.job_status("job-1"), Some("in-progress"));
+    host.assert_not_resolved("job-1", "RUN-75");
+    // The killed gate is not taken for a red one: no retry was started.
+    assert!(
+        !host.notes("RUN-75").iter().any(|n| n.contains("retry")),
+        "{:?}",
+        host.notes("RUN-75")
+    );
+}
+
+/// AC-1: a claim lost while the full gate runs (deliver, after the push) kills the gate's
+/// sandbox within the drain timeout; its killed run takes no retry and the job ends lost.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_claim_lost_during_the_full_gate_kills_its_sandbox_within_the_drain_timeout() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-76");
+    host.adapter.script("job-1", [Script::delivers()]);
+    host.workshop.full_hangs.store(true, Ordering::SeqCst);
+
+    let (end, lost_by) = lose_the_claim_during_a_gate(&host, "job-1", "RUN-76").await;
+
+    assert_eq!(end.gate, "full");
+    assert!(end.stopped, "the gate ran to its own end: {end:?}");
+    let after = end.ended.saturating_duration_since(lost_by);
+    assert!(
+        after < DRAIN,
+        "the gate ended {after:?} after the claim was lost"
+    );
+    assert_eq!(host.phase("job-1"), Phase::Failed);
+    assert!(host.fake.calls_named("record_evidence").is_empty());
+    assert_eq!(host.fake.job_status("job-1"), Some("in-progress"));
+    host.assert_not_resolved("job-1", "RUN-76");
+    assert!(
+        !host.notes("RUN-76").iter().any(|n| n.contains("retry")),
+        "{:?}",
+        host.notes("RUN-76")
+    );
+    assert_eq!(
+        *host.adapter.starts.lock().unwrap(),
+        ["job-1"],
+        "one agent, no retry"
+    );
 }
