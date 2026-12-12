@@ -74,6 +74,9 @@ struct FakeJob {
     /// Change the issue to this context when `get_job` has been called this many times.
     change_at_get_job: Option<(usize, Value)>,
     get_job_calls: usize,
+    /// `(after, count)`: once `get_job` has been answered `after` times, the next `count`
+    /// attempts of it fail as unreachable.
+    get_job_outage: Option<(usize, usize)>,
     /// `ticketStale` and `ticketChangedAt`: the issue changed after the claim.
     ticket_stale: bool,
     ticket_changed_at: Option<String>,
@@ -152,6 +155,7 @@ impl FakeTower {
             cancel_at_get_job: None,
             change_at_get_job: None,
             get_job_calls: 0,
+            get_job_outage: None,
             ticket_stale: false,
             ticket_changed_at: None,
             ticket_changes: 0,
@@ -176,6 +180,12 @@ impl FakeTower {
     /// Asks for `job` to be cancelled just before the `n`th `get_job` of it is answered.
     pub fn request_cancel_at_get_job(&self, job: &str, n: usize) {
         self.with_job(job, |j| j.cancel_at_get_job = Some(n));
+    }
+
+    /// Once `get_job` of `job` has been answered `after` times, its next `count` attempts fail as
+    /// unreachable (logged with `reached: false`); the rest of the fake stays reachable.
+    pub fn get_job_unreachable_after(&self, job: &str, after: usize, count: usize) {
+        self.with_job(job, |j| j.get_job_outage = Some((after, count)));
     }
 
     /// The issue of `job` changes after the claim: `get_issue_context` answers `context` from
@@ -425,7 +435,21 @@ impl FakeTower {
             )
         });
         let mut inner = self.lock();
-        if inner.unreachable {
+        let outage = tool.as_ref().is_some_and(|(name, args)| {
+            name == "get_job"
+                && inner
+                    .jobs
+                    .iter_mut()
+                    .find(|j| args["job"] == j.id.as_str())
+                    .is_some_and(|j| match &mut j.get_job_outage {
+                        Some((after, count)) if *after == j.get_job_calls && *count > 0 => {
+                            *count -= 1;
+                            true
+                        }
+                        _ => false,
+                    })
+        });
+        if inner.unreachable || outage {
             if let Some((tool, args)) = tool {
                 inner.calls.push(Call {
                     tool,

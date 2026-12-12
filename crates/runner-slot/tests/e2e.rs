@@ -1492,3 +1492,65 @@ async fn a_job_that_cannot_be_read_before_the_push_is_not_pushed() {
     assert!(host.forge.opened.lock().unwrap().is_empty());
     host.assert_resolved_once("job-1", "RUN-70");
 }
+
+/// A `get_job` that is unreachable twice at the check right before the push and then recovers
+/// is ridden out on the claim's backoff: the finished, verified work is delivered.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_brief_outage_before_the_push_is_ridden_out() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-71");
+    // The check before verify reads the job once; the check before the push meets the outage.
+    host.fake.get_job_unreachable_after("job-1", 1, 2);
+    host.adapter.script("job-1", [Script::delivers()]);
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], SECOND, {
+        host.fake.job_status("job-1") == Some("awaiting-deploy")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+
+    let attempts = host.fake.attempts_named("get_job");
+    let reached: Vec<bool> = attempts.iter().map(|c| c.reached).collect();
+    assert_eq!(reached, [true, false, false, true]);
+    // Retried on the backoff, not at once.
+    assert!(attempts[2].at - attempts[1].at >= Duration::from_secs(15));
+    assert_eq!(host.fake.failure_of("job-1"), None);
+    assert_eq!(command_phases(&host), ["prepare", "gate", "full"]);
+    assert_ne!(host.repos.remote_branches(), ["main"]);
+    host.assert_resolved_once("job-1", "RUN-71");
+}
+
+/// A `get_job` still unreachable once the bounded wait before the push runs out fails the job
+/// as the runner's own error, with nothing pushed.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_outage_past_the_wait_before_the_push_is_not_pushed() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-72");
+    host.fake.get_job_unreachable_after("job-1", 1, usize::MAX);
+    host.adapter.script("job-1", [Script::delivers()]);
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("failed")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+
+    assert_eq!(
+        host.fake.failure_of("job-1"),
+        Some(("TOOL_ERROR".to_owned(), "runner error: recheck".to_owned()))
+    );
+    let missed: Vec<_> = host
+        .fake
+        .attempts_named("get_job")
+        .into_iter()
+        .filter(|c| !c.reached)
+        .collect();
+    assert!(missed.len() > 2, "retried: {}", missed.len());
+    let waited = missed.last().unwrap().at - missed[0].at;
+    assert!(waited >= Duration::from_secs(600), "waited {waited:?}");
+    assert!(waited < Duration::from_secs(660), "waited {waited:?}");
+    assert_eq!(command_phases(&host), ["prepare", "gate"]);
+    assert_eq!(host.repos.remote_branches(), ["main"]);
+    assert!(host.forge.opened.lock().unwrap().is_empty());
+    host.assert_resolved_once("job-1", "RUN-72");
+}
