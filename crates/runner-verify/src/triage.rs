@@ -8,8 +8,12 @@
 use savvagent_run_store::Run;
 use savvagent_runner_config::RunnerConfig;
 use savvagent_runner_mcp::tower::{
-    Check, Escalation, EscalationKind as TowerKind, IssueSpec, IssueType, NewIssue, Priority,
+    Check, Escalation, IssueSpec, IssueType, MAX_ACTION_TITLE_CHARS, NewIssue, Priority, clip_chars,
 };
+
+/// Tracker's bounds on a decision's options: 2 to 5 labels of at most 80 characters.
+const MAX_OPTIONS: usize = 5;
+const MAX_OPTION_CHARS: usize = 80;
 
 use crate::report::{EscalationKind, FollowUp, ReportEscalation};
 
@@ -112,10 +116,7 @@ pub fn escalation_request(
 ) -> Escalation {
     let clean = |t: &str| outbound(run, t);
     let opt = |v: &Option<String>| v.as_deref().filter(|t| !t.trim().is_empty()).map(clean);
-    let (kind, prefix) = match e.kind {
-        Some(EscalationKind::Decision) => (TowerKind::Decision, prefixes.decision.as_str()),
-        _ => (TowerKind::Action, prefixes.action.as_str()),
-    };
+    let decision = e.kind == Some(EscalationKind::Decision);
     // The runner checked only that the reason is allowed and the fields are there: say so, and
     // quote what the agent wrote.
     let mut why = format!(
@@ -128,30 +129,55 @@ pub fn escalation_request(
             quote(&tried).trim_start_matches("> ")
         ));
     }
-    let list = |items: &[String]| -> Vec<String> {
-        items
-            .iter()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| quote_inline(&clean(s)))
-            .collect()
+    // Clipped before it is quoted, so the closing quote that marks the agent's words survives.
+    let title_text = |prefix: &str| {
+        let room = MAX_ACTION_TITLE_CHARS.saturating_sub(prefix.chars().count() + 3);
+        clip_chars(&one_line(&opt(&e.title).unwrap_or_default()), room)
     };
-    Escalation {
-        key: key.to_owned(),
-        reason: format!(
-            "{prefix} {}",
-            quote_inline(&opt(&e.title).unwrap_or_default())
-        ),
-        kind,
-        options: if kind == TowerKind::Decision {
-            list(&e.options)
-        } else {
-            Vec::new()
-        },
-        why: Some(why),
-        steps: (kind == TowerKind::Action).then(|| list(&e.steps)),
-        check: opt(&e.check).map(|t| quote(&t)),
-        cost: opt(&e.cost).map(|t| quote(&t)),
+    if decision {
+        let title = quote_inline(&opt(&e.title).unwrap_or_default());
+        // A decision carries a reason and options only: the agent's explanation is part of the
+        // reason, still marked as the agent's.
+        let mut options: Vec<String> = Vec::new();
+        for o in e.options.iter().filter(|s| !s.trim().is_empty()) {
+            let label = quote_inline(&clip_chars(&one_line(&clean(o)), MAX_OPTION_CHARS - 2));
+            let same = |l: &String| l.to_lowercase() == label.to_lowercase();
+            if !options.iter().any(same) && options.len() < MAX_OPTIONS {
+                options.push(label);
+            }
+        }
+        if options.len() < 2 {
+            options.clear();
+        }
+        return Escalation::decision(
+            key,
+            format!("{} {title}\n\n{why}", prefixes.decision),
+            options,
+        );
     }
+    let steps: Vec<String> = e
+        .steps
+        .iter()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| quote_inline(&clip_chars(&one_line(&clean(s)), 998)))
+        .collect();
+    // An action needs a cost: the agent's own, or a plain statement that it gave none.
+    let cost = opt(&e.cost).map_or_else(
+        || "The agent gave no estimate of the time this takes a person.".to_owned(),
+        |t| quote(&t),
+    );
+    Escalation::action(
+        key,
+        format!(
+            "{} {}",
+            prefixes.action,
+            quote_inline(&title_text(&prefixes.action))
+        ),
+        why,
+        steps,
+        opt(&e.check).map(|t| quote(&t)).unwrap_or_default(),
+        cost,
+    )
 }
 
 /// The `escalate_issue` request when checks still lack evidence after a send-back: a decision on
@@ -167,27 +193,20 @@ pub fn spec_ambiguous_request(
         .map(|(id, why)| format!("- {id}: {why}"))
         .collect::<Vec<_>>()
         .join("\n");
-    Escalation {
-        key: key.to_owned(),
-        reason: format!(
-            "{} acceptance check(s) {} have no evidence the runner can verify",
+    // A decision carries a reason and options only: what the agent was told goes in the reason.
+    Escalation::decision(
+        key,
+        format!(
+            "{} acceptance check(s) {} have no evidence the runner can verify. The agent was sent \
+             back once and still gave no verifiable evidence:\n{why}",
             prefixes.decision,
             ids.join(", ")
         ),
-        kind: TowerKind::Decision,
-        options: vec![
-            "Reword the check so a test, an [evidence.commands] entry or a symbol in the diff \
-             can prove it"
-                .to_owned(),
+        vec![
+            "Reword the check so a test, an evidence command or a symbol can prove it".to_owned(),
             "Accept the check on human review of the PR".to_owned(),
         ],
-        why: Some(format!(
-            "The agent was sent back once and still gave no verifiable evidence:\n{why}"
-        )),
-        steps: None,
-        check: None,
-        cost: None,
-    }
+    )
 }
 
 /// Whether the agent should do `f` now, on this branch: related and within the allowance.
@@ -258,6 +277,11 @@ pub fn normalized_title(title: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+/// `text` on one line.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// `text` on one line, in double quotes: agent text inside the runner's own sentence or list.

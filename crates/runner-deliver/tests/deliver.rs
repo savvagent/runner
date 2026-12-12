@@ -276,14 +276,14 @@ fn a_secret_in_the_change_is_escalated_and_nothing_is_pushed() {
         panic!("expected an escalation, got {step:?}");
     };
     assert_eq!(kind, FailureKind::BlockedOnHuman);
-    assert_eq!(escalation.kind, EscalationKind::Action);
-    assert_eq!(escalation.key, "RUN-9");
+    assert_eq!(escalation.kind(), EscalationKind::Action);
+    assert_eq!(escalation.key(), "RUN-9");
     assert!(
-        escalation.reason.starts_with("ACTION:"),
+        escalation.reason().starts_with("ACTION:"),
         "{}",
-        escalation.reason
+        escalation.reason()
     );
-    let why = escalation.why.unwrap();
+    let why = escalation.why().unwrap().to_owned();
     assert!(why.contains("config.txt"), "{why}");
     assert!(!why.contains(SECRET), "{why}");
     assert!(note.contains("nothing was pushed"), "{note}");
@@ -356,7 +356,7 @@ fn a_new_key_added_to_a_file_that_already_holds_one_is_escalated() {
     let DeliverStep::Escalate { escalation, .. } = step else {
         panic!("expected an escalation, got {step:?}");
     };
-    let why = escalation.why.unwrap();
+    let why = escalation.why().unwrap().to_owned();
     assert!(why.contains("fixtures.rs"), "{why}");
     assert!(!why.contains("newfixturevalue"), "{why}");
     assert_eq!(j.repos.remote_head(), None);

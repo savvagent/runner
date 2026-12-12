@@ -679,12 +679,22 @@ async fn restart_with_a_broken_record(
     host: &Host,
     edit: impl FnOnce(&mut serde_json::Value),
 ) -> Running {
+    restart_with_an_edited_record(host, "RUN-60", edit, PrMode::OpenForever).await
+}
+
+/// Like [`restart_with_a_broken_record`], with the forge in `second` mode for the second runner.
+async fn restart_with_an_edited_record(
+    host: &Host,
+    key: &str,
+    edit: impl FnOnce(&mut serde_json::Value),
+    second: PrMode,
+) -> Running {
     host.forge.set_mode(PrMode::OpenForever);
     let first = host.start(1, DRAIN).await;
     pump!(host, ["job-1"], MINUTE, {
         host.phase_of("job-1") == Some(Phase::InReview)
             && host
-                .notes("RUN-60")
+                .notes(key)
                 .iter()
                 .any(|n| n.starts_with("runner: delivered"))
     });
@@ -694,6 +704,7 @@ async fn restart_with_a_broken_record(
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     edit(&mut record);
     std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    host.forge.set_mode(second);
     host.start(1, DRAIN).await
 }
 
@@ -1553,4 +1564,197 @@ async fn an_outage_past_the_wait_before_the_push_is_not_pushed() {
     assert_eq!(host.repos.remote_branches(), ["main"]);
     assert!(host.forge.opened.lock().unwrap().is_empty());
     host.assert_resolved_once("job-1", "RUN-72");
+}
+
+/// RUN-53: a report proposing two follow-ups: each is a `file_issue` plus a decision Tracker
+/// accepts (a reason and options, no action fields).
+fn two_follow_ups() -> Script {
+    Script::delivers().reporting(json!({
+        "summary": "Changed things.",
+        "acceptance": [{"id": "AC-1", "evidence": {"test": EVIDENCE_TEST}}],
+        "follow_ups": [
+            {"title": "Tidy the slot docs", "why": "they repeat themselves",
+             "estimated_lines": 500, "related": false},
+            {"title": "Name the retry limits", "why": "they are bare numbers",
+             "estimated_lines": 400, "related": false}
+        ],
+    }))
+}
+
+/// RUN-53: both follow-ups are filed, each is triaged by one accepted decision, the review note
+/// is posted and the watcher sees the merge.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn two_follow_ups_are_filed_triaged_and_the_pr_is_still_watched() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-70");
+    host.adapter.script("job-1", [two_follow_ups()]);
+    host.forge.set_mode(PrMode::MergeAfter(1));
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("awaiting-deploy")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+
+    assert_eq!(host.fake.calls_named("file_issue").len(), 2);
+    let escalations = host.fake.calls_named("escalate_issue");
+    assert_eq!(escalations.len(), 2, "{escalations:?}");
+    for (call, key) in escalations.iter().zip(["RUN-901", "RUN-902"]) {
+        assert_eq!(call.args["key"], key);
+        assert_eq!(call.args["kind"], "decision");
+        assert!(call.args["reason"].as_str().unwrap().contains("unverified"));
+        assert_eq!(call.args["options"].as_array().unwrap().len(), 2);
+        for field in ["why", "steps", "check", "cost"] {
+            assert!(call.args.get(field).is_none(), "{field}: {call:?}");
+        }
+    }
+    assert!(
+        host.notes("RUN-70").iter().any(|n| n.contains("In review")),
+        "{:?}",
+        host.notes("RUN-70")
+    );
+    assert_eq!(calls_for(&host, "await_deploy", "RUN-70"), 1);
+    host.assert_resolved_once("job-1", "RUN-70");
+}
+
+/// RUN-53: Tracker refusing the triage decisions (`invalid_argument`) is noted and skipped:
+/// each is tried once and the watcher still starts.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_refused_triage_decision_is_noted_and_skipped() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-71");
+    host.adapter.script("job-1", [two_follow_ups()]);
+    host.forge.set_mode(PrMode::MergeAfter(1));
+    host.fake.refuse_tool("escalate_issue", "invalid_argument");
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("awaiting-deploy")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+
+    assert_eq!(host.fake.calls_named("file_issue").len(), 2);
+    assert_eq!(host.fake.calls_named("escalate_issue").len(), 2);
+    let notes = host.notes("RUN-71");
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|n| n.contains("Tracker refused"))
+            .count(),
+        2,
+        "{notes:?}"
+    );
+    assert!(notes.iter().any(|n| n.contains("In review")), "{notes:?}");
+    host.assert_resolved_once("job-1", "RUN-71");
+}
+
+/// RUN-53: Tracker refusing a follow-up itself is noted and skipped too.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_refused_follow_up_is_noted_and_skipped() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-72");
+    host.adapter.script("job-1", [two_follow_ups()]);
+    host.forge.set_mode(PrMode::MergeAfter(1));
+    host.fake.refuse_tool("file_issue", "invalid_argument");
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("awaiting-deploy")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+
+    assert_eq!(host.fake.calls_named("file_issue").len(), 2);
+    assert!(host.fake.calls_named("escalate_issue").is_empty());
+    let notes = host.notes("RUN-72");
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|n| n.contains("Tracker refused"))
+            .count(),
+        2,
+        "{notes:?}"
+    );
+    assert!(notes.iter().any(|n| n.contains("In review")), "{notes:?}");
+    host.assert_resolved_once("job-1", "RUN-72");
+}
+
+/// RUN-53: a delivery.json stuck as job-809's was (a follow-up in flight, the review note not
+/// posted) is recovered by a restarted runner: the follow-up's decision is raised once more
+/// and the watcher starts.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_delivery_stuck_on_a_follow_up_recovers_after_a_restart() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-73");
+    host.adapter.script("job-1", [two_follow_ups()]);
+    let second = restart_with_an_edited_record(
+        &host,
+        "RUN-73",
+        |record| {
+            // The first runner filed both: the retry is answered "duplicate" for each.
+            host.fake.duplicate_title("Tidy the slot docs");
+            host.fake.duplicate_title("Name the retry limits");
+            record["follow_ups_filed"] = json!(0);
+            record["follow_up_in_flight"] = json!(true);
+            record["review_noted"] = json!(false);
+        },
+        PrMode::MergeAfter(0),
+    )
+    .await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("awaiting-deploy")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    second.stop().await;
+
+    // Both follow-ups were duplicates of what the first run filed; only the one in flight is
+    // the runner's own (it may have died before its decision), so it is raised once more.
+    let keys: Vec<String> = host
+        .fake
+        .calls_named("escalate_issue")
+        .iter()
+        .map(|c| c.args["key"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(keys.len(), 2 + 1, "{keys:?}");
+    assert_eq!(calls_for(&host, "await_deploy", "RUN-73"), 1);
+    host.assert_resolved_once("job-1", "RUN-73");
+}
+
+/// RUN-53: a secret found by the pre-push scan ends the job `BLOCKED_ON_HUMAN` with one open
+/// action Tracker accepts, which names the branch and what was found, never the secret.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_scan_finding_ends_the_job_blocked_on_an_action() {
+    const LEAK: &str = "sk-ant-api03-supersecretvalue0123456789";
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-74");
+    let mut script = Script::delivers();
+    script
+        .files
+        .push(("src/config.txt".to_owned(), format!("key = {LEAK}\n")));
+    host.adapter.script("job-1", [script]);
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("failed")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+
+    let (kind, _) = host.fake.failure_of("job-1").unwrap();
+    assert_eq!(kind, "BLOCKED_ON_HUMAN");
+    let escalations = host.fake.calls_named("escalate_issue");
+    assert_eq!(escalations.len(), 1, "{escalations:?}");
+    let args = &escalations[0].args;
+    assert_eq!(args["kind"], "action");
+    assert!(args.get("options").is_none());
+    assert!(
+        args["reason"]
+            .as_str()
+            .unwrap()
+            .contains("feat/RUN-74-run-n-slots-end-to-end"),
+        "{args}"
+    );
+    assert!(args["why"].as_str().unwrap().contains("src/config.txt"));
+    assert!(!args.to_string().contains(LEAK), "{args}");
+    assert!(!args["cost"].as_str().unwrap().is_empty());
+    assert_eq!(host.repos.remote_branches(), ["main"]);
+    host.assert_resolved_once("job-1", "RUN-74");
 }

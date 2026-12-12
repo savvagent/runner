@@ -538,15 +538,19 @@ fn ac1_a_check_without_verifiable_evidence_is_sent_back_once_then_escalated_spec
         panic!("expected an escalation");
     };
     assert_eq!(kind, FailureKind::SpecAmbiguous);
-    assert_eq!(escalation.key, "RUN-9");
-    assert_eq!(escalation.kind, EscalationKind::Decision);
+    assert_eq!(escalation.key(), "RUN-9");
+    assert_eq!(escalation.kind(), EscalationKind::Decision);
     // Nobody is named unless the repository says who acts.
     assert!(
-        escalation.reason.starts_with("DECISION: "),
+        escalation.reason().starts_with("DECISION: "),
         "{}",
-        escalation.reason
+        escalation.reason()
     );
-    assert!(escalation.reason.contains("AC-2"), "{}", escalation.reason);
+    assert!(
+        escalation.reason().contains("AC-2"),
+        "{}",
+        escalation.reason()
+    );
     assert!(note.as_str().contains("AC-2"));
     assert_eq!(h.phase(), Phase::Escalated);
 }
@@ -713,7 +717,7 @@ fn escalations_address_whoever_policy_escalate_to_names() {
         panic!("expected an escalation");
     };
     assert_eq!(
-        escalation.reason,
+        escalation.reason(),
         "ACTION FOR Rob: \"Create the deploy key\""
     );
 }
@@ -767,17 +771,17 @@ fn ac3_an_allowed_escalation_becomes_an_escalate_issue_request_and_blocked_on_hu
         panic!("expected an escalation");
     };
     assert_eq!(kind, FailureKind::BlockedOnHuman);
-    assert_eq!(escalation.key, "RUN-9");
-    assert_eq!(escalation.kind, EscalationKind::Action);
+    assert_eq!(escalation.key(), "RUN-9");
+    assert_eq!(escalation.kind(), EscalationKind::Action);
     // Every agent-written field is quoted, so a person reads it as the agent's.
-    assert_eq!(escalation.reason, "ACTION: \"Create the deploy key\"");
+    assert_eq!(escalation.reason(), "ACTION: \"Create the deploy key\"");
     assert_eq!(
-        escalation.steps.as_deref(),
+        escalation.steps(),
         Some(&["\"gh secret set DEPLOY_KEY\"".to_owned()][..])
     );
-    assert_eq!(escalation.check.as_deref(), Some("> CI goes green"));
-    assert_eq!(escalation.cost.as_deref(), Some("> none"));
-    let why = escalation.why.unwrap();
+    assert_eq!(escalation.check(), Some("> CI goes green"));
+    assert_eq!(escalation.cost(), Some("> none"));
+    let why = escalation.why().unwrap().to_owned();
     assert!(why.contains("Tried: everything else"), "{why}");
     assert!(
         !why.contains(SECRET),
@@ -788,6 +792,68 @@ fn ac3_an_allowed_escalation_becomes_an_escalate_issue_request_and_blocked_on_hu
         "notes carry no agent text"
     );
     assert_eq!(h.phase(), Phase::Escalated);
+    assert_accepted(&escalation);
+}
+
+/// RUN-53: the strict fake Tower (Tracker's rules, SVC-227) takes `escalation`.
+fn assert_accepted(escalation: &savvagent_runner_mcp::tower::Escalation) {
+    let args = serde_json::json!(escalation);
+    assert!(
+        savvagent_runner_mcp::testkit::escalation_accepted(&args),
+        "refused: {args}"
+    );
+}
+
+/// RUN-53: an action whose agent gave no cost gets a plain one; a decision carries a reason and
+/// options only, with the agent's explanation folded into the reason and still marked.
+#[test]
+fn agent_escalations_meet_trackers_decision_and_action_rules() {
+    let mut action = escalation("credentials");
+    action["escalation"].as_object_mut().unwrap().remove("cost");
+    let mut h = harness("", &["AC-1"]);
+    h.report(action);
+    let Verdict::Escalate { escalation, .. } = h.verify() else {
+        panic!("expected an escalation");
+    };
+    assert!(escalation.cost().is_some_and(|c| !c.is_empty()));
+    assert_accepted(&escalation);
+
+    let mut long_action = self::escalation("credentials");
+    long_action["escalation"]["title"] = serde_json::json!("x ".repeat(99));
+    let mut h = harness("", &["AC-1"]);
+    h.report(long_action);
+    let Verdict::Escalate { escalation, .. } = h.verify() else {
+        panic!("expected an escalation");
+    };
+    assert!(escalation.reason().chars().count() <= 200);
+    assert_accepted(&escalation);
+
+    let mut long_title = escalation_json_decision();
+    long_title["escalation"]["title"] = serde_json::json!("x ".repeat(99));
+    long_title["escalation"]["options"] = serde_json::json!(["a ".repeat(100), "b ".repeat(100)]);
+    let mut h = harness("", &["AC-1"]);
+    h.report(long_title);
+    let Verdict::Escalate { escalation, .. } = h.verify() else {
+        panic!("expected an escalation");
+    };
+    assert_eq!(escalation.kind(), EscalationKind::Decision);
+    assert!(escalation.why().is_none() && escalation.steps().is_none());
+    assert!(
+        escalation
+            .reason()
+            .contains(savvagent_runner_verify::triage::AGENT_WRITTEN)
+    );
+    assert_accepted(&escalation);
+}
+
+fn escalation_json_decision() -> serde_json::Value {
+    serde_json::json!({
+        "summary": "need a person",
+        "escalation": {
+            "kind": "decision", "reason": "credentials", "title": "Pick one",
+            "why": "two ways", "options": ["One way", "Another way"],
+        },
+    })
 }
 
 // ---- AC-4: follow-ups ----
@@ -1030,7 +1096,7 @@ fn an_allowed_escalation_quotes_the_agents_why_under_a_header() {
     let Verdict::Escalate { escalation, .. } = h.verify() else {
         panic!("expected an escalation");
     };
-    let why = escalation.why.unwrap();
+    let why = escalation.why().unwrap().to_owned();
     assert!(why.starts_with("Agent-written and unverified"), "{why}");
     assert!(why.contains("\n> CI needs it"), "{why}");
 }
