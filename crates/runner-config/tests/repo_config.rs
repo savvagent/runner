@@ -37,24 +37,49 @@ fn the_quick_gate_writes_the_junit_the_runner_reads() {
         ),
         "runner-mcp's loopback tests need the proxy exemption: {quick}"
     );
+    // nextest runs no doctests, so cargo test runs them, first: a doctest failure then leaves no
+    // JUnit and the run is red as a whole, which a baseline's failing tests can't cover.
     assert!(
         quick.contains(&format!(
-            "cargo nextest run --locked --workspace --profile {profile} "
+            "cargo test --locked --workspace --doc && cargo nextest run --locked --workspace --profile {profile} "
         )),
-        "the gate runs nextest's {profile} profile: {quick}"
+        "the gate runs doctests, then nextest's {profile} profile: {quick}"
     );
+    // The profile decides which tests count, so the runner's agent must not edit it.
     assert!(
-        quick.contains("cargo test --locked --workspace --doc"),
-        "nextest runs no doctests, so the gate runs them with cargo test: {quick}"
+        config.scope.deny.iter().any(|glob| glob == ".config/**"),
+        "[scope] deny covers .config/**"
     );
 
     let nextest = std::fs::read_to_string(root.join(".config/nextest.toml"))
         .expect("read .config/nextest.toml");
     let nextest: toml::Table = nextest.parse().expect(".config/nextest.toml parses");
-    let profile_table = nextest
-        .get("profile")
-        .and_then(|p| p.get(profile))
-        .unwrap_or_else(|| panic!(".config/nextest.toml has no [profile.{profile}]"));
+    // Nothing else: a `[profile.default]` is inherited by every profile, and a `default-filter`,
+    // `overrides` or `retries` there or here could drop or retry failing tests unseen.
+    let keys = |t: &toml::Table| {
+        let mut keys: Vec<String> = t.keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(keys(&nextest), ["profile"], ".config/nextest.toml");
+    let profiles = nextest["profile"].as_table().expect("[profile] is a table");
+    assert_eq!(keys(profiles), [profile], ".config/nextest.toml profiles");
+    let profile_table = profiles[profile]
+        .as_table()
+        .unwrap_or_else(|| panic!("[profile.{profile}] is a table"));
+    assert_eq!(
+        keys(profile_table),
+        ["fail-fast", "junit", "retries"],
+        "[profile.{profile}] keys"
+    );
+    let junit_table = profile_table["junit"]
+        .as_table()
+        .unwrap_or_else(|| panic!("[profile.{profile}.junit] is a table"));
+    assert_eq!(
+        keys(junit_table),
+        ["path"],
+        "[profile.{profile}.junit] keys"
+    );
     assert_eq!(
         profile_table
             .get("junit")
@@ -70,10 +95,9 @@ fn the_quick_gate_writes_the_junit_the_runner_reads() {
         "[profile.{profile}] fail-fast = false"
     );
     // A retried pass would report a failing test as passed.
-    assert!(
-        profile_table
-            .get("retries")
-            .is_none_or(|r| r.as_integer() == Some(0)),
-        "[profile.{profile}] has no retries"
+    assert_eq!(
+        profile_table.get("retries").and_then(|r| r.as_integer()),
+        Some(0),
+        "[profile.{profile}] retries = 0"
     );
 }

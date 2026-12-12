@@ -12,8 +12,9 @@
 #
 # The quick gate runs the tests with cargo-nextest's `ci` profile (`.config/nextest.toml`), which
 # writes the JUnit at `junit`: the runner reads it for test-id evidence, the baseline and blame
-# (RUN-48). The filter leaves out the same integration tests as `gate.full`; nextest runs no
-# doctests, so `cargo test --doc` runs them. The runner's `~/.cargo/bin` needs cargo-nextest
+# (RUN-48). The filter leaves out the same integration tests as `gate.full`. nextest runs no
+# doctests, so `cargo test --doc` runs them first: a doctest failure then leaves no JUnit, a red
+# gate no baseline failure can cover. The runner's `~/.cargo/bin` needs cargo-nextest
 # (README, "Running the runner on this repository"); without it the gate is red, never green.
 #
 # The sandbox points the proxy variables at its egress proxy, which carries HTTPS only. The tests
@@ -23,7 +24,7 @@
 bootstrap = []
 
 [gate]
-quick = "export NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 && cargo nextest run --locked --workspace --profile ci -E 'not ((package(savvagent-sandbox) | package(savvagent-runner-prepare)) & kind(test)) & not (package(savvagent-runner-verify) & kind(test) & not binary(verify))' && cargo test --locked --workspace --doc"
+quick = "export NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 && cargo test --locked --workspace --doc && cargo nextest run --locked --workspace --profile ci -E 'not ((package(savvagent-sandbox) | package(savvagent-runner-prepare)) & kind(test)) & not (package(savvagent-runner-verify) & kind(test) & not binary(verify))'"
 junit = "target/nextest/ci/junit.xml"
 full = "export NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 && cargo fmt --all --check && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo test --locked --workspace --exclude savvagent-sandbox --exclude savvagent-runner-prepare --exclude savvagent-runner-verify && cargo test --locked -p savvagent-sandbox --lib --bins && cargo test --locked -p savvagent-runner-prepare --lib && cargo test --locked -p savvagent-runner-verify --lib --test verify"
 quick_timeout_minutes = 30
@@ -31,8 +32,9 @@ full_timeout_minutes = 45
 
 [scope]
 allow = ["crates/**", "README.md", "CLAUDE.md", "Cargo.toml", "Cargo.lock", "justfile"]
-# .github, this file, the dependency policy and the pinned toolchain are a person's to change.
-deny = [".github/**", ".savvagent/**", "deny.toml", "rust-toolchain.toml"]
+# .github, this file, the nextest profile the quick gate runs, the dependency policy and the
+# pinned toolchain are a person's to change.
+deny = [".github/**", ".savvagent/**", ".config/**", "deny.toml", "rust-toolchain.toml"]
 
 [budget]
 per_job_usd = 15
