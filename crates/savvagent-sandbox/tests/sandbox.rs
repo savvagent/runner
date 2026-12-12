@@ -13,6 +13,8 @@ use std::net::TcpListener;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -567,6 +569,150 @@ fn terminate_asks_the_command_to_stop() {
     assert_ne!(status, ExecStatus::TimedOut);
     // Terminating a finished command is a no-op.
     child.terminate().expect("terminate again");
+}
+
+/// SIGKILLs every live process of the slot uid when dropped, so a failed stop test doesn't leave a
+/// setsid escapee looping on the host. The runner's user owns the slot's user namespace, so it may
+/// signal them.
+struct KillSlot(u32);
+
+impl Drop for KillSlot {
+    fn drop(&mut self) {
+        for pid in live_processes_of(self.0) {
+            if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+        }
+    }
+}
+
+fn file_len(path: &Path) -> u64 {
+    fs::metadata(path).map_or(0, |m| m.len())
+}
+
+/// Wait up to 5 s for every process of the slot uid to be gone.
+fn assert_slot_empties(slot_uid: u32, what: &str) {
+    let since = Instant::now();
+    loop {
+        let left = live_processes_of(slot_uid);
+        if left.is_empty() {
+            return;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(5),
+            "still running 5 s after {what}: slot processes {left:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// RUN-59 AC-2 (RUN-23): a stop flag set while `Executor::run` waits kills the whole sandbox,
+// escapees included, long before the request's timeout.
+#[test]
+fn a_stop_flag_set_mid_run_kills_the_command_and_everything_it_started() {
+    let f = fixture(38);
+    let slot_uid = f.exec.config().slot.uid;
+    let _reap = KillSlot(slot_uid);
+    // As in the AC-4 timeout test: a setsid writer that escapes the command's session, and a
+    // child that ignores SIGTERM. Each announces itself with a file.
+    let script = "setsid sh -c 'while :; do echo >> tick; sleep 0.1; done' & \
+                  sh -c 'trap \"\" TERM HUP; : > stubborn; sleep 300' & sleep 300";
+    let stop = Arc::new(AtomicBool::new(false));
+    let req = ExecRequest::new("sh", &f.workspace, Duration::from_secs(600))
+        .args(["-c", script])
+        .stop_on(Arc::clone(&stop));
+
+    let tick = f.workspace.join("tick");
+    let stubborn = f.workspace.join("stubborn");
+    // Set the flag once both background processes are running, or after 60 s regardless, so a
+    // command that never got that far fails the assertions below instead of hanging the test.
+    let tripper = {
+        let stop = Arc::clone(&stop);
+        let tick = tick.clone();
+        thread::spawn(move || {
+            let started = Instant::now();
+            let ready = loop {
+                if file_len(&tick) > 0 && stubborn.exists() {
+                    break true;
+                }
+                if started.elapsed() > Duration::from_secs(60) {
+                    break false;
+                }
+                thread::sleep(Duration::from_millis(20));
+            };
+            stop.store(true, Ordering::SeqCst);
+            (ready, Instant::now())
+        })
+    };
+
+    let out = run(&f, &req);
+    let returned = Instant::now();
+    let (ready, tripped) = tripper.join().expect("tripper");
+    assert!(
+        ready,
+        "the background processes had not started within 60 s"
+    );
+    assert_eq!(out.status, ExecStatus::Signaled(9));
+    assert!(
+        returned.duration_since(tripped) < Duration::from_secs(10),
+        "run returned {:?} after the flag was set",
+        returned.duration_since(tripped)
+    );
+    assert_slot_empties(slot_uid, "the stop");
+    let first = file_len(&tick);
+    thread::sleep(Duration::from_millis(800));
+    assert_eq!(first, file_len(&tick), "a process outlived the stop");
+}
+
+// RUN-59 AC-3: a flag already set when `Executor::run` is called stops the command at once.
+#[test]
+fn a_stop_flag_set_before_run_stops_the_command_at_once() {
+    let f = fixture(39);
+    let slot_uid = f.exec.config().slot.uid;
+    let _reap = KillSlot(slot_uid);
+    let req = ExecRequest::new("sleep", &f.workspace, Duration::from_secs(600))
+        .args(["300"])
+        .stop_on(Arc::new(AtomicBool::new(true)));
+    let started = Instant::now();
+    let out = run(&f, &req);
+    assert_eq!(out.status, ExecStatus::Signaled(9));
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "run returned after {:?}",
+        started.elapsed()
+    );
+    assert_slot_empties(slot_uid, "the stop");
+}
+
+// RUN-59 AC-4: a flag that is never set changes nothing about a command that ends on its own.
+#[test]
+fn a_stop_flag_never_set_leaves_the_result_unchanged() {
+    let f = fixture(40);
+    let slot_uid = f.exec.config().slot.uid;
+    let _reap = KillSlot(slot_uid);
+    let script = "echo done; exit 3";
+    let plain = ExecRequest::new("sh", &f.workspace, Duration::from_secs(600)).args(["-c", script]);
+    let flagged = ExecRequest::new("sh", &f.workspace, Duration::from_secs(600))
+        .args(["-c", script])
+        .stop_on(Arc::new(AtomicBool::new(false)));
+
+    let started = Instant::now();
+    let without = run(&f, &plain);
+    let without_took = started.elapsed();
+    let started = Instant::now();
+    let with = run(&f, &flagged);
+    let with_took = started.elapsed();
+
+    for out in [&without, &with] {
+        assert_eq!(out.status, ExecStatus::Exited(3));
+        assert_eq!(stdout(out), "done\n");
+    }
+    // Polling the flag adds at most a STOP_POLL to the wait; allow slack for a loaded host.
+    assert!(
+        with_took < without_took + Duration::from_secs(5),
+        "with a flag {with_took:?}, without {without_took:?}"
+    );
+    assert_slot_empties(slot_uid, "the command exited");
 }
 
 #[test]
