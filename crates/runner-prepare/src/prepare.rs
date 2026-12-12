@@ -14,6 +14,7 @@ use crate::gate::{
     Failure, GateRun, SANDBOX_FAILED, SandboxCommand, output_log, run_quick_gate, status_text,
 };
 use crate::git::{Git, validate_remote};
+use crate::lock::CloneLock;
 
 /// Where `runner.toml` lives in a repository.
 const CONFIG_PATH: &str = ".savvagent/runner.toml";
@@ -83,8 +84,48 @@ pub fn prepare(exec: &Executor, req: &PrepareRequest<'_>) -> Result<Prepared, Pr
     if std::fs::symlink_metadata(req.worktree).is_ok() {
         return Err(PrepareError::invalid("worktree path", "already exists"));
     }
-    let git = Git::new(req.repo);
+    let Checkout {
+        base,
+        config,
+        branch,
+        added,
+    } = checkout(&Git::new(req.repo), req)?;
+    if let Err(error) = added {
+        // A checkout killed partway can leave the new branch and a partial directory; the
+        // branch was just shown not to exist, so both are this call's to remove. The clone's
+        // lock was released first: `discard` takes it again.
+        return Err(cleanup_after(exec, req, &branch, error));
+    }
 
+    // From here on the worktree and branch exist: a failure removes them again, so a caller
+    // never has to know a branch name it didn't render. The run record keeps the logs.
+    match prepare_worktree(exec, req, &config, &base, &branch) {
+        Ok(baseline) => Ok(Prepared {
+            worktree: req.worktree.to_path_buf(),
+            branch,
+            base,
+            config,
+            baseline,
+        }),
+        Err(error) => Err(cleanup_after(exec, req, &branch, error)),
+    }
+}
+
+/// What [`checkout`] did: the base commit, its `runner.toml`, the branch it rendered and
+/// whether `git worktree add` succeeded.
+struct Checkout {
+    base: String,
+    config: RunnerConfig,
+    branch: String,
+    added: Result<(), PrepareError>,
+}
+
+/// Steps 1 to 3 of [`prepare`], the ones that change the clone, under its [`CloneLock`]: no
+/// other slot's fetch, worktree or branch step runs on the clone meanwhile. An error before
+/// `git worktree add` left nothing to undo; that step's own result is in
+/// [`Checkout::added`].
+fn checkout(git: &Git, req: &PrepareRequest<'_>) -> Result<Checkout, PrepareError> {
+    let _lock = CloneLock::acquire(git)?;
     git.fetch(req.remote, req.default_branch)?;
     let base = git.commit_sha(&format!(
         "refs/remotes/{}/{}",
@@ -112,24 +153,13 @@ pub fn prepare(exec: &Executor, req: &PrepareRequest<'_>) -> Result<Prepared, Pr
             format!("{branch} already exists in the runner's clone"),
         ));
     }
-    if let Err(error) = git.worktree_add(req.worktree, &branch, &base) {
-        // A checkout killed partway can leave the new branch and a partial directory; the
-        // branch was just shown not to exist, so both are this call's to remove.
-        return Err(cleanup_after(exec, req, &branch, error));
-    }
-
-    // From here on the worktree and branch exist: a failure removes them again, so a caller
-    // never has to know a branch name it didn't render. The run record keeps the logs.
-    match prepare_worktree(exec, req, &config, &base, &branch) {
-        Ok(baseline) => Ok(Prepared {
-            worktree: req.worktree.to_path_buf(),
-            branch,
-            base,
-            config,
-            baseline,
-        }),
-        Err(error) => Err(cleanup_after(exec, req, &branch, error)),
-    }
+    let added = git.worktree_add(req.worktree, &branch, &base);
+    Ok(Checkout {
+        base,
+        config,
+        branch,
+        added,
+    })
 }
 
 /// Removes the worktree and branch `prepare` made, returning `error`, or
@@ -268,15 +298,34 @@ pub fn discard(
 ) -> Result<(), PrepareError> {
     check_worktree_path(worktree)?;
     validate_branch_name(branch)?;
-    let git = Git::new(repo);
+    let exists = std::fs::symlink_metadata(worktree).is_ok();
+    // Taking the tree back is the sandbox's, not git's: it runs before the clone is locked.
+    let reclaimed = if exists {
+        exec.reclaim_workspace(worktree).map_err(PrepareError::from)
+    } else {
+        Ok(())
+    };
+    let removed = remove_checkout(&Git::new(repo), worktree, exists, branch);
+    reclaimed.and(removed)
+}
+
+/// The git half of [`discard`], under the clone's [`CloneLock`]: removes the worktree (when
+/// `exists`), prunes stale worktree records and deletes the local branch. Each step that has
+/// something to undo runs; the first error is returned.
+fn remove_checkout(
+    git: &Git,
+    worktree: &Path,
+    exists: bool,
+    branch: &str,
+) -> Result<(), PrepareError> {
+    let _lock = CloneLock::acquire(git)?;
     let mut first: Option<PrepareError> = None;
     let mut note = |result: Result<(), PrepareError>| {
         if let Err(e) = result {
             first.get_or_insert(e);
         }
     };
-    if std::fs::symlink_metadata(worktree).is_ok() {
-        note(exec.reclaim_workspace(worktree).map_err(PrepareError::from));
+    if exists {
         note(git.worktree_remove(worktree));
     }
     note(git.worktree_prune());
@@ -288,5 +337,213 @@ pub fn discard(
     match first {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+/// A worktree a runner left in its clone: `<root>/<job>/wt`, on `branch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleWorktree {
+    /// The worktree's path, as the clone records it. It may no longer exist.
+    pub worktree: PathBuf,
+    /// The job whose run directory holds it.
+    pub job: String,
+    /// The local branch checked out in it; none when it is detached (`prepare` never makes
+    /// one).
+    pub branch: Option<String>,
+}
+
+/// The worktrees `repo` records at `<root>/<job>/wt` (where a slot puts a job's worktree) for a
+/// job `held` says the runner no longer holds: what a runner that crashed left. Read under the
+/// clone's [`CloneLock`], so no other step is halfway through adding or removing one. Remove
+/// each with [`discard`] (with the executor of a slot that can take the tree back).
+pub fn stale_worktrees(
+    repo: &Path,
+    root: &Path,
+    held: impl Fn(&str) -> bool,
+) -> Result<Vec<StaleWorktree>, PrepareError> {
+    let git = Git::new(repo);
+    let listed = {
+        let _lock = CloneLock::acquire(&git)?;
+        git.worktree_list()?
+    };
+    let roots: Vec<PathBuf> = [Some(root.to_path_buf()), root.canonicalize().ok()]
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut stale = Vec::new();
+    for (worktree, branch) in listed {
+        if worktree.file_name() != Some(std::ffi::OsStr::new("wt")) {
+            continue;
+        }
+        let Some(run_dir) = worktree.parent() else {
+            continue;
+        };
+        let under_root = run_dir
+            .parent()
+            .is_some_and(|parent| roots.iter().any(|r| r == parent));
+        let Some(job) = run_dir.file_name().and_then(|j| j.to_str()) else {
+            continue;
+        };
+        if !under_root || held(job) {
+            continue;
+        }
+        stale.push(StaleWorktree {
+            job: job.to_owned(),
+            worktree,
+            branch,
+        });
+    }
+    Ok(stale)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Barrier};
+
+    use super::*;
+    use crate::git::tests::{origin_and_clone, sh_git};
+
+    const TOML: &str = "[gate]\nquick = \"true\"\nfull = \"true\"\n";
+
+    fn request<'a>(
+        repo: &'a Path,
+        worktree: &'a Path,
+        issue: &'a str,
+        command: &'a SandboxCommand,
+        run: &'a Run,
+    ) -> PrepareRequest<'a> {
+        PrepareRequest {
+            repo,
+            remote: "origin",
+            default_branch: "main",
+            worktree,
+            branch: BranchInputs {
+                issue_type: crate::IssueType::Feature,
+                issue,
+                slug: "concurrent-prepare",
+            },
+            command,
+            run,
+        }
+    }
+
+    /// AC-1: slots on one clone, each looping over prepare's and discard's git steps (the
+    /// fetch, the worktree add, the worktree remove, prune and `branch -D`) while `origin/main`
+    /// keeps moving, so every fetch updates the same ref, never fail on one of git's lock
+    /// files: the clone's lock serialises them.
+    #[test]
+    fn concurrent_prepare_and_discard_on_one_clone_never_fail_on_a_git_lock() {
+        const SLOTS: usize = 4;
+        const ROUNDS: usize = 10;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().canonicalize().expect("canonical");
+        let (seed, clone) = origin_and_clone(&root, &[(CONFIG_PATH, TOML)]);
+        let origin = root.join("origin.git");
+        let store = savvagent_run_store::RunStore::open(root.join("runs"));
+        let barrier = Arc::new(Barrier::new(SLOTS + 1));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Moves origin's `main` on and on, as other people's merges do.
+        let pusher = {
+            let (barrier, done) = (Arc::clone(&barrier), Arc::clone(&done));
+            std::thread::spawn(move || {
+                barrier.wait();
+                let mut n = 0;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    n += 1;
+                    std::fs::write(seed.join("counter"), n.to_string()).expect("write");
+                    sh_git(&seed, &["add", "counter"]);
+                    sh_git(&seed, &["commit", "--quiet", "-m", "next"]);
+                    sh_git(
+                        &seed,
+                        &["push", "--quiet", origin.to_str().expect("utf8"), "main"],
+                    );
+                }
+            })
+        };
+        let slots: Vec<_> = (0..SLOTS)
+            .map(|slot| {
+                let (clone, store, barrier) = (clone.clone(), store.clone(), Arc::clone(&barrier));
+                std::thread::spawn(move || -> Result<(), String> {
+                    let command = SandboxCommand::new();
+                    let git = Git::new(&clone);
+                    barrier.wait();
+                    for round in 0..ROUNDS {
+                        let job = format!("job-{slot}-{round}");
+                        let issue = format!("RUN-{}", slot * 100 + round + 1);
+                        let run = store
+                            .create_run(&job, &issue, time::OffsetDateTime::now_utc())
+                            .expect("run");
+                        let worktree = run.dir().join("wt");
+                        let req = request(&clone, &worktree, &issue, &command, &run);
+                        let made = checkout(&git, &req).map_err(|e| e.to_string())?;
+                        made.added.map_err(|e| e.to_string())?;
+                        assert!(worktree.join(CONFIG_PATH).is_file());
+                        remove_checkout(&git, &worktree, true, &made.branch)
+                            .map_err(|e| e.to_string())?;
+                        assert!(!worktree.exists());
+                        assert!(!git.has_branch(&made.branch).expect("has_branch"));
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        let results: Vec<_> = slots
+            .into_iter()
+            .map(|slot| slot.join().expect("a slot panicked"))
+            .collect();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        pusher.join().expect("pusher");
+        for result in results {
+            result.expect("a slot failed on the shared clone");
+        }
+        assert!(Git::new(&clone).worktree_list().expect("list").is_empty());
+    }
+
+    /// AC-2: the worktrees under the root for jobs no longer held are found with their
+    /// branches; a held job's, and one outside the root, are not.
+    #[test]
+    fn stale_worktrees_are_the_unheld_jobs_under_the_root() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().canonicalize().expect("canonical");
+        let (_seed, clone) = origin_and_clone(&root, &[("a", "1")]);
+        let runs = root.join("runs");
+        for (dir, branch) in [
+            (runs.join("job-held/wt"), "feat/RUN-1-held"),
+            (runs.join("job-gone/wt"), "feat/RUN-2-gone"),
+            (root.join("elsewhere/job-x/wt"), "feat/RUN-3-elsewhere"),
+            (runs.join("job-odd/tree"), "feat/RUN-4-odd"),
+        ] {
+            std::fs::create_dir_all(dir.parent().expect("parent")).expect("dirs");
+            sh_git(
+                &clone,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    branch,
+                    dir.to_str().expect("utf8"),
+                ],
+            );
+        }
+        let stale = stale_worktrees(&clone, &runs, |job| job == "job-held").expect("stale");
+        assert_eq!(
+            stale,
+            [StaleWorktree {
+                worktree: runs.join("job-gone/wt"),
+                job: "job-gone".to_owned(),
+                branch: Some("feat/RUN-2-gone".to_owned()),
+            }]
+        );
+        // `discard`'s git half removes it with its branch.
+        let git = Git::new(&clone);
+        remove_checkout(&git, &stale[0].worktree, true, "feat/RUN-2-gone").expect("remove");
+        assert!(!runs.join("job-gone/wt").exists());
+        assert!(!git.has_branch("feat/RUN-2-gone").expect("has_branch"));
+        assert!(
+            stale_worktrees(&clone, &runs, |job| job == "job-held")
+                .expect("stale")
+                .is_empty()
+        );
     }
 }

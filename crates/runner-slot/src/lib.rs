@@ -8,7 +8,9 @@
 //!
 //! Before it claims anything the runner empties every slot's home (`Workshop::sweep_homes`), so no
 //! job sees what an earlier one left. An agent that could not be stopped keeps its home until
-//! the next start's sweep.
+//! the next start's sweep. Once recovery is done, and still before any claim, the worktrees an
+//! earlier runner left in a clone (`<store root>/<job>/wt`) for jobs the claims state no longer
+//! holds are removed with their branches (`savvagent_runner_prepare::stale_worktrees`).
 //!
 //! # A job's life
 //!
