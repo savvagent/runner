@@ -61,6 +61,16 @@ pub struct PrStatus {
     pub base: String,
 }
 
+/// One check on a commit: a check run or a commit status, by name, with its state (a check
+/// run's conclusion once completed, else its status; a commit status's state). Both are the
+/// forge's text, which the repository's CI configuration names: redact and defang them before
+/// they leave the machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckState {
+    pub name: String,
+    pub state: String,
+}
+
 /// A forge call that failed. `detail` is the tool's output, printable and trimmed; redact it
 /// before it leaves the machine.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -90,6 +100,11 @@ pub trait Forge: Send + Sync {
     /// squash commit's message is the runner's own (`<key>: ...`, `Refs <key>`), never the PR's
     /// title or body, so no agent text reaches the trunk's history.
     fn merge(&self, number: u64, head_sha: &str, key: &str) -> Result<(), ForgeError>;
+    /// The checks on commit `sha`: its check runs and commit statuses.
+    fn checks(&self, sha: &str) -> Result<Vec<CheckState>, ForgeError>;
+    /// The command [`Forge::merge`] runs for these arguments, for a person to run instead
+    /// (`merge = human`). It never carries a credential.
+    fn merge_command(&self, number: u64, head_sha: &str, key: &str) -> String;
 }
 
 /// The real [`Forge`]: the `gh` CLI.
@@ -307,6 +322,89 @@ impl GhCli {
     }
 }
 
+impl GhCli {
+    /// `gh`'s arguments for [`Forge::merge`]: the runner's own validated text only.
+    fn merge_args(
+        &self,
+        number: u64,
+        head_sha: &str,
+        key: &str,
+    ) -> Result<Vec<String>, ForgeError> {
+        if !is_full_sha(head_sha) {
+            return Err(forge_error(
+                "merge the PR",
+                "the head must be a full commit id",
+            ));
+        }
+        if !crate::is_issue_key(key) {
+            return Err(forge_error(
+                "merge the PR",
+                "the issue key is not PROJECT-123",
+            ));
+        }
+        let mut args: Vec<String> = [
+            "pr",
+            "merge",
+            &number.to_string(),
+            "--repo",
+            &self.repo,
+            "--squash",
+            "--delete-branch",
+            "--match-head-commit",
+            head_sha,
+            "--subject",
+            &format!("{key}: merge the runner's delivery (PR {number})"),
+            "--body",
+            &format!("Refs {key}"),
+        ]
+        .map(str::to_owned)
+        .into();
+        if let Some(email) = &self.merge_author_email {
+            args.extend(["--author-email".to_owned(), email.clone()]);
+        }
+        Ok(args)
+    }
+}
+
+/// `arg` as one shell word: bare when it is plain, else single-quoted.
+fn shell_quote(arg: &str) -> String {
+    let plain = !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./:@+=,".contains(&b));
+    if plain {
+        arg.to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', r"'\''"))
+    }
+}
+
+#[derive(Deserialize)]
+struct CheckRunsOut {
+    #[serde(default)]
+    check_runs: Vec<CheckRunOut>,
+}
+
+#[derive(Deserialize)]
+struct CheckRunOut {
+    name: String,
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StatusOut {
+    #[serde(default)]
+    statuses: Vec<StatusEntryOut>,
+}
+
+#[derive(Deserialize)]
+struct StatusEntryOut {
+    context: String,
+    state: String,
+}
+
 impl Forge for GhCli {
     fn find_pr(&self, head: &str, base: &str) -> Result<Option<PrRef>, ForgeError> {
         savvagent_runner_prepare::validate_branch_name(head)
@@ -402,39 +500,44 @@ impl Forge for GhCli {
     }
 
     fn merge(&self, number: u64, head_sha: &str, key: &str) -> Result<(), ForgeError> {
-        if !is_full_sha(head_sha) {
-            return Err(forge_error(
-                "merge the PR",
-                "the head must be a full commit id",
-            ));
-        }
-        if !crate::is_issue_key(key) {
-            return Err(forge_error(
-                "merge the PR",
-                "the issue key is not PROJECT-123",
-            ));
-        }
-        let number = number.to_string();
-        let subject = format!("{key}: merge the runner's delivery (PR {number})");
-        let body = format!("Refs {key}");
-        let mut args = vec![
-            "pr",
-            "merge",
-            number.as_str(),
-            "--repo",
-            self.repo.as_str(),
-            "--squash",
-            "--delete-branch",
-            "--match-head-commit",
-            head_sha,
-            "--subject",
-            subject.as_str(),
-            "--body",
-            body.as_str(),
-        ];
-        if let Some(email) = &self.merge_author_email {
-            args.extend(["--author-email", email.as_str()]);
-        }
+        let args = self.merge_args(number, head_sha, key)?;
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
         self.gh("merge the PR", &args, None).map(drop)
+    }
+
+    fn checks(&self, sha: &str) -> Result<Vec<CheckState>, ForgeError> {
+        if !is_full_sha(sha) {
+            return Err(forge_error(
+                "read the checks",
+                "the commit must be a full commit id",
+            ));
+        }
+        let runs_path = format!("repos/{}/commits/{sha}/check-runs?per_page=100", self.repo);
+        let runs: CheckRunsOut = self.api_json("read the checks", &["api", &runs_path], None)?;
+        let status_path = format!("repos/{}/commits/{sha}/status?per_page=100", self.repo);
+        let statuses: StatusOut = self.api_json("read the checks", &["api", &status_path], None)?;
+        let mut checks: Vec<CheckState> = runs
+            .check_runs
+            .into_iter()
+            .map(|run| CheckState {
+                name: run.name,
+                state: run.conclusion.unwrap_or(run.status),
+            })
+            .collect();
+        checks.extend(statuses.statuses.into_iter().map(|status| CheckState {
+            name: status.context,
+            state: status.state,
+        }));
+        Ok(checks)
+    }
+
+    fn merge_command(&self, number: u64, head_sha: &str, key: &str) -> String {
+        match self.merge_args(number, head_sha, key) {
+            Ok(args) => std::iter::once("gh".to_owned())
+                .chain(args.iter().map(|arg| shell_quote(arg)))
+                .collect::<Vec<_>>()
+                .join(" "),
+            Err(err) => format!("(no merge command: {err})"),
+        }
     }
 }
