@@ -36,8 +36,10 @@ pub const RENEW_EVERY: Duration = Duration::from_secs(600);
 /// The TTL asked for on every claim and renewal: Tower's maximum.
 pub const CLAIM_TTL_SECS: i64 = 3600;
 const CLAIM_TTL: Duration = Duration::from_secs(CLAIM_TTL_SECS.unsigned_abs());
-const RETRY_INITIAL: Duration = Duration::from_secs(15);
-const RETRY_MAX: Duration = Duration::from_secs(120);
+/// The first wait before a transient failure is retried; it doubles up to [`RETRY_MAX`].
+pub const RETRY_INITIAL: Duration = Duration::from_secs(15);
+/// The longest wait between retries of a transient failure.
+pub const RETRY_MAX: Duration = Duration::from_secs(120);
 /// How long a renewal waits for a claim whose gate a resolve holds.
 const GATE_BUSY_RETRY: Duration = Duration::from_secs(15);
 

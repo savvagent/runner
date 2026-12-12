@@ -53,7 +53,7 @@
 //! | The review cannot continue (an unusable delivery record, or an hour of errors) | `fail_job` `TOOL_ERROR` `runner error: review`, the worktree removed |
 //! | A review cannot be resumed after a restart | `fail_job` `TOOL_ERROR` `runner error: delivery hand-off`, the worktree removed |
 //! | A cancel was requested before delivery | `cancel_job`, nothing pushed, the run marked `failed` (Tower refusing it: `fail_job` `TOOL_ERROR` `runner error: cancel not taken`) |
-//! | The job could not be read at the check right before the push | `fail_job` `TOOL_ERROR` `runner error: recheck`, nothing pushed |
+//! | The job could not be read at the check right before the push (refused, or unreachable for a whole claim renewal interval of retries) | `fail_job` `TOOL_ERROR` `runner error: recheck`, nothing pushed |
 //! | The issue changed after the claim and no resume is left, or its text is too long to send the agent | `escalate_issue`, then `fail_job` `BLOCKED_ON_HUMAN` |
 //! | The issue changed after the claim and its new context is unusable | `fail_job` `CONTEXT_MISSING` |
 //! | The issue changed after the claim and its new context cannot be read | `fail_job` `TOOL_ERROR` `runner error: ticket changed` |

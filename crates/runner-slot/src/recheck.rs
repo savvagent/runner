@@ -6,15 +6,24 @@
 //! `get_issue_context`. The changed bundle is parsed like the claim's ([`parse_issue`]), so its
 //! key must still be the claim's and its checks valid.
 
+use std::time::Duration;
+
+use savvagent_runner_mcp::backoff::Backoff;
+use savvagent_runner_mcp::keeper::{RENEW_EVERY, RETRY_INITIAL, RETRY_MAX};
 use savvagent_runner_mcp::{McpError, TowerApi};
 use serde_json::Value;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use crate::issue::{IssueInfo, parse_issue};
 use crate::kinds::mcp_kind;
 
 /// How many times each read is tried.
 const ATTEMPTS: usize = 2;
+/// How long the check right before the push keeps retrying a `get_job` that fails transiently
+/// (unreachable, or retriable): one claim renewal interval, so a brief Tower outage does not
+/// fail finished, verified work. The claim's TTL is far longer, so it is not lost meanwhile.
+const LAST_PATIENCE: Duration = RENEW_EVERY;
 
 /// What the slot does about the check.
 #[derive(Debug)]
@@ -54,10 +63,17 @@ pub(crate) struct Rechecker {
 
 impl Rechecker {
     /// The answer to one request. A `get_job` that fails twice answers [`Recheck::Proceed`] at
-    /// the check before verify (the check before the push reads it again), and
-    /// [`Recheck::Unreadable`] at the `last` one: a cancel request is not skipped for a blip.
+    /// the check before verify (the check before the push reads it again). At the `last` one,
+    /// a transient failure is retried on the claim keeper's backoff for [`LAST_PATIENCE`], and
+    /// only a `get_job` still unreadable after that (or refused outright) answers
+    /// [`Recheck::Unreadable`]: a cancel request is not skipped for a blip.
     pub async fn answer(&mut self, api: &TowerApi, last: bool) -> Recheck {
-        let job = match twice(|| api.get_job(&self.job)).await {
+        let read = if last {
+            patiently(LAST_PATIENCE, || api.get_job(&self.job)).await
+        } else {
+            twice(|| api.get_job(&self.job)).await
+        };
+        let job = match read {
             Ok(job) => job,
             Err(err) => {
                 tracing::warn!(
@@ -102,6 +118,33 @@ impl Rechecker {
             }
             Err(err) => Recheck::Unusable(format!("the issue changed and {err}")),
         }
+    }
+}
+
+/// `call`, retried while it fails transiently ([`McpError::is_transient`]), waiting on a
+/// backoff of [`RETRY_INITIAL`] doubling to [`RETRY_MAX`], until `patience` has run out: the
+/// last try is made when it does. A failure that is not transient is answered at once.
+async fn patiently<T, F, Fut>(patience: Duration, mut call: F) -> Result<T, McpError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, McpError>>,
+{
+    let deadline = Instant::now() + patience;
+    let mut backoff = Backoff::new(RETRY_INITIAL, RETRY_MAX);
+    loop {
+        let err = match call().await {
+            Ok(value) => return Ok(value),
+            Err(err) => err,
+        };
+        let now = Instant::now();
+        if !err.is_transient() || now >= deadline {
+            return Err(err);
+        }
+        tracing::warn!(
+            kind = mcp_kind(&err),
+            "cannot read the job before the push; retrying"
+        );
+        tokio::time::sleep(backoff.next_delay().min(deadline - now)).await;
     }
 }
 
