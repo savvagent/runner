@@ -249,6 +249,19 @@ impl Escalation {
     }
 }
 
+/// The escalation id in an `escalate_issue` or `supersede_escalation` answer, or a
+/// `list_escalations` row: `escalation.id`, only when it is a UUID (it goes into `delivery.json`
+/// and back to Tracker).
+pub fn escalation_id(answer: &Value) -> Option<String> {
+    let id = answer["escalation"]["id"].as_str()?;
+    let uuid = id.len() == 36
+        && id.char_indices().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        });
+    uuid.then(|| id.to_ascii_lowercase())
+}
+
 /// Longest decision reason Tracker takes, in bytes.
 const MAX_DECISION_REASON_BYTES: usize = 16 * 1024;
 
@@ -639,6 +652,36 @@ impl TowerApi {
     /// Tracker's `escalate_issue`.
     pub async fn escalate_issue(&self, escalation: &Escalation) -> Result<Value, McpError> {
         self.call("escalate_issue", json!(escalation)).await
+    }
+
+    /// Tracker's `supersede_escalation`: closes the open escalation `id` this client raised and,
+    /// in the same transaction, opens `escalation` in its place on the same issue (its `key` is
+    /// not sent: the issue is the old one's). Read the new id with [`escalation_id`].
+    pub async fn supersede_escalation(
+        &self,
+        id: &str,
+        escalation: &Escalation,
+    ) -> Result<Value, McpError> {
+        let mut args = json!(escalation);
+        if let Some(fields) = args.as_object_mut() {
+            fields.remove("key");
+            fields.insert("id".to_owned(), json!(id));
+        }
+        self.call("supersede_escalation", args).await
+    }
+
+    /// The ids of issue `key`'s open escalations (Tracker's `list_escalations`, first 200).
+    pub async fn open_escalation_ids(&self, key: &str) -> Result<Vec<String>, McpError> {
+        let out: Value = self
+            .call(
+                "list_escalations",
+                json!({ "issue": key, "status": "open", "limit": 200 }),
+            )
+            .await?;
+        Ok(out["escalations"]
+            .as_array()
+            .map(|rows| rows.iter().filter_map(escalation_id).collect())
+            .unwrap_or_default())
     }
 
     /// Tracker's `add_issue_note`.

@@ -116,6 +116,24 @@ struct Inner {
     repos: Vec<(String, String, String)>,
     /// Every `runner_heartbeat` taken: the identity's name and the arguments, token removed.
     beats: Vec<(String, Value)>,
+    /// Every escalation opened, in order.
+    escalations: Vec<FakeEscalation>,
+}
+
+/// An escalation as the fake holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeEscalation {
+    pub id: String,
+    /// The issue it is on.
+    pub key: String,
+    /// `action` or `decision`.
+    pub kind: String,
+    /// `open`, `approved` (a person decided it) or `superseded`.
+    pub status: &'static str,
+}
+
+fn escalation_json(e: &FakeEscalation) -> Value {
+    json!({ "id": e.id, "kind": e.kind, "status": e.status })
 }
 
 /// The fake server.
@@ -354,6 +372,23 @@ impl FakeTower {
         self.lock()
             .refuse_tools
             .insert(name.to_owned(), code.to_owned());
+    }
+
+    /// Stop refusing tool `name` (undoes [`FakeTower::refuse_tool`]).
+    pub fn allow_tool(&self, name: &str) {
+        self.lock().refuse_tools.remove(name);
+    }
+
+    /// Every escalation opened so far, in order, with its status now.
+    pub fn escalations(&self) -> Vec<FakeEscalation> {
+        self.lock().escalations.clone()
+    }
+
+    /// A person decides escalation `id` (records an action Done): it is no longer open.
+    pub fn decide_escalation(&self, id: &str) {
+        if let Some(e) = self.lock().escalations.iter_mut().find(|e| e.id == id) {
+            e.status = "approved";
+        }
     }
 
     /// Answer every successful `renew_claim` with a fresh `claimToken`, which replaces the old
@@ -698,7 +733,22 @@ impl Inner {
             }
             "escalate_issue" => {
                 check_escalation(args)?;
-                Ok(json!({ "ok": true }))
+                let key = args["key"].as_str().unwrap_or("").to_owned();
+                let opened = self.open_escalation(key, args);
+                Ok(json!({ "escalation": opened, "notified": false }))
+            }
+            "supersede_escalation" => self.supersede_escalation(args),
+            "list_escalations" => {
+                let issue = args["issue"].as_str();
+                let status = args["status"].as_str().unwrap_or("open");
+                let rows: Vec<Value> = self
+                    .escalations
+                    .iter()
+                    .filter(|e| issue.is_none_or(|k| k == e.key))
+                    .filter(|e| status == "any" || status == e.status)
+                    .map(|e| json!({ "escalation": escalation_json(e), "issue": {"key": e.key} }))
+                    .collect();
+                Ok(json!({ "escalations": rows, "next": null }))
             }
             "record_evidence" | "add_issue_note" => Ok(json!({ "ok": true })),
             "file_issue" => {
@@ -925,9 +975,56 @@ impl Inner {
         if !holder {
             return Err(refuse("not_claim_holder"));
         }
+        // Like Tracker: an open escalation blocks the close (`await_deploy` is not blocked).
+        if self
+            .escalations
+            .iter()
+            .any(|e| e.key == key && e.status == "open")
+        {
+            return Err(refuse("close_blocked"));
+        }
+        let Some(job) = self.jobs.iter_mut().find(|j| j.ticket == key) else {
+            return Err(refuse("issue_not_found"));
+        };
         job.status = "completed";
         job.claim = None;
         Ok(json!({"issue": {"key": key, "status": "closed"}}))
+    }
+
+    /// Opens an escalation of `args`' kind on `key` and answers it as Tracker does.
+    fn open_escalation(&mut self, key: String, args: &Value) -> Value {
+        let escalation = FakeEscalation {
+            id: format!("00000000-0000-4000-8000-{:012}", self.escalations.len() + 1),
+            key,
+            kind: args["kind"].as_str().unwrap_or("decision").to_owned(),
+            status: "open",
+        };
+        let answer = escalation_json(&escalation);
+        self.escalations.push(escalation);
+        answer
+    }
+
+    /// `supersede_escalation`, like Tracker: the open escalation `id` is closed as superseded
+    /// and a new one opened on its issue, with the same shape rules as `escalate_issue`.
+    fn supersede_escalation(&mut self, args: &Value) -> ToolResult {
+        let id = args["id"].as_str().unwrap_or("");
+        let Some(old) = self.escalations.iter().position(|e| e.id == id) else {
+            return Err(refuse("escalation_not_found"));
+        };
+        if self.escalations[old].status != "open" {
+            return Err(refuse("escalation_decided"));
+        }
+        let key = self.escalations[old].key.clone();
+        let mut shaped = args.clone();
+        if let Some(fields) = shaped.as_object_mut() {
+            fields.remove("id");
+            fields.insert("key".to_owned(), json!(key));
+        }
+        check_escalation(&shaped)?;
+        self.escalations[old].status = "superseded";
+        let superseded = escalation_json(&self.escalations[old]);
+        let opened = self.open_escalation(key, &shaped);
+        Ok(json!({ "superseded": superseded, "escalation": opened, "notified": false }))
     }
 
     /// `cancel_job` by the holder of a live claim, like Tower: refused `invalid_state` unless a
