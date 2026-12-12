@@ -675,9 +675,13 @@ without naming a test, stops the job before the agent starts (`GATE_FAILED`, "ma
 
 Before a job's branch is pushed, `scan_push` reads every object the push would send (commits
 with their messages, trees, blobs, across the branch's whole history since the base) and reports
-any that hold a registered secret or a known token shape. It takes full SHAs only, ignores
-replace refs and grafts, and fails closed on limits; push exactly the scanned SHA, and only when
-the scan returns no findings.
+any that hold a registered secret or a known token shape. A registered secret is a finding
+anywhere. A token shape in a file is a finding only when the change introduces it: a string that
+the same path does not already hold, as many times, on a commit the remote has (so editing a file
+that already carries a fixture key on trunk is not blocked, but a new key, another copy of an old
+one, or a fixture in a new or renamed path is). Commit messages, trees and tags are scanned as
+before. It takes full SHAs only, ignores replace refs and grafts, and fails closed on limits;
+push exactly the scanned SHA, and only when the scan returns no findings.
 
 ## Agents
 
@@ -792,7 +796,8 @@ pull request as the final check. A gate that exits 0 without a usable JUnit file
 
 1. Every commit on the branch must carry the runner's commit identity; anything else is not
    pushed.
-2. `scan_push` checks every object the push would send for registered secrets and token shapes.
+2. `scan_push` checks every object the push would send for registered secrets and token shapes
+   the change introduces (a shape already on the same path at the base does not count).
    A finding, or a scan that can't finish, pushes nothing and asks a human (`BLOCKED_ON_HUMAN`).
 3. The push runs from the runner's own clone (never the slot's worktree), with hooks, fsmonitor and
    the `ext::` transport off, and sends exactly the scanned commit with

@@ -215,6 +215,65 @@ impl Redactor {
     }
 }
 
+/// One secret found in some bytes: its kind and the matched bytes. The bytes are for comparing
+/// two inputs in memory; they never leave the process, and `Debug` leaves them out.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretMatch {
+    pub kind: SecretKind,
+    /// The matched token. Empty for [`SecretKind::Registered`], which is never compared.
+    text: Vec<u8>,
+}
+
+impl SecretMatch {
+    /// The matched bytes of a token shape (empty for a registered secret).
+    pub fn text(&self) -> &[u8] {
+        &self.text
+    }
+}
+
+impl std::fmt::Debug for SecretMatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretMatch")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Redactor {
+    /// Everything [`Redactor::find`] would count in `input`: one [`SecretKind::Registered`]
+    /// entry when any registered secret occurs (first, never filtered away by callers), then
+    /// each token-shaped match, in order, with its bytes. Empty when `find` returns `None`.
+    pub fn find_all(&self, input: &[u8]) -> Vec<SecretMatch> {
+        let mut found = Vec::new();
+        let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+        if secrets
+            .iter()
+            .any(|s| input.windows(s.len()).any(|w| w == s.as_slice()))
+        {
+            found.push(SecretMatch {
+                kind: SecretKind::Registered,
+                text: Vec::new(),
+            });
+        }
+        drop(secrets);
+        let mut i = 0;
+        while i < input.len() {
+            let at_boundary = i == 0 || !token_byte(input[i - 1]);
+            match shape_at(&input[i..], at_boundary) {
+                Some((len, label)) => {
+                    found.push(SecretMatch {
+                        kind: SecretKind::Shape(label),
+                        text: input[i..i + len].to_vec(),
+                    });
+                    i += len;
+                }
+                None => i += 1,
+            }
+        }
+        found
+    }
+}
+
 fn replace_all(haystack: &[u8], needle: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(haystack.len());
     let mut i = 0;
