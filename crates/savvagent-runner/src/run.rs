@@ -666,6 +666,19 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>, all: bool) -> Res
         .build()
         .map_err(ctx("async runtime"))?;
     let result = runtime.block_on(async move {
+        if config.update_check {
+            // RUN-58: spawned, never awaited, and bounded by its own timeout, so it neither delays
+            // nor fails the start; shutting the runtime down drops it if it is still waiting.
+            tokio::spawn(async {
+                let freshness = crate::update_check::check(
+                    crate::update_check::GITHUB_API,
+                    savvagent_runner_mcp::BUILD_COMMIT,
+                    crate::update_check::TIMEOUT,
+                )
+                .await;
+                crate::update_check::log(&freshness);
+            });
+        }
         let mut signals = Signals::new()?;
         let session = tokio::select! {
             session = start_session(
@@ -701,7 +714,7 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>, all: bool) -> Res
             claim_from.join(", ")
         );
         // RUN-44: best effort beside the slots; it never touches a claim.
-        let heartbeat = dispatcher.start_heartbeat(env!("CARGO_PKG_VERSION"));
+        let heartbeat = dispatcher.start_heartbeat(savvagent_runner_mcp::VERSION);
         let ran = Runner {
             dispatcher,
             repos,

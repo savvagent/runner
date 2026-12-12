@@ -10,7 +10,8 @@ Savvagent only over the public MCP endpoint.
 - `crates/savvagent-runner/`: the `savvagent-runner` binary crate: `login` (the OAuth sign-in in
   `login.rs`), `run` (the host config in `host_config.rs`, each repository's egress and
   read-only toolchain grant in `host_config/sandbox.rs`, the wiring in `run.rs`, the redacted
-  stderr log in `log.rs`) and the run-store readers `status`, `show`, `logs`.
+  stderr log in `log.rs`), the run-store readers `status`, `show`, `logs`, and `version
+  [--check]` (`update_check.rs`: is the build behind `main`, also asked once when `run` starts).
 - `crates/runner-config/`: `savvagent-runner-config`, the typed and validated
   `.savvagent/runner.toml`.
 - `crates/run-store/`: `savvagent-run-store`, the private per-job run record (0700/0600, phase
@@ -22,7 +23,8 @@ Savvagent only over the public MCP endpoint.
   uid, namespaces, egress allowlist, runner-side loopback services), and its
   `savvagent-sandbox-helper` binary. The README's "Sandbox" section covers the design and the
   host setup its tests need.
-- `crates/runner-mcp/`: `savvagent-runner-mcp`, the runner's side of the Savvagent protocol: the
+- `crates/runner-mcp/`: `savvagent-runner-mcp`, the runner's side of the Savvagent protocol (and
+  `VERSION`/`BUILD_COMMIT`, which its `build.rs` stamps with the commit the build is from): the
   OAuth client (`oauth/`: discovery, registration, PKCE, the loopback redirect and the refreshing
   session), the MCP client and HTTP transport, typed Tower and Tracker calls, the dispatcher, the
   claim keeper (renewals every 10 minutes), the runner's heartbeat (`heartbeat.rs`: the

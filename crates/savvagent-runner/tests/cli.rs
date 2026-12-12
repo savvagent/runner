@@ -13,16 +13,56 @@ fn stdout(output: &Output) -> String {
     String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8")
 }
 
+/// The checkout's HEAD, when git can read it: the commit every gate run builds from.
+fn checkout_head() -> Option<String> {
+    let output = Command::new("git")
+        .args(["-C", env!("CARGO_MANIFEST_DIR"), "rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8(output.stdout).ok())
+        .flatten()
+        .map(|s| s.trim().to_owned())
+}
+
 #[test]
-fn version_prints_name_and_crate_version() {
+fn version_prints_name_and_stamped_version() {
+    let want = format!("savvagent-runner {}", savvagent_runner_mcp::VERSION);
     for flag in ["--version", "-V"] {
         let output = run(&[flag]);
         assert!(output.status.success(), "{flag} exits 0");
+        assert_eq!(stdout(&output).trim(), want, "{flag} output");
+    }
+    // RUN-58 AC-1: built in a checkout, the version carries its commit.
+    if let Some(head) = checkout_head() {
         assert_eq!(
-            stdout(&output).trim(),
-            format!("savvagent-runner {}", env!("CARGO_PKG_VERSION")),
-            "{flag} output",
+            want,
+            format!(
+                "savvagent-runner {}+g{}",
+                env!("CARGO_PKG_VERSION"),
+                &head[..12]
+            )
         );
+    }
+}
+
+#[test]
+fn version_command_prints_the_version_and_build_commit_offline() {
+    let output = run(&["version"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let commit =
+        savvagent_runner_mcp::BUILD_COMMIT.unwrap_or("unknown (built outside a git checkout)");
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "savvagent-runner {}\ncommit  {commit}\n",
+            savvagent_runner_mcp::VERSION
+        )
+    );
+    if let Some(head) = checkout_head() {
+        assert_eq!(savvagent_runner_mcp::BUILD_COMMIT, Some(head.as_str()));
     }
 }
 
