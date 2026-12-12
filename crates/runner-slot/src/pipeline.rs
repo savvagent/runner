@@ -17,7 +17,7 @@ use savvagent_runner_agent::contract::{Baseline, Contract, RetryContext, resume_
 use savvagent_runner_agent::{CredentialCheck, RunRequest};
 use savvagent_runner_config::RunnerConfig;
 use savvagent_runner_deliver::{DeliverContext, DeliverStep, deliver};
-use savvagent_runner_mcp::tower::{Escalation, EscalationKind, NewIssue};
+use savvagent_runner_mcp::tower::{Escalation, NewIssue};
 use savvagent_runner_mcp::{FailureKind, LostSignal};
 use savvagent_runner_prepare::{BranchInputs, Failure, PrepareError};
 use savvagent_runner_supervisor::{
@@ -471,19 +471,14 @@ impl Pipeline {
     /// the work against): a decision for a person, between `options`.
     fn escalated_by_runner(&self, config: &RunnerConfig, note: &str, options: &[&str]) -> Ended {
         let why = note.strip_prefix("runner: ").unwrap_or(note);
-        let escalation = Escalation {
-            key: self.info.key.clone(),
-            reason: format!(
+        let escalation = Escalation::decision(
+            self.info.key.clone(),
+            format!(
                 "{} {why}",
                 capped_prefix(&Prefixes::from_config(config).decision)
             ),
-            kind: EscalationKind::Decision,
-            options: options.iter().map(|o| (*o).to_owned()).collect(),
-            why: None,
-            steps: None,
-            check: None,
-            cost: None,
-        };
+            options.iter().map(|o| (*o).to_owned()).collect(),
+        );
         self.escalated(
             Some(escalation),
             FailureKind::BlockedOnHuman,

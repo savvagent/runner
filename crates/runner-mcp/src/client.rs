@@ -60,6 +60,13 @@ impl McpError {
         }
     }
 
+    /// Whether Tracker refused the request itself (`invalid_argument`): resending it unchanged
+    /// is refused again, so the caller notes it and goes on.
+    pub fn is_refusal(&self) -> bool {
+        matches!(self, Self::Rpc { kind: Some(kind), retriable: false, .. }
+            if kind == "invalid_argument")
+    }
+
     /// Whether Tower said the claim is no longer the caller's ([`CLAIM_REFUSAL_CODES`]).
     pub fn is_claim_refusal(&self) -> bool {
         matches!(self, Self::Rpc { kind: Some(kind), retriable: false, .. }

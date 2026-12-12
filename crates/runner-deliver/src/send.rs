@@ -4,7 +4,7 @@
 
 use savvagent_run_store::Run;
 use savvagent_runner_config::RunnerConfig;
-use savvagent_runner_mcp::tower::{Escalation, EscalationKind};
+use savvagent_runner_mcp::tower::Escalation;
 use savvagent_runner_mcp::{DispatchError, Dispatcher};
 use savvagent_runner_verify::triage::Prefixes;
 
@@ -49,16 +49,53 @@ pub async fn send_delivery(
         let resumed = record.follow_up_in_flight;
         record.follow_up_in_flight = true;
         record.save(run)?;
+        let number = record.follow_ups_filed + 1;
         let issue = &record.follow_ups[record.follow_ups_filed];
-        let answer = api.file_issue(issue).await?;
-        let filed = &answer["filed"];
-        let ours = filed["result"].as_str() == Some("created") || resumed;
-        let new_key = filed["issue"]["key"]
-            .as_str()
-            .filter(|k| crate::is_issue_key(k));
-        if let (true, Some(new_key)) = (ours, new_key) {
-            api.escalate_issue(&triage_escalation(new_key, &key, &prefixes))
+        // Tracker refusing the request itself (`invalid_argument`) would refuse every retry:
+        // note it and go on, so the review note and the PR watcher are never held up by it.
+        match api.file_issue(issue).await {
+            Ok(answer) => {
+                let filed = &answer["filed"];
+                let ours = filed["result"].as_str() == Some("created") || resumed;
+                let new_key = filed["issue"]["key"]
+                    .as_str()
+                    .filter(|k| crate::is_issue_key(k));
+                if let (true, Some(new_key)) = (ours, new_key) {
+                    match api
+                        .escalate_issue(&triage_escalation(new_key, &key, &prefixes))
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(err) if err.is_refusal() => {
+                            skipped(
+                                api,
+                                &key,
+                                &format!(
+                                    "the triage decision on the follow-up {new_key} (number \
+                                     {number} of {})",
+                                    record.follow_ups.len()
+                                ),
+                                &err,
+                            )
+                            .await?;
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
+            Err(err) if err.is_refusal() => {
+                skipped(
+                    api,
+                    &key,
+                    &format!(
+                        "follow-up {number} of {} the agent proposed",
+                        record.follow_ups.len()
+                    ),
+                    &err,
+                )
                 .await?;
+            }
+            Err(err) => return Err(err.into()),
         }
         record.follow_ups_filed += 1;
         record.follow_up_in_flight = false;
@@ -81,27 +118,36 @@ pub async fn send_delivery(
     Ok(())
 }
 
+/// Notes on `key` that Tracker refused `what` and the runner skipped it.
+async fn skipped(
+    api: &savvagent_runner_mcp::tower::TowerApi,
+    key: &str,
+    what: &str,
+    err: &savvagent_runner_mcp::McpError,
+) -> Result<(), DeliverError> {
+    api.add_issue_note(
+        key,
+        &format!("runner: Tracker refused {what} ({err}); the runner skipped it and went on"),
+    )
+    .await?;
+    Ok(())
+}
+
 /// The escalation that holds a filed follow-up for triage. Tracker has no "needs triage" state,
 /// so an open decision on the issue is what keeps it from being closed unseen.
 fn triage_escalation(new_key: &str, from: &str, prefixes: &Prefixes) -> Escalation {
-    Escalation {
-        key: new_key.to_owned(),
-        reason: format!(
-            "{} Triage this follow-up the runner filed from {from}'s agent report",
+    // A decision carries a reason and options only: the explanation is part of the reason.
+    Escalation::decision(
+        new_key,
+        format!(
+            "{} Triage this follow-up the runner filed from {from}'s agent report. The agent \
+             proposed it while working on another issue; the runner checked only its shape, and \
+             its title and spec are the agent's words, unverified",
             prefixes.decision
         ),
-        kind: EscalationKind::Decision,
-        options: vec![
+        vec![
             "Keep it: edit the spec and make it ready".to_owned(),
             "Drop it: withdraw the issue".to_owned(),
         ],
-        why: Some(
-            "The agent proposed this follow-up while working on another issue. The runner \
-             checked only its shape: its title and spec are the agent's words, unverified."
-                .to_owned(),
-        ),
-        steps: None,
-        check: None,
-        cost: None,
-    }
+    )
 }

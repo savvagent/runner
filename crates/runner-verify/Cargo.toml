@@ -24,6 +24,7 @@ thiserror.workspace = true
 time.workspace = true
 
 [dev-dependencies]
+savvagent-runner-mcp = { path = "../runner-mcp", features = ["testkit"] }
 tempfile.workspace = true
 
 [lints]

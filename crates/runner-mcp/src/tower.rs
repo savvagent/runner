@@ -118,24 +118,163 @@ pub enum EvidenceKind {
     Note,
 }
 
-/// An `escalate_issue` request: a decision (with optional `options`) or an action.
+/// An `escalate_issue` request, in one of the two shapes Tracker accepts (SVC-227): a decision
+/// carries a reason and options only, an action carries a title (its `reason`) with all of
+/// `why`, `steps`, `check` and `cost` and no options. The shapes serialize to the wire's
+/// `kind`-tagged object, so a decision with an action's fields, or an action without one, cannot
+/// be built.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Escalation {
-    pub key: String,
-    pub reason: String,
-    pub kind: EscalationKind,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub options: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub why: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub steps: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub check: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cost: Option<String>,
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Escalation {
+    /// A question for a person: `options` is empty (a yes/no question) or 2 to 5 labels of at
+    /// most 80 characters each.
+    Decision {
+        key: String,
+        reason: String,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
+    },
+    /// A task for a person: `reason` is its one-line title (at most 200 characters).
+    Action {
+        key: String,
+        reason: String,
+        why: String,
+        steps: Vec<String>,
+        check: String,
+        cost: String,
+    },
 }
 
+impl Escalation {
+    /// A decision on issue `key`.
+    pub fn decision(
+        key: impl Into<String>,
+        reason: impl Into<String>,
+        options: Vec<String>,
+    ) -> Self {
+        Self::Decision {
+            key: key.into(),
+            reason: reason.into(),
+            options,
+        }
+    }
+
+    /// An action on issue `key`: `title` is the one-line title, then everything a person needs.
+    /// Text past Tracker's bounds is cut so the request is not refused for its length: the
+    /// title (one line, at most [`MAX_ACTION_TITLE_CHARS`] characters), `why` and `check` (at
+    /// most 4096 bytes), `cost` (2048), and at most 30 steps of 1000 characters.
+    pub fn action(
+        key: impl Into<String>,
+        title: impl Into<String>,
+        why: impl Into<String>,
+        steps: Vec<String>,
+        check: impl Into<String>,
+        cost: impl Into<String>,
+    ) -> Self {
+        let title: String = title
+            .into()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        Self::Action {
+            key: key.into(),
+            reason: clip_chars(&title, MAX_ACTION_TITLE_CHARS),
+            why: clip_bytes(&why.into(), 4096),
+            steps: steps.iter().take(30).map(|s| clip_chars(s, 1000)).collect(),
+            check: clip_bytes(&check.into(), 4096),
+            cost: clip_bytes(&cost.into(), 2048),
+        }
+    }
+
+    /// The issue it is raised on.
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Decision { key, .. } | Self::Action { key, .. } => key,
+        }
+    }
+
+    /// The decision's question, or the action's title.
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Decision { reason, .. } | Self::Action { reason, .. } => reason,
+        }
+    }
+
+    /// Which shape this is.
+    pub fn kind(&self) -> EscalationKind {
+        match self {
+            Self::Decision { .. } => EscalationKind::Decision,
+            Self::Action { .. } => EscalationKind::Action,
+        }
+    }
+
+    /// A decision's options (none for an action).
+    pub fn options(&self) -> &[String] {
+        match self {
+            Self::Decision { options, .. } => options,
+            Self::Action { .. } => &[],
+        }
+    }
+
+    /// An action's `why`.
+    pub fn why(&self) -> Option<&str> {
+        match self {
+            Self::Action { why, .. } => Some(why),
+            Self::Decision { .. } => None,
+        }
+    }
+
+    /// An action's `steps`.
+    pub fn steps(&self) -> Option<&[String]> {
+        match self {
+            Self::Action { steps, .. } => Some(steps),
+            Self::Decision { .. } => None,
+        }
+    }
+
+    /// An action's `check`.
+    pub fn check(&self) -> Option<&str> {
+        match self {
+            Self::Action { check, .. } => Some(check),
+            Self::Decision { .. } => None,
+        }
+    }
+
+    /// An action's `cost`.
+    pub fn cost(&self) -> Option<&str> {
+        match self {
+            Self::Action { cost, .. } => Some(cost),
+            Self::Decision { .. } => None,
+        }
+    }
+}
+
+/// Longest action title Tracker takes, in characters.
+pub const MAX_ACTION_TITLE_CHARS: usize = 200;
+
+/// `text` cut to at most `max` characters, ending in an ellipsis when it was cut.
+pub fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('\u{2026}');
+    out
+}
+
+/// `text` cut to at most `max` bytes (on a character boundary), ending in an ellipsis when cut.
+fn clip_bytes(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max.saturating_sub('\u{2026}'.len_utf8());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\u{2026}", &text[..end])
+}
+
+/// The two kinds of escalation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EscalationKind {

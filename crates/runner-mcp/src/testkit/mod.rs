@@ -130,6 +130,102 @@ fn refuse(code: &str) -> (String, bool) {
     (code.to_owned(), false)
 }
 
+/// Tracker's rules for an `escalate_issue` request (savvagent-services
+/// `tracker-core/src/escalations.rs`, SVC-227), refused with `invalid_argument` as Tracker does:
+/// a decision takes a reason and 0 or 2 to 5 distinct options (1 to 80 characters) and none of
+/// `why`, `steps`, `check`, `cost`; an action takes a one-line title of 1 to 200 characters,
+/// no options, and all four of those fields (`why` and `check` up to 4096 bytes, `cost` up to
+/// 2048, 1 to 30 steps of 1 to 1000 characters).
+/// Whether the fake Tower (like Tracker) accepts `escalate_issue` arguments `args`.
+pub fn escalation_accepted(args: &Value) -> bool {
+    check_escalation(args).is_ok()
+}
+
+fn check_escalation(args: &Value) -> Result<(), (String, bool)> {
+    let bad = || refuse("invalid_argument");
+    let text = |field: &str| args.get(field).and_then(Value::as_str).map(str::trim);
+    let hidden = |t: &str| {
+        t.chars().any(|c| {
+            matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+        })
+    };
+    if args.get("key").and_then(Value::as_str).is_none() {
+        return Err(bad());
+    }
+    let reason = text("reason").filter(|r| !r.is_empty()).ok_or_else(bad)?;
+    let options: Vec<&str> = match args.get("options") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|o| o.as_str().map(str::trim).ok_or_else(bad))
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(bad()),
+    };
+    match args.get("kind").and_then(Value::as_str) {
+        None | Some("decision") => {
+            if ["why", "steps", "check", "cost"]
+                .iter()
+                .any(|f| args.get(*f).is_some_and(|v| !v.is_null()))
+            {
+                return Err(bad());
+            }
+            if reason.len() > 16 * 1024 {
+                return Err(bad());
+            }
+            if !options.is_empty() {
+                let mut seen = std::collections::HashSet::new();
+                let fine = (2..=5).contains(&options.len())
+                    && options.iter().all(|o| {
+                        (1..=80).contains(&o.chars().count())
+                            && !o.contains('\n')
+                            && !hidden(o)
+                            && seen.insert(o.to_lowercase())
+                    });
+                if !fine {
+                    return Err(bad());
+                }
+            }
+            Ok(())
+        }
+        Some("action") => {
+            if !options.is_empty()
+                || reason.chars().count() > 200
+                || reason.contains('\n')
+                || hidden(reason)
+            {
+                return Err(bad());
+            }
+            let required = |field: &str, max: usize| {
+                text(field)
+                    .filter(|t| !t.is_empty() && t.len() <= max)
+                    .map(drop)
+                    .ok_or_else(bad)
+            };
+            required("why", 4096)?;
+            required("check", 4096)?;
+            required("cost", 2048)?;
+            let steps = args
+                .get("steps")
+                .and_then(Value::as_array)
+                .filter(|s| (1..=30).contains(&s.len()))
+                .ok_or_else(bad)?;
+            let mut total = 0;
+            for step in steps {
+                let step = step.as_str().map(str::trim).ok_or_else(bad)?;
+                if !(1..=1000).contains(&step.chars().count()) || hidden(step) {
+                    return Err(bad());
+                }
+                total += step.len();
+            }
+            if total > 16 * 1024 {
+                return Err(bad());
+            }
+            Ok(())
+        }
+        Some(_) => Err(bad()),
+    }
+}
+
 impl FakeTower {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
@@ -585,7 +681,11 @@ impl Inner {
                     .cloned()
                     .unwrap_or_else(|| json!({"issue": {"key": key}})))
             }
-            "record_evidence" | "escalate_issue" | "add_issue_note" => Ok(json!({ "ok": true })),
+            "escalate_issue" => {
+                check_escalation(args)?;
+                Ok(json!({ "ok": true }))
+            }
+            "record_evidence" | "add_issue_note" => Ok(json!({ "ok": true })),
             "file_issue" => {
                 self.filed += 1;
                 let title = args["title"].as_str().unwrap_or("");

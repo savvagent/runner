@@ -8,7 +8,7 @@ use savvagent_run_store::{Phase, Run};
 use savvagent_runner_agent::contract::{RetryContext, RetryReason};
 use savvagent_runner_config::RunnerConfig;
 use savvagent_runner_mcp::FailureKind;
-use savvagent_runner_mcp::tower::{Escalation, EscalationKind};
+use savvagent_runner_mcp::tower::Escalation;
 use savvagent_runner_prepare::{ObjectKind, SecretFinding, scan_push};
 use savvagent_runner_supervisor::{CommitIdentity, Handoff, Ledger};
 use savvagent_runner_verify::triage::{Prefixes, outbound};
@@ -381,23 +381,21 @@ fn escalate_secret(
     summary: &str,
 ) -> Result<DeliverStep, DeliverError> {
     let prefixes = Prefixes::from_config(cx.config);
-    let escalation = Escalation {
-        key: cx.issue.key.clone(),
-        reason: format!(
+    let escalation = Escalation::action(
+        cx.issue.key.clone(),
+        format!(
             "{} Check the change on branch {} for a secret before it is pushed",
             prefixes.action, cx.branch
         ),
-        kind: EscalationKind::Action,
-        options: Vec::new(),
-        why: Some(why.to_owned()),
-        steps: Some(vec![
+        why,
+        vec![
             format!("Inspect the branch {} in the runner's clone", cx.branch),
             "Remove the secret from the change and rotate it if it is real".to_owned(),
             "Re-open the job".to_owned(),
-        ]),
-        check: Some("The pre-push secret scan passes on the next delivery".to_owned()),
-        cost: None,
-    };
+        ],
+        "The pre-push secret scan passes on the next delivery",
+        "A few minutes to inspect the change and remove the secret, plus rotating it if it is real",
+    );
     cx.run.set_phase(Phase::Escalated, (cx.now)())?;
     let note = format!("runner: {summary}; nothing was pushed");
     event(cx, "escalate", &note)?;

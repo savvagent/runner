@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use savvagent_run_store::{Phase, Run};
 use savvagent_runner_config::{AfterMerge, MergeMode, RunnerConfig};
-use savvagent_runner_mcp::tower::{Escalation, EscalationKind, Evidence, EvidenceKind};
+use savvagent_runner_mcp::tower::{Escalation, Evidence, EvidenceKind};
 use savvagent_runner_mcp::{
     DispatchError, Dispatcher, FailureKind, HandOff, LostSignal, Resolution,
 };
@@ -201,27 +201,25 @@ async fn merged_ungated(
         .unwrap_or_default();
     dispatcher
         .api()
-        .escalate_issue(&Escalation {
-            key: record.key.clone(),
-            reason: format!(
+        .escalate_issue(&Escalation::action(
+            record.key.clone(),
+            format!(
                 "{} Check the merged code: {url} was merged at {merge_sha}, not at the commit \
                  the full gate passed on",
                 prefixes.action
             ),
-            kind: EscalationKind::Action,
-            options: Vec::new(),
-            why: Some(format!(
+            format!(
                 "The runner's evidence is for commit {}; the PR was merged after its head or \
                  target branch changed, so the runner recorded no evidence for the merge.",
                 record.gated.as_deref().unwrap_or("?")
-            )),
-            steps: Some(vec![
+            ),
+            vec![
                 "Review what was merged against the issue's acceptance checks".to_owned(),
                 "Record evidence and close the issue, or reopen the work".to_owned(),
-            ]),
-            check: Some("The issue's evidence matches the merged commit".to_owned()),
-            cost: None,
-        })
+            ],
+            "The issue's evidence matches the merged commit",
+            "About fifteen minutes to review the merged change against the acceptance checks",
+        ))
         .await?;
     if !run.summary()?.current.is_terminal() {
         run.set_phase(Phase::Escalated, now())?;
