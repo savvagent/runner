@@ -356,7 +356,7 @@ fn a_new_key_added_to_a_file_that_already_holds_one_is_escalated() {
     let DeliverStep::Escalate { escalation, .. } = step else {
         panic!("expected an escalation, got {step:?}");
     };
-    let why = escalation.why.unwrap();
+    let why = escalation.why().unwrap().to_owned();
     assert!(why.contains("fixtures.rs"), "{why}");
     assert!(!why.contains("newfixturevalue"), "{why}");
     assert_eq!(j.repos.remote_head(), None);
