@@ -213,6 +213,14 @@ impl Run {
         self.redactor.find(bytes)
     }
 
+    /// Every registered secret and token shape `bytes` holds (see
+    /// [`Redactor::find_all`](crate::redact::Redactor::find_all)): kinds and, for token shapes,
+    /// the matched bytes, which only the caller's comparison may read. The deliver step passes
+    /// this to `savvagent_runner_prepare::scan_push`.
+    pub fn find_secrets(&self, bytes: &[u8]) -> Vec<crate::redact::SecretMatch> {
+        self.redactor.find_all(bytes)
+    }
+
     /// Writes `contract.md`.
     pub fn write_contract(&self, text: &str) -> Result<(), StoreError> {
         self.write_file(CONTRACT_FILE, text.as_bytes())

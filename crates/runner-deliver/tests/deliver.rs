@@ -291,6 +291,77 @@ fn a_secret_in_the_change_is_escalated_and_nothing_is_pushed() {
     assert_eq!(j.repos.remote_head(), None);
 }
 
+/// The trunk already holds the two test files that carry a fake key; a change that edits one of
+/// them (here: a line that is not the fixture) is delivered, and one that adds a key is not.
+#[test]
+fn editing_a_file_that_already_holds_a_fixture_on_trunk_is_delivered() {
+    let files = [
+        ("common_mod.rs", include_str!("common/mod.rs")),
+        (
+            "verify.rs",
+            include_str!("../../runner-verify/tests/verify.rs"),
+        ),
+    ];
+    for (name, text) in files {
+        let mut j = job("");
+        // A run that holds a different secret than the fixtures', so only the token shape applies.
+        let store = RunStore::open(j.store_dir.path().join("runs-b"));
+        j.run = verifying_run_without_fixture_secret(&store);
+        // Trunk holds the file; the job branch starts from that commit.
+        fs::write(j.repos.clone.join(name), text).unwrap();
+        git(&j.repos.clone, &["add", "-A"]);
+        git(
+            &j.repos.clone,
+            &["commit", "-q", "-m", "trunk with fixture"],
+        );
+        git(&j.repos.clone, &["push", "-q", "origin", "main"]);
+        j.repos.base = git(&j.repos.clone, &["rev-parse", "HEAD"]);
+        git(&j.repos.wt, &["reset", "-q", "--hard", &j.repos.base]);
+
+        let commit = j
+            .repos
+            .commit_as_runner(name, &format!("{text}\n// edited\n"));
+        j.gate.exits.push_back(0);
+        let step = j.deliver(&delivery(&commit, "s"));
+        assert!(matches!(step, DeliverStep::InReview(_)), "{name}: {step:?}");
+        assert_eq!(
+            j.repos.remote_head().as_deref(),
+            Some(commit.as_str()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_new_key_added_to_a_file_that_already_holds_one_is_escalated() {
+    let mut j = job("");
+    let store = RunStore::open(j.store_dir.path().join("runs-b"));
+    j.run = verifying_run_without_fixture_secret(&store);
+    let old = "const A: &str = \"sk-ant-api03-oldfixturevalue0123456789\";\n";
+    fs::write(j.repos.clone.join("fixtures.rs"), old).unwrap();
+    git(&j.repos.clone, &["add", "-A"]);
+    git(
+        &j.repos.clone,
+        &["commit", "-q", "-m", "trunk with fixture"],
+    );
+    git(&j.repos.clone, &["push", "-q", "origin", "main"]);
+    j.repos.base = git(&j.repos.clone, &["rev-parse", "HEAD"]);
+    git(&j.repos.wt, &["reset", "-q", "--hard", &j.repos.base]);
+
+    let added = "const B: &str = \"sk-ant-api03-newfixturevalue9876543210\";\n";
+    let commit = j
+        .repos
+        .commit_as_runner("fixtures.rs", &format!("{old}{added}"));
+    let step = j.deliver(&delivery(&commit, "s"));
+    let DeliverStep::Escalate { escalation, .. } = step else {
+        panic!("expected an escalation, got {step:?}");
+    };
+    let why = escalation.why.unwrap();
+    assert!(why.contains("fixtures.rs"), "{why}");
+    assert!(!why.contains("newfixturevalue"), "{why}");
+    assert_eq!(j.repos.remote_head(), None);
+}
+
 #[test]
 fn a_commit_not_made_by_the_runner_is_not_pushed() {
     let mut j = job("");

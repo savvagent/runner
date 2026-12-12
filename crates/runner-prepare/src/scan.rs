@@ -22,15 +22,23 @@
 //! Nothing may run in the sandbox between the scan and the push: the slot can write the worktree's
 //! object store, and the push must send what was scanned.
 //!
+//! A registered secret is a finding in any object. A token shape in a blob is a finding only when
+//! the change introduces it: for each path the blob is written to in the pushed commits, the
+//! shape's string must occur there more often than on the same path in the commits the remote
+//! has (`exclude`). A file that already holds a fixture on the base can be edited; a new string,
+//! another copy of an old one, or a shape in a new path (a rename counts as one) is refused.
+//! Commits, trees and tags are checked as they always were.
+//!
 //! Matching is on raw bytes only: a secret that is encoded (base64, say), split or compressed
 //! inside a file passes, so an empty result means "no known secret in plain sight", not "no
-//! secret". Token shapes match anywhere in raw objects, so a file that holds a sample key (a test
-//! of a redactor, say) is a finding too; that is for the human to judge.
+//! secret". A new file that holds a sample key (a test of a redactor, say) is a finding; that is
+//! for the human to judge.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use savvagent_run_store::redact::SecretKind;
+use savvagent_run_store::redact::{SecretKind, SecretMatch};
 
 use crate::error::PrepareError;
 use crate::git::Git;
@@ -118,13 +126,13 @@ fn scan_error(detail: impl Into<String>) -> PrepareError {
 }
 
 /// Scan every object a push of `head` would send to a remote that has `exclude`; see the module
-/// docs. `find` says whether bytes hold a secret (normally `Run::find_secret`). An empty result
+/// docs. `find` lists the secrets bytes hold (normally `Run::find_secrets`). An empty result
 /// means clean; anything else, or an error, means do not push.
 pub fn scan_push(
     repo: &Path,
     head: &str,
     exclude: &[&str],
-    find: &dyn Fn(&[u8]) -> Option<SecretKind>,
+    find: &dyn Fn(&[u8]) -> Vec<SecretMatch>,
 ) -> Result<Vec<SecretFinding>, PrepareError> {
     let started = Instant::now();
     let git = Git::new(repo);
@@ -236,6 +244,8 @@ pub fn scan_push(
     }
 
     let mut findings = Vec::new();
+    // Where each new blob sits in the pushed commits, read only when a blob holds a token shape.
+    let mut blob_paths: Option<ChangedBlobs> = None;
     let mut start = 0;
     while start < sized.len() {
         let mut end = start;
@@ -271,7 +281,30 @@ pub fn scan_push(
             let content = rest
                 .get(nl + 1..nl + 1 + len)
                 .ok_or_else(|| scan_error(format!("short read of object {sha}")))?;
-            if let Some(secret) = find(content) {
+            let found = find(content);
+            let secret = if *kind == ObjectKind::Blob {
+                if found.is_empty() {
+                    None
+                } else {
+                    if blob_paths.is_none() {
+                        left()?;
+                        blob_paths = Some(changed_blob_paths(&git, head, exclude));
+                    }
+                    let changed = blob_paths
+                        .as_ref()
+                        .map(|c| (c.paths.get(sha), c.unlocated.contains(sha)));
+                    let (paths, unlocated) = changed.unwrap_or((None, true));
+                    let paths = if unlocated {
+                        &[][..]
+                    } else {
+                        paths.map_or(&[][..], Vec::as_slice)
+                    };
+                    introduced_secret(&git, exclude, paths, &found, find, &left)?
+                }
+            } else {
+                found.first().map(|m| m.kind)
+            };
+            if let Some(secret) = secret {
                 findings.push(SecretFinding {
                     object: sha.clone(),
                     kind: *kind,
@@ -285,6 +318,126 @@ pub fn scan_push(
     }
     left()?;
     Ok(findings)
+}
+
+/// The blobs the pushed commits write: where each is written, and the ones with a path that
+/// can't be compared.
+#[derive(Default)]
+struct ChangedBlobs {
+    /// Blob SHA to the paths it is written to.
+    paths: HashMap<String, Vec<String>>,
+    /// Blobs written to a path that isn't UTF-8: no base to compare with, so everything counts,
+    /// whatever other paths the blob has.
+    unlocated: HashSet<String>,
+}
+
+/// Every blob the pushed commits change, with the paths it is written to (`git log --raw`, so
+/// each commit's own changes, merges against each parent). A listing failure gives an empty
+/// result, which makes every token shape count as introduced.
+fn changed_blob_paths(git: &Git, head: &str, exclude: &[&str]) -> ChangedBlobs {
+    let mut args = vec![
+        "log",
+        "--format=",
+        "--raw",
+        "-r",
+        "-m",
+        "--no-renames",
+        "--no-abbrev",
+        "--no-ext-diff",
+        "-z",
+        head,
+    ];
+    if !exclude.is_empty() {
+        args.push("--not");
+        args.extend(exclude.iter().copied());
+    }
+    let mut changed = ChangedBlobs::default();
+    let Ok(out) = git.run("log", args) else {
+        return changed;
+    };
+    // ":<mode> <mode> <old> <new> <status>\0<path>\0" per changed path.
+    let mut parts = out.split(|b| *b == 0);
+    while let Some(meta) = parts.next() {
+        let Some(meta) = meta.strip_prefix(b":") else {
+            continue;
+        };
+        let Some(path) = parts.next() else { break };
+        let meta = String::from_utf8_lossy(meta);
+        let Some(new) = meta.split(' ').nth(3).filter(|sha| is_full_sha(sha)) else {
+            continue;
+        };
+        match std::str::from_utf8(path) {
+            Ok(path) => {
+                let paths = changed.paths.entry(new.to_owned()).or_default();
+                if !paths.iter().any(|p| p == path) {
+                    paths.push(path.to_owned());
+                }
+            }
+            Err(_) => {
+                changed.unlocated.insert(new.to_owned());
+            }
+        }
+    }
+    changed
+}
+
+/// The kind of the first secret in `found` (what a new blob holds) that the change introduces, or
+/// `None` when every token shape was already in the same path on a commit the remote has.
+///
+/// A registered secret is always introduced. A token shape is introduced when, at some path the
+/// blob is written to, it occurs more often than on that path in every excluded commit (a path
+/// with no such file, an unreadable or oversized file, or a blob with no known path, has nothing
+/// to match). So editing a file that already holds a fixture passes, and a new token string, or
+/// another copy of an old one, does not.
+fn introduced_secret(
+    git: &Git,
+    exclude: &[&str],
+    paths: &[String],
+    found: &[SecretMatch],
+    find: &dyn Fn(&[u8]) -> Vec<SecretMatch>,
+    left: &dyn Fn() -> Result<Duration, PrepareError>,
+) -> Result<Option<SecretKind>, PrepareError> {
+    if let Some(m) = found.iter().find(|m| m.kind == SecretKind::Registered) {
+        return Ok(Some(m.kind));
+    }
+    let Some(first) = found.first() else {
+        return Ok(None);
+    };
+    if paths.is_empty() {
+        return Ok(Some(first.kind));
+    }
+    for path in paths {
+        let mut known: HashMap<&[u8], usize> = HashMap::new();
+        let mut base_matches = Vec::new();
+        for commit in exclude {
+            left()?;
+            // Any failure to read the base file means there is no base to compare with.
+            if let Ok(Some(bytes)) = git.read_blob(commit, path, MAX_SCAN_OBJECT_BYTES) {
+                base_matches.push(find(&bytes));
+            }
+        }
+        for matches in &base_matches {
+            for (text, n) in count(matches) {
+                let k = known.entry(text).or_default();
+                *k = (*k).max(n);
+            }
+        }
+        for (text, n) in count(found) {
+            if n > known.get(text).copied().unwrap_or(0) {
+                return Ok(found.iter().find(|m| m.text() == text).map(|m| m.kind));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// How many times each token shape's bytes occur in `matches`.
+fn count(matches: &[SecretMatch]) -> HashMap<&[u8], usize> {
+    let mut counts = HashMap::new();
+    for m in matches.iter().filter(|m| m.kind != SecretKind::Registered) {
+        *counts.entry(m.text()).or_default() += 1;
+    }
+    counts
 }
 
 fn kind_name(kind: ObjectKind) -> &'static str {
@@ -325,7 +478,7 @@ mod tests {
 
     fn scan(dir: &Path, base: &str) -> Result<Vec<SecretFinding>, PrepareError> {
         let r = redactor();
-        scan_push(dir, &head(dir), &[base], &|b| r.find(b))
+        scan_push(dir, &head(dir), &[base], &|b| r.find_all(b))
     }
 
     #[test]
@@ -405,7 +558,7 @@ mod tests {
         assert_eq!(scan(&seed, &base).expect("scan"), vec![]);
         // Without the exclusion the base commit's blob is part of what is scanned.
         let r = redactor();
-        let all = scan_push(&seed, &head(&seed), &[], &|b| r.find(b)).expect("scan");
+        let all = scan_push(&seed, &head(&seed), &[], &|b| r.find_all(b)).expect("scan");
         assert_eq!(all.len(), 1, "{all:?}");
     }
 
@@ -422,7 +575,7 @@ mod tests {
             (h.as_str(), vec!["origin/main"]),
             ("0000000000000000000000000000000000000000", vec![]),
         ] {
-            let res = scan_push(&seed, head_arg, &exclude, &|b| r.find(b));
+            let res = scan_push(&seed, head_arg, &exclude, &|b| r.find_all(b));
             assert!(res.is_err(), "{head_arg} {exclude:?}");
         }
     }
@@ -478,5 +631,187 @@ mod tests {
         let big = "x".repeat(usize::try_from(MAX_SCAN_OBJECT_BYTES).expect("size") + 1);
         commit(&seed, "big.bin", &big, "big");
         assert!(scan(&seed, &base).is_err());
+    }
+
+    const FIXTURE: &str = "sk-ant-api03-abcdefghijklmnopqrstuvwx";
+    const OTHER: &str = "sk-ant-api03-zyxwvutsrqponmlkjihgfedc";
+
+    fn shapes(found: &[SecretFinding]) -> Vec<(Option<&str>, SecretKind)> {
+        found
+            .iter()
+            .map(|f| (f.path.as_deref(), f.secret))
+            .collect()
+    }
+
+    #[test]
+    fn editing_a_file_that_already_holds_a_fixture_is_not_a_finding() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let body = format!("const KEY: &str = \"{FIXTURE}\";\nfn a() {{}}\n");
+        let (seed, _) = origin_and_clone(tmp.path(), &[("tests/common/mod.rs", body.as_str())]);
+        let base = head(&seed);
+        // Edit another line, in two commits, and add an unrelated file.
+        let edited = body.replace("fn a() {}", "fn a() { let _ = 1; }");
+        commit(&seed, "tests/common/mod.rs", &edited, "edit");
+        commit(
+            &seed,
+            "tests/common/mod.rs",
+            &format!("{edited}// more\n"),
+            "edit again",
+        );
+        commit(&seed, "src/lib.rs", "fn main() {}\n", "code");
+        assert_eq!(scan(&seed, &base).expect("scan"), vec![]);
+    }
+
+    #[test]
+    fn a_new_token_added_to_a_file_that_already_has_one_is_found() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let body = format!("KEY={FIXTURE}\n");
+        let (seed, _) = origin_and_clone(tmp.path(), &[("f.env", body.as_str())]);
+        let base = head(&seed);
+        commit(
+            &seed,
+            "f.env",
+            &format!("{body}KEY2={OTHER}\n"),
+            "second key",
+        );
+        let found = scan(&seed, &base).expect("scan");
+        assert_eq!(
+            shapes(&found),
+            vec![(Some("f.env"), SecretKind::Shape("anthropic-key"))]
+        );
+    }
+
+    #[test]
+    fn another_copy_of_a_token_already_in_the_file_is_found() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let body = format!("KEY={FIXTURE}\n");
+        let (seed, _) = origin_and_clone(tmp.path(), &[("f.env", body.as_str())]);
+        let base = head(&seed);
+        commit(&seed, "f.env", &format!("{body}COPY={FIXTURE}\n"), "copy");
+        assert_eq!(scan(&seed, &base).expect("scan").len(), 1);
+    }
+
+    #[test]
+    fn a_changed_token_in_place_is_found() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (seed, _) = origin_and_clone(tmp.path(), &[("f.env", &format!("KEY={FIXTURE}\n"))]);
+        let base = head(&seed);
+        commit(&seed, "f.env", &format!("KEY={OTHER}\n"), "swap");
+        assert_eq!(scan(&seed, &base).expect("scan").len(), 1);
+    }
+
+    #[test]
+    fn a_registered_secret_added_to_a_file_with_a_fixture_is_found() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let body = format!("KEY={FIXTURE}\n");
+        let (seed, _) = origin_and_clone(tmp.path(), &[("f.env", body.as_str())]);
+        let base = head(&seed);
+        commit(&seed, "f.env", &format!("{body}T={REGISTERED}\n"), "leak");
+        let found = scan(&seed, &base).expect("scan");
+        assert_eq!(
+            shapes(&found),
+            vec![(Some("f.env"), SecretKind::Registered)]
+        );
+    }
+
+    #[test]
+    fn a_registered_secret_already_on_the_base_is_still_found_when_the_file_changes() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let body = format!("T={REGISTERED}\n");
+        let (seed, _) = origin_and_clone(tmp.path(), &[("f.env", body.as_str())]);
+        let base = head(&seed);
+        commit(&seed, "f.env", &format!("{body}x\n"), "touch");
+        assert_eq!(scan(&seed, &base).expect("scan").len(), 1);
+    }
+
+    #[test]
+    fn a_fixture_moved_to_a_new_path_is_found() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (seed, _) = origin_and_clone(tmp.path(), &[("a.env", &format!("KEY={FIXTURE}\n"))]);
+        let base = head(&seed);
+        // Same token, new path, changed content: the new path has no base, so it counts.
+        commit(
+            &seed,
+            "b.env",
+            &format!("KEY={FIXTURE}\nmore\n"),
+            "new file",
+        );
+        let found = scan(&seed, &base).expect("scan");
+        assert_eq!(shapes(&found).len(), 1, "{found:?}");
+        assert_eq!(found[0].path.as_deref(), Some("b.env"));
+    }
+
+    #[test]
+    fn a_token_added_then_removed_in_later_commits_is_still_found() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let body = format!("KEY={FIXTURE}\n");
+        let (seed, _) = origin_and_clone(tmp.path(), &[("f.env", body.as_str())]);
+        let base = head(&seed);
+        commit(&seed, "f.env", &format!("{body}KEY2={OTHER}\n"), "add");
+        commit(&seed, "f.env", &format!("{body}ok\n"), "remove");
+        assert_eq!(scan(&seed, &base).expect("scan").len(), 1);
+    }
+
+    #[test]
+    fn finding_debug_output_never_shows_the_token() {
+        let r = redactor();
+        let all = r.find_all(FIXTURE.as_bytes());
+        assert!(!format!("{all:?}").contains("abcdefgh"), "{all:?}");
+    }
+
+    #[test]
+    fn a_blob_at_two_paths_is_judged_at_each() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let body = format!("KEY={FIXTURE}\n");
+        let (seed, _) = origin_and_clone(tmp.path(), &[("ok.env", body.as_str())]);
+        let base = head(&seed);
+        // The edited file and a new copy of the same bytes: ok.env alone would pass.
+        fs::write(seed.join("ok.env"), format!("{body}x\n")).expect("write");
+        fs::write(seed.join("new.env"), format!("{body}x\n")).expect("write");
+        sh_git(&seed, &["add", "-A"]);
+        sh_git(&seed, &["commit", "--quiet", "-m", "both"]);
+        let found = scan(&seed, &base).expect("scan");
+        assert_eq!(found.len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn a_blob_also_written_to_a_non_utf8_path_is_found() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let body = format!("KEY={FIXTURE}\n");
+        let (seed, _) = origin_and_clone(tmp.path(), &[("ok.env", body.as_str())]);
+        let base = head(&seed);
+        fs::write(seed.join("ok.env"), format!("{body}x\n")).expect("write");
+        let odd = std::ffi::OsStr::from_bytes(b"bad\xff.env");
+        fs::write(seed.join(odd), format!("{body}x\n")).expect("write");
+        sh_git(&seed, &["add", "-A"]);
+        sh_git(&seed, &["commit", "--quiet", "-m", "both"]);
+        assert_eq!(scan(&seed, &base).expect("scan").len(), 1);
+    }
+
+    #[test]
+    fn a_glob_path_on_the_base_is_compared_as_a_literal_name() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let body = format!("KEY={FIXTURE}\n");
+        let (seed, _) = origin_and_clone(
+            tmp.path(),
+            &[("*.env", body.as_str()), ("other.env", "nothing\n")],
+        );
+        let base = head(&seed);
+        commit(
+            &seed,
+            "*.env",
+            &format!("{body}x\n"),
+            "edit the starred file",
+        );
+        commit(
+            &seed,
+            "other.env",
+            &format!("{body}y\n"),
+            "token into another file",
+        );
+        let found = scan(&seed, &base).expect("scan");
+        let paths: Vec<_> = found.iter().map(|f| f.path.as_deref()).collect();
+        assert_eq!(paths, vec![Some("other.env")], "{found:?}");
     }
 }

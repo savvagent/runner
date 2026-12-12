@@ -160,6 +160,18 @@ pub fn verifying_run(store: &RunStore, job: &str) -> Run {
     run
 }
 
+/// A run at `verifying` that holds a registered secret other than [`SECRET`], for tests whose
+/// files legitimately contain that fixture.
+pub fn verifying_run_without_fixture_secret(store: &RunStore) -> Run {
+    let run = store.create_run("job-9", "RUN-9", T0).unwrap();
+    for phase in [Phase::Preparing, Phase::Working, Phase::Verifying] {
+        run.set_phase(phase, T0).unwrap();
+    }
+    // Built at run time, so this file never holds the registered value itself.
+    assert!(run.register_secret(&["runner-held", "token-0123456789"].join("-")));
+    run
+}
+
 /// What the recording forge was asked.
 #[derive(Debug, Default)]
 pub struct ForgeLog {

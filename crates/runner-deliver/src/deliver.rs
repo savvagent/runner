@@ -179,7 +179,7 @@ fn deliver_pass(
         exclude.push(pushed);
     }
     match scan_push(cx.repo, commit, &exclude, &|bytes| {
-        cx.run.find_secret(bytes)
+        cx.run.find_secrets(bytes)
     }) {
         Ok(found) if found.is_empty() => {}
         Ok(found) => {
