@@ -475,6 +475,53 @@ async fn a_follow_up_filed_before_a_crash_is_still_held_for_triage() {
     assert_eq!(record.follow_ups_filed, 1);
 }
 
+/// RUN-61: a follow-up filed without a hold before a crash, on a Tower without holds: the
+/// restart's held call is rejected again, the bare one is answered as a duplicate, and the
+/// follow-up still gets its triage decision.
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_filed_without_a_hold_before_a_crash_is_still_escalated() {
+    let w = in_review("", vec![follow_up("Tidy widgets")]).await;
+    let mut record = DeliveryRecord::load(&w.run).unwrap().unwrap();
+    record.evidence_sent = record.evidence.len();
+    record.follow_up_in_flight = true;
+    record.save(&w.run).unwrap();
+    w.fake.without_argument("file_issue", "hold");
+    w.fake.duplicate_title("Tidy widgets");
+    send_delivery(&w.d, "job-9", &w.run, &w.config)
+        .await
+        .unwrap();
+    let filed = w.fake.calls_named("file_issue");
+    assert_eq!(filed.len(), 2);
+    assert!(filed[1].args.get("hold").is_none(), "{}", filed[1].args);
+    let escalations = w.fake.calls_named("escalate_issue");
+    assert_eq!(escalations.len(), 1);
+    assert_eq!(escalations[0].args["key"], "RUN-900");
+    let record = DeliveryRecord::load(&w.run).unwrap().unwrap();
+    assert!(!record.follow_up_in_flight);
+    assert_eq!(record.follow_ups_filed, 1);
+}
+
+/// RUN-61: when the triage decision on a follow-up filed without a hold is refused, the note says
+/// its job can be claimed now.
+#[tokio::test]
+async fn a_skipped_decision_on_an_unheld_follow_up_says_its_job_is_claimable() {
+    let w = in_review("", vec![follow_up("Tidy widgets")]).await;
+    w.fake.without_argument("file_issue", "hold");
+    w.fake.without_argument("escalate_issue", "reason");
+    send_delivery(&w.d, "job-9", &w.run, &w.config)
+        .await
+        .unwrap();
+    let notes = w.fake.calls_named("add_issue_note");
+    assert_eq!(notes.len(), 2);
+    let text = notes[0].args["text"].as_str().unwrap();
+    assert!(
+        text.contains("triage decision on the follow-up RUN-901")
+            && text.contains("its job can be claimed now")
+            && text.contains("invalid request"),
+        "{text}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_merge_at_an_ungated_head_records_no_evidence_and_asks_a_person() {
     let w = in_review("", Vec::new()).await;
