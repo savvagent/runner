@@ -26,6 +26,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 
 use savvagent_runner_slot::{EnvValue, RepoSandbox};
 use savvagent_sandbox::EgressAllowlist;
@@ -151,6 +152,12 @@ pub(crate) fn parse(key: &str, raw: RawSandbox) -> Result<RepoSandbox, String> {
     }
     for (i, rule) in raw.egress.iter().enumerate() {
         if !egress_rule_ok(rule) {
+            if let Some(why) = wildcard_over_refused_domain(rule) {
+                return Err(format!(
+                    "{key}.egress[{i}]: a wildcard over {why} would let the agent send code out \
+                     to a host anyone can register; name the hosts, or a domain you own"
+                ));
+            }
             return Err(format!(
                 "{key}.egress[{i}]: must be a DNS name with at least two labels (`host`, \
                  `host:port`, `*.domain` or `*.domain:port`), not an IP address"
@@ -222,8 +229,9 @@ fn value_rule() -> String {
 
 /// `host`, `host:port`, `*.domain` or `*.domain:port`, where the name has at least two labels
 /// (two after `*.`), each 1 to 63 letters, digits and inner `-`, and the last is not all digits
-/// (an IPv4 literal). An IPv6 literal (`[...]`) has no place here. The sandbox's own parser must
-/// accept it too.
+/// (an IPv4 literal). An IPv6 literal (`[...]`) has no place here. A wildcard's domain must not
+/// be a public suffix (`*.co.uk`, `*.github.io`) or one of `SHARED_CLOUD_DOMAINS`
+/// (`*.amazonaws.com`). The sandbox's own parser must accept it too.
 pub(crate) fn egress_rule_ok(rule: &str) -> bool {
     if rule.trim() != rule || rule.contains('[') {
         return false;
@@ -252,7 +260,112 @@ pub(crate) fn egress_rule_ok(rule: &str) -> bool {
         && labels
             .last()
             .is_some_and(|tld| !tld.bytes().all(|b| b.is_ascii_digit()));
-    labels_ok && EgressAllowlist::new().allow(rule).is_ok()
+    labels_ok
+        && !host
+            .strip_prefix("*.")
+            .is_some_and(|domain| wildcard_refusal(&domain.to_ascii_lowercase()).is_some())
+        && EgressAllowlist::new().allow(rule).is_ok()
+}
+
+/// The Public Suffix List (<https://publicsuffix.org/list/>), vendored as published. `just psl`
+/// refreshes it.
+const PUBLIC_SUFFIX_LIST: &str = include_str!("public_suffix_list.dat");
+
+/// Shared multi-tenant cloud domains that the Public Suffix List does not carry as a suffix
+/// itself (it lists only some of their subdomains, such as `s3.amazonaws.com`), but under which
+/// anyone can get a host, so a wildcard over exactly one of them would let an agent send code out
+/// to a host it controls. A wildcard whose domain is one of these is refused; a wildcard over a
+/// subdomain the operator owns under one (`*.mybucket.s3.amazonaws.com`) follows the normal
+/// Public Suffix List rule. Several entries are also on the Public Suffix List, which is
+/// harmless. The list is not exhaustive: it names the common providers, so a wildcard over a
+/// domain that is not on it and not a public suffix is the operator's call.
+const SHARED_CLOUD_DOMAINS: &[&str] = &[
+    "amazonaws.com",
+    "cloudfront.net",
+    "googleusercontent.com",
+    "appspot.com",
+    "azure.com",
+    "windows.net",
+    "azurewebsites.net",
+    "cloudapp.net",
+    "herokuapp.com",
+];
+
+/// The list's rules, exact (`co.uk`), wildcard (`*.ck`, kept as `ck`) and exception (`!www.ck`,
+/// kept as `www.ck`), all in ASCII: a Unicode rule is held in its punycode (A-label) form, the
+/// only form a config host can take.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PublicSuffixes {
+    exact: HashSet<String>,
+    wildcard: HashSet<String>,
+    exception: HashSet<String>,
+}
+
+/// A rule's name in ASCII. A name that cannot be converted is dropped: no config host can match
+/// it either (a test checks the vendored list has none).
+fn ascii_rule(name: &str) -> Option<String> {
+    if name.is_ascii() {
+        Some(name.to_owned())
+    } else {
+        idna::domain_to_ascii(name).ok()
+    }
+}
+
+fn parse_public_suffixes(list: &str) -> PublicSuffixes {
+    let mut out = PublicSuffixes::default();
+    for line in list.lines() {
+        let rule = line.split_whitespace().next().unwrap_or("");
+        if rule.is_empty() || rule.starts_with("//") {
+            continue;
+        }
+        let (set, name) = if let Some(rest) = rule.strip_prefix('!') {
+            (&mut out.exception, rest)
+        } else if let Some(rest) = rule.strip_prefix("*.") {
+            (&mut out.wildcard, rest)
+        } else {
+            (&mut out.exact, rule)
+        };
+        if let Some(name) = ascii_rule(name) {
+            set.insert(name);
+        }
+    }
+    out
+}
+
+static PUBLIC_SUFFIXES: LazyLock<PublicSuffixes> =
+    LazyLock::new(|| parse_public_suffixes(PUBLIC_SUFFIX_LIST));
+
+/// Whether `name` (ASCII, lowercase, no trailing dot) is itself a public suffix, so `*.name`
+/// would reach every unrelated party registered under it (`github.io`, `co.uk`). A single label
+/// is a top-level domain and always one. A Unicode rule matches in its punycode form
+/// (`xn--55qx5d.cn`).
+fn is_public_suffix(name: &str) -> bool {
+    let list = &*PUBLIC_SUFFIXES;
+    if list.exception.contains(name) {
+        return false;
+    }
+    let Some((_, parent)) = name.split_once('.') else {
+        return true;
+    };
+    list.exact.contains(name) || list.wildcard.contains(parent)
+}
+
+/// Why `rule` is a wildcard over a domain that may not be wildcarded, if it is (a rule that is
+/// otherwise malformed has no such reason).
+fn wildcard_over_refused_domain(rule: &str) -> Option<&'static str> {
+    let host = rule.rsplit_once(':').map_or(rule, |(host, _)| host);
+    wildcard_refusal(&host.strip_prefix("*.")?.to_ascii_lowercase())
+}
+
+/// Why a wildcard over `domain` (lowercase) is refused, if it is.
+fn wildcard_refusal(domain: &str) -> Option<&'static str> {
+    if SHARED_CLOUD_DOMAINS.contains(&domain) {
+        Some("a shared cloud domain where anyone can get a host")
+    } else if is_public_suffix(domain) {
+        Some("a public suffix")
+    } else {
+        None
+    }
 }
 
 /// Absolute, with only normal components after the root, and written that way (no trailing `/`,
@@ -512,8 +625,100 @@ env = { RUSTUP_HOME = "/home/r/.rustup", CARGO_HOME = "{job_cache}/cargo", JOB =
         let err = refusal("egress = [\"index.crates.io\", \"10.0.0.1\"]");
         assert!(err.starts_with("repos[0].sandbox.egress[1]:"), "{err}");
         assert!(!err.contains("10.0.0.1"), "the value is not echoed: {err}");
+        let err = refusal("egress = [\"*.github.io\"]");
+        assert!(err.contains("public suffix"), "{err}");
         let many = format!("egress = [{}]", vec!["\"a.io\""; MAX_EGRESS + 1].join(","));
         assert!(refusal(&many).contains("at most"));
+    }
+
+    #[test]
+    fn egress_wildcards_over_public_suffixes_are_refused() {
+        for bad in [
+            "*.github.io",
+            "*.co.uk",
+            "*.CO.UK",
+            "*.co.uk:443",
+            "*.com.au",
+            "*.herokuapp.com",
+            "*.s3.amazonaws.com",
+            // Shared cloud domains the list does not carry itself.
+            "*.amazonaws.com",
+            "*.AmazonAWS.com:8443",
+            "*.googleusercontent.com",
+            "*.cloudfront.net",
+            "*.azure.com",
+            "*.windows.net",
+            // A Unicode rule (`xn--55qx5d.cn` is `公司.cn`) in its A-label form.
+            "*.xn--55qx5d.cn",
+            // A trailing dot is no valid host here.
+            "*.co.uk.",
+            // `*.ck` makes every `x.ck` a public suffix.
+            "*.anything.ck",
+        ] {
+            assert!(!egress_rule_ok(bad), "{bad}");
+        }
+        for good in [
+            "*.crates.io",
+            "*.crates.io:443",
+            "*.example.co.uk",
+            "*.mybucket.s3.amazonaws.com",
+            "*.example.xn--55qx5d.cn",
+            "*.user.github.io",
+            // An exception rule: `www.ck` is registrable.
+            "*.www.ck",
+            // Only wildcards are checked: a public suffix's own host is one host.
+            "github.io",
+        ] {
+            assert!(egress_rule_ok(good), "{good}");
+        }
+        assert!(is_public_suffix("io") && is_public_suffix("github.io"));
+        assert!(!is_public_suffix("crates.io"));
+        assert!(is_public_suffix("xn--55qx5d.cn"));
+        assert!(!is_public_suffix("example.xn--55qx5d.cn"));
+    }
+
+    #[test]
+    fn a_refused_wildcard_says_why() {
+        let err = refusal("egress = [\"*.amazonaws.com\"]");
+        assert!(err.contains("shared cloud domain"), "{err}");
+        let err = refusal("egress = [\"*.co.uk:443\"]");
+        assert!(err.contains("public suffix"), "{err}");
+        assert!(!err.contains("co.uk"), "the value is not echoed: {err}");
+    }
+
+    #[test]
+    fn the_vendored_list_is_all_ascii_and_has_the_unicode_rules_as_punycode() {
+        let list = &*PUBLIC_SUFFIXES;
+        for set in [&list.exact, &list.wildcard, &list.exception] {
+            assert!(set.iter().all(|name| name.is_ascii()));
+        }
+        // Every non-ASCII line of the vendored file converted, none was dropped.
+        let unicode = PUBLIC_SUFFIX_LIST
+            .lines()
+            .filter(|l| !l.starts_with("//") && !l.is_ascii())
+            .count();
+        assert!(unicode > 100, "{unicode}");
+        let kept = list
+            .exact
+            .iter()
+            .chain(&list.wildcard)
+            .chain(&list.exception)
+            .filter(|name| name.split('.').any(|label| label.starts_with("xn--")))
+            .count();
+        assert!(kept >= unicode, "{kept} < {unicode}");
+        assert!(list.exact.contains("xn--55qx5d.cn"));
+    }
+
+    #[test]
+    fn the_list_parser_reads_exact_wildcard_and_exception_rules() {
+        let parsed = parse_public_suffixes(
+            "// comment\n\n// ===BEGIN ICANN DOMAINS===\ncom\nco.uk // trailing text\n\
+             *.ck\n!www.ck\n\t\n\u{516c}\u{53f8}.cn\n*.\u{516c}\u{53f8}.hk\n",
+        );
+        let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<HashSet<_>>();
+        assert_eq!(parsed.exact, set(&["com", "co.uk", "xn--55qx5d.cn"]));
+        assert_eq!(parsed.wildcard, set(&["ck", "xn--55qx5d.hk"]));
+        assert_eq!(parsed.exception, set(&["www.ck"]));
     }
 
     #[test]
