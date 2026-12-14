@@ -269,7 +269,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
         let mut proc = self
             .launcher
             .spawn(&spec)
-            .map_err(launch_err("run claude --version"))?;
+            .map_err(|err| self.unreachable_or(launch_err("run claude --version")(err)))?;
         drop(proc.take_stdin());
         // Both pipes are drained on their own threads while this one waits, so the timeout
         // applies even to a process that never writes or never closes its output.
@@ -299,15 +299,18 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 id: ID,
                 version: v.to_string(),
             }),
-            None => Err(AgentError::Version {
+            None if status.success() => Err(AgentError::Version {
                 agent: ID,
-                found: if status.success() {
-                    found.chars().take(80).collect()
-                } else {
-                    format!("unknown (claude --version ended with {status:?})")
-                },
+                found: found.chars().take(80).collect(),
                 supported: version::supported_range(),
             }),
+            // A binary the slot cannot reach fails here too: name the closed directory instead
+            // of an unknown version.
+            None => Err(self.unreachable_or(AgentError::Version {
+                agent: ID,
+                found: format!("unknown (claude --version ended with {status:?})"),
+                supported: version::supported_range(),
+            })),
         }
     }
 
@@ -366,7 +369,39 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 }
 
+/// The first directory above `path`, or `path` itself, that a user other than its owner and
+/// group (the slot's uid) cannot get through or run: a directory needs search (`o+x`), the file
+/// read and execute (`o+rx`). `None` when the slot can run it. Claude Code's default install
+/// sits in 0700 directories (RUN-34), which `claude --version` in the sandbox would otherwise
+/// only report as an unknown version.
+pub fn slot_unreadable(path: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |p: &Path| std::fs::metadata(p).map(|m| m.permissions().mode()).ok();
+    for dir in path.ancestors().skip(1) {
+        if mode(dir).is_none_or(|m| m & 0o001 == 0) {
+            return Some(dir.to_path_buf());
+        }
+    }
+    mode(path)
+        .is_none_or(|m| m & 0o005 != 0o005)
+        .then(|| path.to_path_buf())
+}
+
 impl ClaudeCodeAdapter {
+    /// The preflight error for a `claude --version` that could not run or failed: the closed
+    /// directory when the slot cannot reach the binary, else `otherwise`.
+    fn unreachable_or(&self, otherwise: AgentError) -> AgentError {
+        match slot_unreadable(&self.config.program) {
+            Some(closed) => AgentError::Unreachable {
+                agent: ID,
+                closed,
+                program: self.config.program.clone(),
+                cause: otherwise.to_string(),
+            },
+            None => otherwise,
+        }
+    }
+
     fn install_dir(&self) -> Option<PathBuf> {
         self.config.program.parent().map(Path::to_path_buf)
     }

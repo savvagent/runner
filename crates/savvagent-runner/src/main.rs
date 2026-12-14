@@ -63,6 +63,14 @@ enum Command {
         /// Sign in to Savvagent (when needed) by pasting the redirect URL, as `login --no-browser`.
         #[arg(long)]
         no_browser: bool,
+        /// Copy the supported claude, mode 0755, to <DIR>/<version>/claude (a directory every
+        /// user, so the slot's, can read) and set `claude` in the configuration to the copy. The
+        /// original install is not changed. Without DIR: /opt/savvagent-runner/claude. Found
+        /// afresh on every run, so rerun it after an upgrade. Refused when any directory from /
+        /// down is a symlink, owned by another user than yours or root, or group- or
+        /// world-writable without the sticky bit.
+        #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = init::DEFAULT_CLAUDE_DIR)]
+        claude_dir: Option<PathBuf>,
     },
     /// Sign the runner in to Savvagent (OAuth, in the browser): once per host.
     Login {
@@ -109,8 +117,13 @@ fn main() -> ExitCode {
     if let Command::Version { check } = command {
         return version(check);
     }
-    if let Command::Init { config, no_browser } = command {
-        return match init::run(config, cli.runs_dir, no_browser) {
+    if let Command::Init {
+        config,
+        no_browser,
+        claude_dir,
+    } = command
+    {
+        return match init::run(config, cli.runs_dir, no_browser, claude_dir) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!(
@@ -230,5 +243,24 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    /// `init --claude-dir` alone takes the documented default; with a value, the operator's.
+    #[test]
+    fn init_claude_dir_defaults_to_the_documented_directory() {
+        use clap::Parser as _;
+        let dir = |args: &[&str]| match Cli::try_parse_from(args).expect("parses").command {
+            Some(super::Command::Init { claude_dir, .. }) => claude_dir,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(dir(&["savvagent-runner", "init"]), None);
+        assert_eq!(
+            dir(&["savvagent-runner", "init", "--claude-dir"]),
+            Some(std::path::PathBuf::from("/opt/savvagent-runner/claude"))
+        );
+        assert_eq!(
+            dir(&["savvagent-runner", "init", "--claude-dir", "/srv/claude"]),
+            Some(std::path::PathBuf::from("/srv/claude"))
+        );
     }
 }

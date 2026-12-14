@@ -87,22 +87,9 @@ pub fn find_claude(
     })
 }
 
-/// The first directory above `path`, or `path` itself, that a user other than its owner and
-/// group (the slot's uid) cannot get through or run: a directory needs search (`o+x`), the file
-/// read and execute (`o+rx`). `None` when the slot can run it. The note on RUN-34: Claude Code's
-/// default install sits in 0700 directories, which `run`'s preflight then reports only as an
-/// unknown version.
-pub fn slot_unreadable(path: &Path) -> Option<PathBuf> {
-    let mode = |p: &Path| std::fs::metadata(p).map(|m| m.permissions().mode()).ok();
-    for dir in path.ancestors().skip(1) {
-        if mode(dir).is_none_or(|m| m & 0o001 == 0) {
-            return Some(dir.to_path_buf());
-        }
-    }
-    mode(path)
-        .is_none_or(|m| m & 0o005 != 0o005)
-        .then(|| path.to_path_buf())
-}
+/// The first directory on the way to `path` the slot's uid cannot get through (RUN-34): the
+/// same check `run`'s preflight names a closed directory with.
+pub use savvagent_runner_agent::claude::slot_unreadable;
 
 /// Whether `path` can be written into a git `credential.helper` shell snippet as it is: letters,
 /// digits, `/`, `.`, `_`, `+` and `-` only (no space, quote or shell metacharacter).

@@ -16,6 +16,7 @@
 //! A repository already configured is left as it is (configuration and clone): init says so and
 //! only runs the checks, so it is safe to run again.
 
+mod claude_copy;
 mod config_file;
 mod discover;
 mod host;
@@ -38,6 +39,7 @@ use crate::commands::printable;
 use crate::host_config::{DEFAULT_ENDPOINT, HostConfig, default_path_from_env};
 use crate::run::{RunError, client_for, ctx, refresh_token, start_session};
 
+pub use claude_copy::DEFAULT_DIR as DEFAULT_CLAUDE_DIR;
 pub use config_file::{NewHost, NewRepo};
 
 /// Something `run` will need that this host lacks, and what to do about it.
@@ -256,11 +258,11 @@ fn check_claude(claude: &Path) -> Vec<Problem> {
                 claude.display()
             ),
             fix: format!(
-                "copy claude to a directory every user can read, for example \
-                 `sudo install -D -m 0755 {} /opt/claude/{}/claude`, and set `claude` in the \
-                 configuration to the copy",
-                claude.display(),
-                savvagent_runner_agent::claude::version::MIN_SUPPORTED
+                "let init copy it to a directory every user can read and point `claude` at the \
+                 copy: `savvagent-runner init --claude-dir` (default {}; make it once with \
+                 `sudo install -d -o \"$USER\" -m 0755 {}`), or pass `--claude-dir <dir>`",
+                claude_copy::DEFAULT_DIR,
+                claude_copy::DEFAULT_DIR
             ),
         });
     }
@@ -519,6 +521,7 @@ pub fn run(
     config: Option<PathBuf>,
     runs_dir: Option<PathBuf>,
     no_browser: bool,
+    claude_dir: Option<PathBuf>,
 ) -> Result<(), RunError> {
     let cwd = std::env::current_dir().map_err(ctx("current directory"))?;
     let checkout = Checkout::find(&cwd).map_err(RunError::new)?;
@@ -706,10 +709,101 @@ pub fn run(
         Err(problem) => problems.push(problem),
     }
     problems.extend(host::check(&host::RealHost));
+    let claude = match claude_dir {
+        Some(dir) => {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|h| h.is_absolute());
+            let path_var = std::env::var_os("PATH");
+            match use_copy(
+                &path,
+                claude.as_deref(),
+                &dir,
+                path_var.as_deref(),
+                home.as_deref(),
+                &discover::claude_version,
+            ) {
+                Ok(copy) => Some(copy),
+                Err(problem) => {
+                    problems.push(problem);
+                    claude
+                }
+            }
+        }
+        None => claude,
+    };
     if let Some(claude) = claude {
         problems.extend(check_claude(&claude));
     }
     finish(&problems)
+}
+
+/// The `claude` `init --claude-dir` copies: found afresh (the one on `PATH`, else the supported
+/// version under `home`), so a rerun after an upgrade copies the new install and not the
+/// previous copy the configuration points at. Anything under `dir` is a copy, never a source.
+/// Only when nothing is found is the configured `claude` used, if it is not such a copy.
+fn copy_source(
+    configured: Option<&Path>,
+    dir: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+    version_of: &dyn Fn(&Path) -> Option<savvagent_runner_agent::claude::version::Version>,
+) -> Result<PathBuf, Problem> {
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let is_copy = |p: &Path| p.starts_with(dir.as_path());
+    let found = discover::find_claude(path_var, home, |p| {
+        if is_copy(p) { None } else { version_of(p) }
+    });
+    let Err(missing) = found else {
+        return found;
+    };
+    let supported = |v: Option<savvagent_runner_agent::claude::version::Version>| {
+        v.is_some_and(savvagent_runner_agent::claude::version::is_supported)
+    };
+    match configured {
+        Some(c) if !is_copy(c) && supported(version_of(c)) => Ok(c.to_path_buf()),
+        _ => Err(Problem {
+            what: format!(
+                "--claude-dir: claude was not copied to {}: {}",
+                dir.display(),
+                missing.what
+            ),
+            fix: missing.fix,
+        }),
+    }
+}
+
+/// `init --claude-dir`: copies the supported `claude` (see [`copy_source`]) to `dir` and points
+/// `claude` in the configuration at `config` to the copy. The original install is only read.
+fn use_copy(
+    config: &Path,
+    configured: Option<&Path>,
+    dir: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+    version_of: &dyn Fn(&Path) -> Option<savvagent_runner_agent::claude::version::Version>,
+) -> Result<PathBuf, Problem> {
+    let claude = copy_source(configured, dir, path_var, home, version_of)?;
+    let copy = claude_copy::copy(&claude, dir, version_of)?;
+    let fix = |what: String| Problem {
+        what,
+        fix: format!(
+            "set `claude = \"{}\"` in {} by hand",
+            copy.display(),
+            config.display()
+        ),
+    };
+    let text = std::fs::read_to_string(config)
+        .map_err(|err| fix(format!("cannot read {}: {err}", config.display())))?;
+    let text = config_file::set_claude(&text, &copy).map_err(fix)?;
+    config_file::write(config, &text).map_err(fix)?;
+    say(&format!(
+        "claude: copied {} to {} (0755) and set `claude` in {} to it; the original is unchanged",
+        claude.display(),
+        copy.display(),
+        config.display()
+    ));
+    Ok(copy)
 }
 
 #[cfg(test)]
@@ -914,6 +1008,155 @@ mod tests {
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink(&dir, &link).expect("symlink");
         assert!(private_dir(&link).is_err(), "a symlink is refused");
+    }
+
+    /// A fake claude whose "version" is the supported one whenever the file has content.
+    fn fake_version(path: &Path) -> Option<savvagent_runner_agent::claude::version::Version> {
+        let bytes = std::fs::read(path).ok()?;
+        (!bytes.is_empty()).then_some(savvagent_runner_agent::claude::version::MIN_SUPPORTED)
+    }
+
+    /// The slot's uid must be able to get through the temp directory for a copy to be accepted.
+    fn open_to_all(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    fn install(path: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, text).expect("write");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    fn config_with_claude(path: &Path, claude: &Path) {
+        let host = NewHost {
+            endpoint: DEFAULT_ENDPOINT.to_owned(),
+            claude: claude.to_path_buf(),
+            gh: PathBuf::from("/usr/bin/gh"),
+            helper: PathBuf::from("/usr/local/libexec/savvagent-sandbox-helper"),
+            commit_name: "R".to_owned(),
+            commit_email: "r@example.com".to_owned(),
+        };
+        let repo = NewRepo {
+            slug: "runner".to_owned(),
+            github: "savvagent/runner".to_owned(),
+            clone: PathBuf::from("/home/u/clone"),
+            trunk: "main".to_owned(),
+            rust_home: None,
+        };
+        let text = config_file::render_new(&host, &repo).expect("renders");
+        config_file::write(path, &text).expect("written");
+    }
+
+    fn configured_claude(config: &Path) -> PathBuf {
+        HostConfig::load(config).expect("loads").claude
+    }
+
+    /// RUN-38: a rerun after an upgrade copies the newly installed claude, not the previous copy
+    /// the configuration points at, and points the configuration at the (replaced) copy.
+    #[test]
+    fn a_rerun_copies_the_newly_installed_claude() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(tmp.path()).expect("canonical");
+        open_to_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).expect("bin");
+        let installed = bin.join("claude");
+        install(&installed, "version A");
+        let config = root.join("cfg/config.toml");
+        config_with_claude(&config, &installed);
+        let dir = root.join("opt/claude");
+        let version = savvagent_runner_agent::claude::version::MIN_SUPPORTED.to_string();
+        let copy = dir.join(&version).join("claude");
+
+        let configured = configured_claude(&config);
+        let made = use_copy(
+            &config,
+            Some(&configured),
+            &dir,
+            Some(bin.as_os_str()),
+            None,
+            &fake_version,
+        )
+        .expect("first run");
+        assert_eq!(made, copy);
+        assert_eq!(std::fs::read_to_string(&copy).expect("copy"), "version A");
+        assert_eq!(configured_claude(&config), copy);
+
+        // The upgrade replaces the install; the configuration now names the copy.
+        install(&installed, "version B");
+        let configured = configured_claude(&config);
+        assert_eq!(configured, copy);
+        let made = use_copy(
+            &config,
+            Some(&configured),
+            &dir,
+            Some(bin.as_os_str()),
+            None,
+            &fake_version,
+        )
+        .expect("rerun");
+        assert_eq!(made, copy);
+        assert_eq!(std::fs::read_to_string(&copy).expect("copy"), "version B");
+        assert_eq!(configured_claude(&config), copy);
+        assert_eq!(
+            std::fs::read_to_string(&installed).expect("original"),
+            "version B"
+        );
+    }
+
+    /// RUN-38: `--claude-dir` with no supported claude to copy is a problem saying so, and a
+    /// configured claude that is itself a copy under the directory is not a source.
+    #[test]
+    fn no_supported_claude_means_the_copy_is_reported_as_skipped() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(tmp.path()).expect("canonical");
+        let dir = root.join("opt/claude");
+        let config = root.join("config.toml");
+        let nowhere = root.join("empty-bin");
+        std::fs::create_dir(&nowhere).expect("dir");
+        let err = use_copy(
+            &config,
+            None,
+            &dir,
+            Some(nowhere.as_os_str()),
+            None,
+            &fake_version,
+        )
+        .expect_err("nothing to copy");
+        assert!(
+            err.what.contains("--claude-dir: claude was not copied"),
+            "{}",
+            err.what
+        );
+        assert!(err.what.contains("not on PATH"), "{}", err.what);
+        assert!(!dir.exists());
+
+        let previous = dir.join("2.1.341/claude");
+        std::fs::create_dir_all(previous.parent().expect("parent")).expect("dirs");
+        install(&previous, "old copy");
+        let err = use_copy(
+            &config,
+            Some(&previous),
+            &dir,
+            Some(nowhere.as_os_str()),
+            None,
+            &fake_version,
+        )
+        .expect_err("a copy is not a source");
+        assert!(err.what.contains("was not copied"), "{}", err.what);
+
+        // A configured claude outside the directory is still used when nothing else is found.
+        let own = root.join("own-claude");
+        install(&own, "mine");
+        let source = copy_source(
+            Some(&own),
+            &dir,
+            Some(nowhere.as_os_str()),
+            None,
+            &fake_version,
+        );
+        assert_eq!(source.expect("configured"), own);
     }
 
     #[test]

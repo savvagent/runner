@@ -7,6 +7,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -15,7 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use savvagent_run_store::RunStore;
-use savvagent_runner_agent::claude::{ClaudeCodeAdapter, ClaudeConfig, MODEL_PORT, stream};
+use savvagent_runner_agent::claude::{
+    ClaudeCodeAdapter, ClaudeConfig, MODEL_PORT, slot_unreadable, stream,
+};
 use savvagent_runner_agent::launch::{LaunchSpec, LaunchedProcess, Launcher};
 use savvagent_runner_agent::{
     AgentAdapter, AgentError, AgentEvent, AgentRun, ApiKey, ExecStatus, ModelCredential,
@@ -161,6 +164,8 @@ enum Script {
     Hang,
     /// Sleep, and fail every `wait_timeout`.
     FailWait,
+    /// Refuse the launch.
+    FailSpawn,
 }
 
 #[derive(Default)]
@@ -285,6 +290,9 @@ impl Launcher for FakeLauncher {
             .expect("lock")
             .pop_front()
             .expect("a script for every spawn");
+        if matches!(script, Script::FailSpawn) {
+            return Err(savvagent_sandbox::Error::Invalid("cannot execute".into()));
+        }
         let mut cmd = Command::new("/bin/sh");
         let fail_wait = matches!(script, Script::FailWait);
         match script {
@@ -296,6 +304,7 @@ impl Launcher for FakeLauncher {
             Script::Shell(script) => cmd.args(["-c", &script]).env_clear().envs(spec.env.clone()),
             // `exec` so a kill reaches the sleeping process and closes stdout.
             Script::Hang | Script::FailWait => cmd.args(["-c", "exec sleep 30"]),
+            Script::FailSpawn => unreachable!("refused above"),
         };
         let child = cmd
             .stdin(Stdio::null())
@@ -341,6 +350,16 @@ fn setup() -> Setup {
 }
 
 impl Setup {
+    /// Opens the temp directory and the fake install to other users (the slot's uid), as a
+    /// slot-readable install would be.
+    fn open_to_others(&self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let versions = self.program.parent().expect("versions");
+        for path in [&self.root(), versions, &self.program] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+    }
+
     fn root(&self) -> PathBuf {
         std::fs::canonicalize(self.tmp.path()).expect("canonical")
     }
@@ -834,6 +853,9 @@ fn preflight_accepts_the_pinned_range() {
 #[test]
 fn preflight_refuses_other_versions_and_failures() {
     let s = setup();
+    s.open_to_others();
+    // Whether the slot could reach the fake binary: the temp directory's own parents decide.
+    let reachable = slot_unreadable(&s.program).is_none();
     for (line, code) in [
         ("2.1.340 (Claude Code)", 0),
         ("2.1.342 (Claude Code)", 0),
@@ -843,7 +865,57 @@ fn preflight_refuses_other_versions_and_failures() {
         ("2.1.341 (Claude Code)", 1),
     ] {
         let err = preflight_with(&s, line, code).expect_err(line);
-        assert!(matches!(err, AgentError::Version { .. }), "{line}: {err}");
+        if code == 0 || reachable {
+            assert!(matches!(err, AgentError::Version { .. }), "{line}: {err}");
+        } else {
+            assert!(
+                matches!(err, AgentError::Unreachable { .. }),
+                "{line}: {err}"
+            );
+        }
+    }
+}
+
+/// RUN-34 follow-up AC-2: a `claude` in a private install directory fails preflight naming the
+/// first directory the slot user cannot get through, not as an unknown version.
+#[test]
+fn preflight_names_the_private_directory_the_slot_cannot_read() {
+    let s = setup();
+    s.open_to_others();
+    let versions = s.program.parent().expect("versions").to_path_buf();
+    std::fs::set_permissions(&versions, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    // In the sandbox, the slot's `claude --version` cannot be executed: it exits non-zero.
+    let err = preflight_with(&s, "", 126).expect_err("unreachable");
+    let AgentError::Unreachable {
+        closed, program, ..
+    } = &err
+    else {
+        panic!("not Unreachable: {err}");
+    };
+    assert_eq!(program, &s.program);
+    // Whatever is closed above the temp directory comes first; `versions` is closed in any case.
+    assert!(versions.starts_with(closed), "{}", closed.display());
+    if slot_unreadable(&s.root().join("wt")).is_none() {
+        assert_eq!(closed, &versions);
+    }
+    let text = err.to_string();
+    assert!(
+        text.contains(&format!("the slot user cannot read {}", closed.display())),
+        "{text}"
+    );
+    // The failure the preflight started from is kept.
+    assert!(text.contains("the preflight failed with:"), "{text}");
+
+    // A launch the sandbox refuses outright is reported the same way.
+    let launcher = FakeLauncher::new(&s.root(), [Script::FailSpawn]);
+    let err = s.adapter(launcher).preflight().expect_err("unreachable");
+    assert!(matches!(err, AgentError::Unreachable { .. }), "{err}");
+
+    // Once open, the same failure is a version problem again.
+    std::fs::set_permissions(&versions, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    if slot_unreadable(&s.program).is_none() {
+        let err = preflight_with(&s, "", 126).expect_err("failed");
+        assert!(matches!(err, AgentError::Version { .. }), "{err}");
     }
 }
 
