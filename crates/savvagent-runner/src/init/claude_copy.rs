@@ -76,10 +76,15 @@ fn open_dirs(dir: &Path) -> Result<(), Problem> {
 /// Refuses `path` when it, or any directory above it, is a symlink, is not owned by this user or
 /// root, or is writable by its group or others (unless it has the sticky bit, like `/tmp`): the
 /// runner executes what is in it, and whoever can rename or replace an entry on the way can
-/// substitute the binary. Only the part of `path` that exists is checked.
-fn trusted_path(path: &Path) -> Result<(), Problem> {
+/// substitute the binary. Only the part of `path` that exists is checked, from `from` (`/` in
+/// production; a test's own temporary directory, so the test does not depend on who owns the
+/// directories above it, which in a user namespace is the overflow uid) down.
+fn trusted_path(from: &Path, path: &Path) -> Result<(), Problem> {
     let uid = rustix::process::getuid().as_raw();
-    let mut chain: Vec<&Path> = path.ancestors().collect();
+    let mut chain: Vec<&Path> = path
+        .ancestors()
+        .take_while(|p| p.starts_with(from))
+        .collect();
     chain.reverse();
     for dir in chain {
         let meta = match std::fs::symlink_metadata(dir) {
@@ -129,8 +134,10 @@ const STICKY: u32 = 0o1000;
 /// `<dir>/<version>/claude` (mode 0755; the directories made for it 0755) and returns the copy.
 /// The copy is written beside its final name and renamed into place, so a running slot never
 /// sees half a binary. It is an error when the slot's uid still cannot reach the copy, naming
-/// the closed directory.
+/// the closed directory. Every directory from `from` down to the copy must be trusted
+/// (`trusted_path`): init passes `/`.
 pub fn copy(
+    from: &Path,
     source: &Path,
     dir: &Path,
     version_of: impl Fn(&Path) -> Option<Version>,
@@ -157,9 +164,9 @@ pub fn copy(
     };
     let target_dir = dir.join(found.to_string());
     // Judge what exists before making anything under it, then everything once it is made.
-    trusted_path(dir)?;
+    trusted_path(from, dir)?;
     open_dirs(&target_dir)?;
-    trusted_path(&target_dir)?;
+    trusted_path(from, &target_dir)?;
     open_up(&target_dir).map_err(|err| {
         problem(
             format!("{}: {err}", target_dir.display()),
@@ -241,6 +248,17 @@ mod tests {
         fs::metadata(path).expect("metadata").permissions().mode() & 0o777
     }
 
+    /// `copy`, trusting the test's own temporary directory `root` as `/`: above it, ownership
+    /// depends on where the test runs (in the runner's sandbox `/` is the overflow uid's).
+    fn copy_in(
+        root: &Path,
+        source: &Path,
+        dir: &Path,
+        version_of: impl Fn(&Path) -> Option<Version>,
+    ) -> Result<PathBuf, Problem> {
+        super::copy(root, source, dir, version_of)
+    }
+
     fn supported(_: &Path) -> Option<Version> {
         Some(MIN_SUPPORTED)
     }
@@ -262,7 +280,7 @@ mod tests {
         assert!(slot_unreadable(&source).is_some());
 
         let dir = root.join("opt/savvagent-runner/claude");
-        let copy = copy(&source, &dir, supported);
+        let copy = copy_in(&root, &source, &dir, supported);
         // The temp directory's own parents may be closed to others: then the copy is made but
         // refused, naming them; otherwise it is returned.
         let target = dir.join(MIN_SUPPORTED.to_string()).join("claude");
@@ -309,7 +327,7 @@ mod tests {
 
         // Running it again replaces the copy in place.
         fs::write(&source, b"#!/bin/sh\necho newer build\n").expect("write");
-        let again = super::copy(&source, &dir, supported);
+        let again = copy_in(&root, &source, &dir, supported);
         assert_eq!(again.expect("copied again"), target);
         assert_eq!(
             fs::read(&target).expect("copy"),
@@ -323,15 +341,18 @@ mod tests {
         let root = fs::canonicalize(tmp.path()).expect("canonical");
         let source = root.join("claude");
         fs::write(&source, b"x").expect("write");
-        let err = copy(&source, &root.join("out"), |_| Some(Version(9, 9, 9))).expect_err("9.9.9");
+        let err = copy_in(&root, &source, &root.join("out"), |_| {
+            Some(Version(9, 9, 9))
+        })
+        .expect_err("9.9.9");
         assert!(err.what.contains("not a supported claude"), "{}", err.what);
-        let err = copy(&source, &root.join("out"), |_| None).expect_err("none");
+        let err = copy_in(&root, &source, &root.join("out"), |_| None).expect_err("none");
         assert!(err.what.contains("not a supported claude"), "{}", err.what);
         assert!(
             !root.join("out").exists(),
             "nothing is made for a refused copy"
         );
-        let err = copy(&source, Path::new("rel"), supported).expect_err("relative");
+        let err = copy_in(&root, &source, Path::new("rel"), supported).expect_err("relative");
         assert!(err.what.contains("not an absolute path"), "{}", err.what);
     }
 
@@ -344,7 +365,7 @@ mod tests {
         let dir = root.join("shared");
         fs::create_dir(&dir).expect("dir");
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).expect("chmod");
-        let err = copy(&source, &dir, supported).expect_err("shared");
+        let err = copy_in(&root, &source, &dir, supported).expect_err("shared");
         assert!(
             err.what.contains("writable by its group or others"),
             "{}",
@@ -373,7 +394,7 @@ mod tests {
             fs::create_dir(&above).expect("dir");
             fs::set_permissions(&above, fs::Permissions::from_mode(mode)).expect("chmod");
             let dir = above.join("deep/claude");
-            let got = copy(&source, &dir, supported);
+            let got = copy_in(&root, &source, &dir, supported);
             if ok {
                 // Group/other bits may close the way for the slot, which is reported later.
                 assert!(got.is_ok() || slot_unreadable(&dir).is_some(), "{mode:o}");
@@ -394,13 +415,33 @@ mod tests {
         fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).expect("chmod");
         let link = root.join("link");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
-        let err = copy(&source, &link.join("claude"), supported).expect_err("symlinked ancestor");
+        let err = copy_in(&root, &source, &link.join("claude"), supported)
+            .expect_err("symlinked ancestor");
         assert!(err.what.contains("a symlink"), "{}", err.what);
         assert!(
             err.what.contains(&link.display().to_string()),
             "{}",
             err.what
         );
+        assert!(!real.join("claude").exists());
+    }
+
+    /// Checked from `/`, as init does, a symlinked directory is refused wherever the test runs
+    /// (on a host for the symlink; in a user namespace, where `/` is the overflow uid's, already
+    /// at `/`), and nothing is made through it.
+    #[test]
+    fn checked_from_the_root_a_symlinked_directory_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = fs::canonicalize(tmp.path()).expect("canonical");
+        let source = root.join("claude");
+        fs::write(&source, b"x").expect("write");
+        let real = root.join("real");
+        fs::create_dir(&real).expect("dir");
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let err = copy(Path::new("/"), &source, &link.join("claude"), supported)
+            .expect_err("refused from /");
+        assert!(err.what.contains("(on the way to"), "{}", err.what);
         assert!(!real.join("claude").exists());
     }
 
@@ -423,7 +464,7 @@ mod tests {
                 MIN_SUPPORTED
             })
         };
-        let err = copy(&source, &dir, racy).expect_err("mismatch");
+        let err = copy_in(&root, &source, &dir, racy).expect_err("mismatch");
         assert!(
             err.what.contains("changed while it was copied"),
             "{}",

@@ -722,6 +722,7 @@ pub fn run(
                 path_var.as_deref(),
                 home.as_deref(),
                 &discover::claude_version,
+                std::path::Path::new("/"),
             ) {
                 Ok(copy) => Some(copy),
                 Err(problem) => {
@@ -782,9 +783,11 @@ fn use_copy(
     path_var: Option<&std::ffi::OsStr>,
     home: Option<&Path>,
     version_of: &dyn Fn(&Path) -> Option<savvagent_runner_agent::claude::version::Version>,
+    // Every directory from here down to the copy is checked: `/`, or a test's temporary root.
+    trust_from: &Path,
 ) -> Result<PathBuf, Problem> {
     let claude = copy_source(configured, dir, path_var, home, version_of)?;
-    let copy = claude_copy::copy(&claude, dir, version_of)?;
+    let copy = claude_copy::copy(trust_from, &claude, dir, version_of)?;
     let fix = |what: String| Problem {
         what,
         fix: format!(
@@ -1077,6 +1080,7 @@ mod tests {
             Some(bin.as_os_str()),
             None,
             &fake_version,
+            &root,
         )
         .expect("first run");
         assert_eq!(made, copy);
@@ -1094,6 +1098,7 @@ mod tests {
             Some(bin.as_os_str()),
             None,
             &fake_version,
+            &root,
         )
         .expect("rerun");
         assert_eq!(made, copy);
@@ -1122,6 +1127,7 @@ mod tests {
             Some(nowhere.as_os_str()),
             None,
             &fake_version,
+            &root,
         )
         .expect_err("nothing to copy");
         assert!(
@@ -1142,6 +1148,7 @@ mod tests {
             Some(nowhere.as_os_str()),
             None,
             &fake_version,
+            &root,
         )
         .expect_err("a copy is not a source");
         assert!(err.what.contains("was not copied"), "{}", err.what);
