@@ -62,6 +62,10 @@ pub fn pr_title(run: &Run, key: &str, issue_title: &str) -> String {
 pub fn describe_proof(run: &Run, proof: &Proof) -> String {
     match proof {
         Proof::Test(id) => format!("test {} passed in the quick gate", cell(run, id)),
+        Proof::Tests(ids) => {
+            let ids: Vec<String> = ids.iter().map(|id| cell(run, id)).collect();
+            format!("tests {} all passed in the quick gate", ids.join(", "))
+        }
         Proof::Command(name) => format!(
             "the runner ran the `[evidence.commands]` entry {} and it succeeded",
             cell(run, name)

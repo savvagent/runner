@@ -42,6 +42,11 @@ impl Git {
         }
     }
 
+    /// The clone's path, as given.
+    pub(crate) fn repo(&self) -> &Path {
+        &self.repo
+    }
+
     /// A git command on the clone with a clean environment and configuration.
     ///
     /// The environment is cleared and rebuilt from an allowlist, so no `GIT_*` variable of the
@@ -402,6 +407,38 @@ impl Git {
     /// Forgets worktrees whose directories are gone, so their branches can be deleted.
     pub(crate) fn worktree_prune(&self) -> Result<(), PrepareError> {
         self.run("worktree prune", ["worktree", "prune"]).map(drop)
+    }
+
+    /// Every linked worktree the clone records (`git worktree list --porcelain -z`), with the
+    /// local branch checked out in it, if any. The main worktree (or a bare clone) is left out.
+    pub(crate) fn worktree_list(&self) -> Result<Vec<(PathBuf, Option<String>)>, PrepareError> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let out = self.run("worktree list", ["worktree", "list", "--porcelain", "-z"])?;
+        let mut found = Vec::new();
+        // Records are attribute lines, each ended by NUL, with an empty one between records.
+        for record in out
+            .split(|b| *b == 0)
+            .collect::<Vec<_>>()
+            .split(|l| l.is_empty())
+        {
+            let mut path = None;
+            let mut branch = None;
+            for line in record {
+                if let Some(p) = line.strip_prefix(b"worktree ") {
+                    path = Some(PathBuf::from(OsStr::from_bytes(p)));
+                } else if let Some(b) = line.strip_prefix(b"branch refs/heads/") {
+                    branch = String::from_utf8(b.to_vec()).ok();
+                }
+            }
+            if let Some(path) = path {
+                found.push((path, branch));
+            }
+        }
+        // The first record is always the main worktree (or the bare repository itself).
+        if !found.is_empty() {
+            found.remove(0);
+        }
+        Ok(found)
     }
 }
 

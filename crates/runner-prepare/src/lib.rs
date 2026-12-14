@@ -19,6 +19,7 @@ mod error;
 mod gate;
 mod git;
 mod junit;
+mod lock;
 mod prepare;
 mod scan;
 
@@ -33,7 +34,9 @@ pub use junit::{
     JunitError, MAX_JUNIT_BYTES, MAX_TEST_CASES, MAX_TEST_ID_BYTES, Outcome, TestResults,
     parse_junit, read_junit,
 };
-pub use prepare::{PrepareRequest, Prepared, discard, prepare, run_bootstrap};
+pub use prepare::{
+    PrepareRequest, Prepared, StaleWorktree, discard, prepare, run_bootstrap, stale_worktrees,
+};
 pub use scan::{
     MAX_SCAN_OBJECT_BYTES, MAX_SCAN_OBJECTS, MAX_SCAN_TOTAL_BYTES, ObjectKind, SCAN_DEADLINE,
     SecretFinding, scan_push,

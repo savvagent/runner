@@ -12,9 +12,9 @@ use crate::DeliverError;
 use crate::record::DeliveryRecord;
 
 /// Sends what [`deliver`](crate::deliver) left in `delivery.json` for `job` (in review):
-/// `record_evidence` for each check, `file_issue` for each follow-up (filed held, and each new
-/// one gets a decision escalation, so a person triages it before anyone works on it), then a
-/// note that the PR is in review.
+/// `record_evidence` for each check, `file_issue` for each follow-up (filed held, or without a
+/// hold where Tower takes none, and each new one gets a decision escalation, so a person triages
+/// it before anyone works on it), then a note that the PR is in review.
 pub async fn send_delivery(
     dispatcher: &Dispatcher,
     job: &str,
@@ -55,9 +55,26 @@ pub async fn send_delivery(
         let mut issue = record.follow_ups[record.follow_ups_filed].clone();
         issue.hold = Some(Hold::untriaged_follow_up());
         let issue = &issue;
-        // Tracker refusing the request itself (`invalid_argument`) would refuse every retry:
-        // note it and go on, so the review note and the PR watcher are never held up by it.
-        match api.file_issue(issue).await {
+        // A Tower without holds (before SVC-310) cannot parse the request at all: file it again
+        // without the hold. Its triage decision below still keeps it for a person.
+        let mut held = true;
+        let answer = match api.file_issue(issue).await {
+            Err(err) if err.is_unknown_argument("hold") => {
+                held = false;
+                tracing::warn!(
+                    job,
+                    "Tower's file_issue takes no hold; filing follow-up {number} without one"
+                );
+                let mut bare = issue.clone();
+                bare.hold = None;
+                api.file_issue(&bare).await
+            }
+            other => other,
+        };
+        // Tracker refusing the request itself (`invalid_argument`, or arguments it cannot parse)
+        // would refuse every retry: note it and go on, so the review note and the PR watcher are
+        // never held up by it.
+        match answer {
             Ok(answer) => {
                 let filed = &answer["filed"];
                 let ours = filed["result"].as_str() == Some("created") || resumed;
@@ -76,8 +93,14 @@ pub async fn send_delivery(
                                 &key,
                                 &format!(
                                     "the triage decision on the follow-up {new_key} (number \
-                                     {number} of {}), which stays filed with no decision on it",
-                                    record.follow_ups.len()
+                                     {number} of {}), which stays filed with no decision on \
+                                     it{}",
+                                    record.follow_ups.len(),
+                                    if held {
+                                        ""
+                                    } else {
+                                        " and no hold: its job can be claimed now"
+                                    }
                                 ),
                             )
                             .await?;
@@ -120,7 +143,8 @@ pub async fn send_delivery(
     Ok(())
 }
 
-/// Notes on `key` that Tracker refused `what` (`invalid_argument`) and the runner skipped it.
+/// Notes on `key` that Tracker refused `what` (`invalid_argument`, or arguments it could not
+/// parse) and the runner skipped it.
 /// Tracker's message is left out: it can echo the agent's text.
 async fn skipped(
     api: &savvagent_runner_mcp::tower::TowerApi,
@@ -130,7 +154,7 @@ async fn skipped(
     api.add_issue_note(
         key,
         &format!(
-            "runner: Tracker refused {what} (invalid_argument); the runner skipped it and went on"
+            "runner: Tracker refused {what} as an invalid request; the runner skipped it and went on"
         ),
     )
     .await?;

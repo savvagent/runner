@@ -206,6 +206,91 @@ async fn the_delivery_is_sent_once_with_follow_ups_held_for_triage() {
     assert_eq!(w.fake.calls_named("add_issue_note").len(), 1);
 }
 
+/// RUN-61: a Tower without holds (before SVC-310) cannot parse `file_issue` with a hold. Each
+/// follow-up is filed again without one, still gets its triage decision, and the delivery goes on
+/// to its note: the review is never stuck retrying it.
+#[tokio::test]
+async fn a_tower_without_holds_gets_each_follow_up_without_one() {
+    let w = in_review(
+        "",
+        vec![follow_up("Tidy widgets"), follow_up("Sort gadgets")],
+    )
+    .await;
+    w.fake.without_argument("file_issue", "hold");
+    send_delivery(&w.d, "job-9", &w.run, &w.config)
+        .await
+        .unwrap();
+
+    let filed = w.fake.calls_named("file_issue");
+    assert_eq!(filed.len(), 4, "each follow-up tried held, then without");
+    for (i, title) in ["Tidy widgets", "Sort gadgets"].into_iter().enumerate() {
+        let (held, bare) = (&filed[2 * i].args, &filed[2 * i + 1].args);
+        assert_eq!(held["title"], title);
+        assert_eq!(
+            held["hold"]["reason"],
+            savvagent_runner_mcp::tower::FOLLOW_UP_HOLD_REASON
+        );
+        assert_eq!(bare["title"], title);
+        assert!(bare.get("hold").is_none(), "{bare}");
+    }
+    let escalations = w.fake.calls_named("escalate_issue");
+    let keys: Vec<&str> = escalations
+        .iter()
+        .map(|e| e.args["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["RUN-901", "RUN-902"]);
+    assert!(escalations.iter().all(|e| e.args["kind"] == "decision"));
+
+    // Nothing skipped: the one note is the review note.
+    let notes = w.fake.calls_named("add_issue_note");
+    assert_eq!(notes.len(), 1);
+    assert!(
+        notes[0].args["text"].as_str().unwrap().contains(PR_URL),
+        "{}",
+        notes[0].args["text"]
+    );
+
+    // A restart sends nothing twice.
+    send_delivery(&w.d, "job-9", &w.run, &w.config)
+        .await
+        .unwrap();
+    assert_eq!(w.fake.calls_named("file_issue").len(), 4);
+    assert_eq!(w.fake.calls_named("escalate_issue").len(), 2);
+}
+
+/// RUN-61: a follow-up whose arguments the server cannot parse even without a hold (JSON-RPC
+/// invalid params, no Tower code) is a refusal: noted and skipped at once, never retried.
+#[tokio::test]
+async fn a_follow_up_the_server_cannot_parse_is_skipped_not_retried() {
+    let w = in_review("", vec![follow_up("Tidy widgets")]).await;
+    w.fake.without_argument("file_issue", "hold");
+    w.fake.without_argument("file_issue", "spec");
+    send_delivery(&w.d, "job-9", &w.run, &w.config)
+        .await
+        .unwrap();
+
+    assert_eq!(w.fake.calls_named("file_issue").len(), 2);
+    assert!(w.fake.calls_named("escalate_issue").is_empty());
+    let notes: Vec<String> = w
+        .fake
+        .calls_named("add_issue_note")
+        .iter()
+        .map(|c| c.args["text"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(
+        notes[0].contains("refused follow-up 1 of 1") && !notes[0].contains("Tidy widgets"),
+        "{}",
+        notes[0]
+    );
+    assert!(notes[1].contains(PR_URL), "{}", notes[1]);
+
+    send_delivery(&w.d, "job-9", &w.run, &w.config)
+        .await
+        .unwrap();
+    assert_eq!(w.fake.calls_named("file_issue").len(), 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_merge_is_recorded_and_the_job_awaits_its_deploy() {
     let w = in_review("", Vec::new()).await;
@@ -388,6 +473,53 @@ async fn a_follow_up_filed_before_a_crash_is_still_held_for_triage() {
     let record = DeliveryRecord::load(&w.run).unwrap().unwrap();
     assert!(!record.follow_up_in_flight);
     assert_eq!(record.follow_ups_filed, 1);
+}
+
+/// RUN-61: a follow-up filed without a hold before a crash, on a Tower without holds: the
+/// restart's held call is rejected again, the bare one is answered as a duplicate, and the
+/// follow-up still gets its triage decision.
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_filed_without_a_hold_before_a_crash_is_still_escalated() {
+    let w = in_review("", vec![follow_up("Tidy widgets")]).await;
+    let mut record = DeliveryRecord::load(&w.run).unwrap().unwrap();
+    record.evidence_sent = record.evidence.len();
+    record.follow_up_in_flight = true;
+    record.save(&w.run).unwrap();
+    w.fake.without_argument("file_issue", "hold");
+    w.fake.duplicate_title("Tidy widgets");
+    send_delivery(&w.d, "job-9", &w.run, &w.config)
+        .await
+        .unwrap();
+    let filed = w.fake.calls_named("file_issue");
+    assert_eq!(filed.len(), 2);
+    assert!(filed[1].args.get("hold").is_none(), "{}", filed[1].args);
+    let escalations = w.fake.calls_named("escalate_issue");
+    assert_eq!(escalations.len(), 1);
+    assert_eq!(escalations[0].args["key"], "RUN-900");
+    let record = DeliveryRecord::load(&w.run).unwrap().unwrap();
+    assert!(!record.follow_up_in_flight);
+    assert_eq!(record.follow_ups_filed, 1);
+}
+
+/// RUN-61: when the triage decision on a follow-up filed without a hold is refused, the note says
+/// its job can be claimed now.
+#[tokio::test]
+async fn a_skipped_decision_on_an_unheld_follow_up_says_its_job_is_claimable() {
+    let w = in_review("", vec![follow_up("Tidy widgets")]).await;
+    w.fake.without_argument("file_issue", "hold");
+    w.fake.without_argument("escalate_issue", "reason");
+    send_delivery(&w.d, "job-9", &w.run, &w.config)
+        .await
+        .unwrap();
+    let notes = w.fake.calls_named("add_issue_note");
+    assert_eq!(notes.len(), 2);
+    let text = notes[0].args["text"].as_str().unwrap();
+    assert!(
+        text.contains("triage decision on the follow-up RUN-901")
+            && text.contains("its job can be claimed now")
+            && text.contains("invalid request"),
+        "{text}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -520,6 +520,13 @@ fn ac1_a_check_without_verifiable_evidence_is_sent_back_once_then_escalated_spec
     );
     assert!(!message.contains("- AC-1"), "{message}");
     assert!(message.contains("[evidence.commands]"));
+    // RUN-62: the send-back says what a test id looks like.
+    assert!(
+        message.contains("`<binary id>::<test path>`")
+            && message.contains("`my-crate::e2e::a_test`")
+            && message.contains("joined by `;` must all pass"),
+        "{message}"
+    );
     assert_eq!(
         note.as_str(),
         "runner: no verifiable evidence for AC-2; resumed the agent once"

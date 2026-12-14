@@ -514,3 +514,25 @@ fn an_open_pr_for_the_branch_is_adopted_not_duplicated() {
     assert!(log.opened.is_empty());
     assert_eq!(log.bodies.len(), 1);
 }
+
+/// RUN-62: several tests named for one check are each shown in their own code span.
+#[test]
+fn several_tests_for_one_check_are_each_named_in_the_pr_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RunStore::open(dir.path().join("runs"));
+    let run = verifying_run(&store, "job-9");
+    let text = savvagent_runner_deliver::body::describe_proof(
+        &run,
+        &Proof::Tests(vec![
+            "pkg::e2e::works".to_owned(),
+            "pkg::m::tests::ok".to_owned(),
+        ]),
+    );
+    assert_eq!(
+        text,
+        "tests `pkg::e2e::works`, `pkg::m::tests::ok` all passed in the quick gate"
+    );
+    let one =
+        savvagent_runner_deliver::body::describe_proof(&run, &Proof::Test("pkg::t".to_owned()));
+    assert_eq!(one, "test `pkg::t` passed in the quick gate");
+}
