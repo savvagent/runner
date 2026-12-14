@@ -717,6 +717,22 @@ impl Pipeline {
                     return self.tool_error("verify", &err);
                 }
                 self.progress(None);
+                // The agent could write the job's cache (it is in the slot's home), and nothing
+                // it leaves there shows in the diff: a cargo config with a `rustc-wrapper`, an
+                // edited crate source. So the gates start from an empty cache. The agent has
+                // exited by now, and every full gate comes after a verify with no agent between.
+                match workshop.job_cache(run) {
+                    Ok(fresh) if fresh == cache => {}
+                    Ok(fresh) => {
+                        let err = format!(
+                            "the job's cache moved from {} to {}",
+                            cache.display(),
+                            fresh.display()
+                        );
+                        return self.tool_error("verify", &err);
+                    }
+                    Err(err) => return self.tool_error("verify", &err),
+                }
                 let mut sandbox = workshop.gate_sandbox(&command);
                 let verdict = verifier.verify(&mut VerifyContext {
                     run,

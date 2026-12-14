@@ -248,6 +248,34 @@ pub struct FakeWorkshop {
     pub events: Mutex<Vec<String>>,
     /// The sandbox command each call was given: `prepare`, `gate` (verify) or `full` (deliver).
     pub commands: Mutex<Vec<(&'static str, SandboxCommand)>>,
+    /// Each gate run (`quick` or `full`) and the files in every job cache when it ran.
+    pub cache_seen: CacheSeen,
+}
+
+/// Each gate run (`quick` or `full`) and the files in every job cache when it ran.
+pub type CacheSeen = Arc<Mutex<Vec<(&'static str, Vec<PathBuf>)>>>;
+
+/// Every file under the `<job>.cache` directories of `home_root`.
+fn cache_files(home_root: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for entry in fs::read_dir(home_root).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "cache") {
+            walk(&path, &mut out);
+        }
+    }
+    out.sort();
+    out
 }
 
 impl FakeWorkshop {
@@ -267,6 +295,7 @@ impl FakeWorkshop {
             caches_released: Mutex::new(Vec::new()),
             events: Mutex::new(Vec::new()),
             commands: Mutex::new(Vec::new()),
+            cache_seen: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -391,6 +420,8 @@ impl Workshop for FakeWorkshop {
             ends: Arc::clone(&self.gate_ends),
             hanging: Arc::clone(&self.gates_hanging),
             stop: command.stop.clone(),
+            home_root: self.home_root.clone(),
+            cache_seen: Arc::clone(&self.cache_seen),
         })
     }
 
@@ -400,6 +431,10 @@ impl Workshop for FakeWorkshop {
             .unwrap()
             .push(format!("job_cache:{}", run.job()));
         let cache = self.home_root.join(format!("{}.cache", run.job()));
+        // Fresh, as the real one is: any leftover goes.
+        if cache.exists() {
+            fs::remove_dir_all(&cache)?;
+        }
         fs::create_dir_all(&cache)?;
         Ok(cache)
     }
@@ -461,6 +496,11 @@ impl GateSandbox for ScriptedSandbox<'_> {
     }
 
     fn quick_gate(&mut self, _root: &Path, _config: &RunnerConfig) -> Result<GateRun, VerifyError> {
+        self.shop
+            .cache_seen
+            .lock()
+            .unwrap()
+            .push(("quick", cache_files(&self.shop.home_root)));
         let outcome = self
             .shop
             .quick
@@ -512,10 +552,16 @@ struct ScriptedFullGate {
     ends: Arc<Mutex<Vec<GateEnd>>>,
     hanging: Arc<AtomicUsize>,
     stop: Option<Arc<AtomicBool>>,
+    home_root: PathBuf,
+    cache_seen: CacheSeen,
 }
 
 impl FullGate for ScriptedFullGate {
     fn run(&mut self, _root: &Path, _config: &RunnerConfig) -> Result<FullGateRun, DeliverError> {
+        self.cache_seen
+            .lock()
+            .unwrap()
+            .push(("full", cache_files(&self.home_root)));
         if self.hangs.swap(false, Ordering::SeqCst) {
             self.hanging.fetch_add(1, Ordering::SeqCst);
             let stopped = hang("full", self.stop.as_ref(), &self.ends);
@@ -542,6 +588,9 @@ impl FullGate for ScriptedFullGate {
 pub struct Script {
     /// Files written into the worktree (relative path, text).
     pub files: Vec<(String, String)>,
+    /// Written to `$CARGO_HOME/config.toml` (from the agent's variables): a cargo config planted
+    /// in the job's cache.
+    pub cargo_config: Option<String>,
     /// The raw `report.json`; none writes no report.
     pub report: Option<String>,
     /// Reported in a `Usage` event before the exit.
@@ -571,6 +620,7 @@ impl Script {
     pub fn delivers() -> Self {
         Self {
             files: vec![("src/feature.txt".to_owned(), format!("feature {MARKER}\n"))],
+            cargo_config: None,
             report: Some(report(&[("AC-1", EVIDENCE_TEST)])),
             cost_usd: None,
             hang: false,
@@ -587,6 +637,7 @@ impl Script {
     pub fn hangs() -> Self {
         Self {
             files: Vec::new(),
+            cargo_config: None,
             report: None,
             cost_usd: None,
             hang: true,
@@ -633,6 +684,12 @@ impl Script {
     /// The job's issue changes to `context` while this agent works.
     pub fn changing_ticket(mut self, context: Value) -> Self {
         self.change_ticket = Some(context);
+        self
+    }
+
+    /// Plants `config` as `$CARGO_HOME/config.toml`.
+    pub fn planting_cargo_config(mut self, config: &str) -> Self {
+        self.cargo_config = Some(config.to_owned());
         self
     }
 
@@ -790,6 +847,11 @@ impl AgentAdapter for FakeAdapter {
             scripts: Arc::clone(&self.scripts),
             job: job.clone(),
             worktree: req.worktree.clone(),
+            cargo_home: req
+                .extra_env
+                .iter()
+                .find(|(name, _)| name == "CARGO_HOME")
+                .map(|(_, value)| PathBuf::from(value)),
         };
         run.append_transcript(format!("the agent wrote: {MARKER}").as_bytes())
             .unwrap();
@@ -810,6 +872,7 @@ struct FakeAgent {
     scripts: Scripts,
     job: String,
     worktree: PathBuf,
+    cargo_home: Option<PathBuf>,
 }
 
 impl FakeAgent {
@@ -824,6 +887,7 @@ impl FakeAgent {
         let exited = Arc::clone(&self.exited);
         let rejected = Arc::clone(&self.credential_rejected);
         let worktree = self.worktree.clone();
+        let cargo_home = self.cargo_home.clone();
         let job = self.job.clone();
         std::thread::spawn(move || {
             let started = Instant::now();
@@ -855,6 +919,13 @@ impl FakeAgent {
                 let path = worktree.join(path);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(path, text).unwrap();
+            }
+            if let Some(config) = &script.cargo_config {
+                let home = cargo_home
+                    .as_ref()
+                    .expect("CARGO_HOME is set for the agent");
+                fs::create_dir_all(home).unwrap();
+                fs::write(home.join("config.toml"), config).unwrap();
             }
             if let Some(report) = &script.report {
                 fs::write(worktree.join("report.json"), report).unwrap();

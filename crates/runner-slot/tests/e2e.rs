@@ -137,6 +137,48 @@ async fn the_repos_egress_and_toolchain_reach_every_sandbox() {
     assert_eq!(host.workshop.homes_released.lock().unwrap().len(), 1);
 }
 
+/// A cargo config the agent plants in the job's cache (`$CARGO_HOME/config.toml`, here with a
+/// `rustc-wrapper` that would fake a green build) is gone before the quick gate runs, and so
+/// before the full gate: neither sees it, or anything else the agent left in the cache.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_cargo_config_the_agent_plants_in_the_job_cache_reaches_no_gate() {
+    let host = Host::new("");
+    *host.sandbox.lock().unwrap() = RepoSandbox {
+        env: vec![("CARGO_HOME".into(), EnvValue::InJobCache("cargo".into()))],
+        ..RepoSandbox::default()
+    };
+    host.add_job("job-1", "RUN-77");
+    let planted = "[build]\nrustc-wrapper = \"/bin/true\"\n";
+    host.adapter
+        .script("job-1", [Script::delivers().planting_cargo_config(planted)]);
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("awaiting-deploy")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+    assert_eq!(host.phase("job-1"), Phase::Done);
+
+    // The agent had the cache's `CARGO_HOME`, so its config landed in the gates' cache path.
+    let cargo_home = host.workshop.home_root().join("job-1.cache/cargo");
+    let sandboxes = host.adapter.sandboxes.lock().unwrap().clone();
+    assert_eq!(sandboxes.len(), 1);
+    assert_eq!(
+        sandboxes[0].2,
+        [("CARGO_HOME".to_owned(), cargo_home.clone().into_os_string())]
+    );
+    let seen = host.workshop.cache_seen.lock().unwrap().clone();
+    let gates: Vec<&str> = seen.iter().map(|(gate, _)| *gate).collect();
+    assert_eq!(gates, ["quick", "full"]);
+    for (gate, files) in &seen {
+        assert!(
+            !files.contains(&cargo_home.join("config.toml")),
+            "{gate} saw the planted config: {files:?}"
+        );
+        assert!(files.is_empty(), "{gate} saw the agent's cache: {files:?}");
+    }
+}
+
 /// RUN-28: with no sandbox settings (the default), no command gets egress or an exposure.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_repo_without_sandbox_settings_gets_no_egress() {
@@ -854,7 +896,9 @@ async fn every_slot_home_is_swept_once_before_any_job_starts() {
             "sweep",
             "job_cache:job-1",
             "prepare",
-            "agent_home:job-1"
+            "agent_home:job-1",
+            // Fresh again for the gates: nothing the agent left in it reaches them.
+            "job_cache:job-1"
         ]
     );
     host.assert_resolved_once("job-1", "RUN-63");
