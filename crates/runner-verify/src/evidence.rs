@@ -14,6 +14,8 @@ use crate::tree::Diff;
 pub enum Proof {
     /// The test passed in this verify's gate run.
     Test(String),
+    /// Every one of these tests (two or more, named together) passed in this verify's gate run.
+    Tests(Vec<String>),
     /// The runner ran the named `[evidence.commands]` entry and it exited 0.
     Command(String),
     /// The file changed and the symbol is on a line the change adds to it.
@@ -109,8 +111,17 @@ fn prove(evidence: &Evidence, known: &Established<'_>) -> Result<Proof, Unverifi
     match evidence {
         Evidence::Test(named) => {
             let tests = known.tests.ok_or(Unverified::NoTestResults)?;
+            // The whole text first: a gate's JUnit id may itself contain the separator.
+            let whole = named.trim();
+            if let Some((id, outcome)) = find_test(tests, whole) {
+                return match outcome {
+                    Outcome::Passed => Ok(Proof::Test(id)),
+                    Outcome::Skipped => Err(Unverified::TestSkipped),
+                    Outcome::Failed => Err(Unverified::TestFailed),
+                };
+            }
             let mut proved = Vec::new();
-            for id in named.split(TEST_ID_SEPARATOR).map(str::trim) {
+            for id in whole.split(TEST_ID_SEPARATOR).map(str::trim) {
                 if id.is_empty() {
                     continue;
                 }
@@ -121,10 +132,11 @@ fn prove(evidence: &Evidence, known: &Established<'_>) -> Result<Proof, Unverifi
                     Outcome::Failed => return Err(Unverified::TestFailed),
                 }
             }
-            if proved.is_empty() {
-                return Err(Unverified::TestNotRun);
+            match proved.len() {
+                0 => Err(Unverified::TestNotRun),
+                1 => Ok(Proof::Test(proved.remove(0))),
+                _ => Ok(Proof::Tests(proved)),
             }
-            Ok(Proof::Test(proved.join("; ")))
         }
         Evidence::Command(name) => match known.commands.get(name) {
             None => Err(Unverified::UnknownCommand),
@@ -258,7 +270,7 @@ mod tests {
         }
         // RUN-62: nextest's printed form names the same tests.
         let nextest = parse_junit(
-            br#"<testsuite><testcase classname="pkg::e2e" name="works"/><testcase classname="pkg::e2e" name="skips"><skipped/></testcase><testcase classname="pkg" name="m::tests::fails"><failure/></testcase></testsuite>"#,
+            br#"<testsuite><testcase classname="pkg::e2e" name="works"/><testcase classname="pkg::e2e" name="skips"><skipped/></testcase><testcase classname="pkg" name="m::tests::fails"><failure/></testcase><testcase classname="pkg" name="m::tests::passes"/><testcase name="param[a;b]"/><testcase name="spaced name"/><testcase classname="spaced" name="name"><failure/></testcase></testsuite>"#,
         )
         .expect("junit");
         let known_nextest = Established {
@@ -280,9 +292,15 @@ mod tests {
             ("works", Err(Unverified::TestNotRun)),
             // Several tests: every one must pass, and the first that doesn't says why.
             (
-                "pkg::e2e works; pkg::e2e::works",
-                Ok(Proof::Test("pkg::e2e::works; pkg::e2e::works".into())),
+                "pkg::e2e works; pkg m::tests::passes",
+                Ok(Proof::Tests(vec![
+                    "pkg::e2e::works".into(),
+                    "pkg::m::tests::passes".into(),
+                ])),
             ),
+            // A JUnit id that holds the separator or a space is matched whole, as written.
+            ("param[a;b]", Ok(Proof::Test("param[a;b]".into()))),
+            ("spaced name", Ok(Proof::Test("spaced name".into()))),
             ("pkg::e2e works; pkg::e2e nope", Err(Unverified::TestNotRun)),
             (
                 "pkg::e2e works;pkg::e2e skips",
