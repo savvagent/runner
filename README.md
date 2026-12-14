@@ -128,9 +128,15 @@ preflight fails with "the slot user cannot read <dir>" rather than an unknown ve
 `<DIR>/<version>/claude`, making any missing directory 0755, and sets `claude` in the
 configuration to the copy; the original install is only read. `DIR` defaults to
 `/opt/savvagent-runner/claude`; make it once, owned by the runner's user, with
-`sudo install -d -o "$USER" -m 0755 /opt/savvagent-runner/claude`. A directory others can write
-is refused, and a copy the slot still cannot reach is reported with the closed directory. Run it
-again after upgrading Claude Code to a newly supported version.
+`sudo install -d -o "$USER" -m 0755 /opt/savvagent-runner/claude`. Every directory from `/` down to the
+target must be a real directory (not a symlink), owned by the runner's user or root, and not
+writable by its group or others unless it has the sticky bit (as `/tmp` has); otherwise `init`
+refuses and names the directory, because whoever can write there could swap the binary the runner
+executes. A copy the slot still cannot reach is reported with the closed directory. Run it again
+after upgrading Claude Code to a newly supported version: it finds the installed `claude` afresh
+(on `PATH`, else under `~/.local/share/claude/versions/`; a file under `DIR` is never the source)
+and replaces the copy. When no supported `claude` is found, `init` reports that the copy was
+skipped.
 
 `run` takes jobs only from the configured repository whose checkout (or runner clone) it is started
 in; `run --all` takes them from every configured repository, in order. Started anywhere else

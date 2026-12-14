@@ -27,54 +27,103 @@ fn problem(what: String, fix: impl Into<String>) -> Problem {
     }
 }
 
+/// Opens `path` as a directory without following a symlink at its last component.
+fn open_dir_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    let flags = rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits().cast_signed())
+        .open(path)
+}
+
+/// Sets `path` (a directory, not a symlink) to 0755 through its open descriptor.
+fn open_up(path: &Path) -> std::io::Result<()> {
+    open_dir_nofollow(path)?.set_permissions(std::fs::Permissions::from_mode(OPEN))
+}
+
+fn exists_nofollow(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 /// Makes `dir` and its missing parents, each 0755 whatever the umask; an existing directory is
 /// left as it is.
 fn open_dirs(dir: &Path) -> Result<(), Problem> {
-    let missing: Vec<&Path> = dir.ancestors().take_while(|p| !p.exists()).collect();
+    let missing: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|p| !exists_nofollow(p))
+        .collect();
     for path in missing.into_iter().rev() {
-        DirBuilder::new()
-            .mode(OPEN)
-            .create(path)
-            .and_then(|()| std::fs::set_permissions(path, std::fs::Permissions::from_mode(OPEN)))
-            .map_err(|err| {
-                problem(
-                    format!("cannot make {}: {err}", path.display()),
-                    format!(
-                        "make it once, owned by the runner's user (`sudo install -d -o \"$USER\" \
-                         -m 0755 {}`), or pass `--claude-dir` a directory you can write",
-                        path.display()
-                    ),
-                )
-            })?;
+        let made = match DirBuilder::new().mode(OPEN).create(path) {
+            Ok(()) => open_up(path),
+            // Someone else made it meanwhile: the trust check judges what is there.
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(err),
+        };
+        made.map_err(|err| {
+            problem(
+                format!("cannot make {}: {err}", path.display()),
+                format!(
+                    "make it once, owned by the runner's user (`sudo install -d -o \"$USER\" \
+                     -m 0755 {}`), or pass `--claude-dir` a directory you can write",
+                    path.display()
+                ),
+            )
+        })?;
     }
     Ok(())
 }
 
-/// Refuses a directory that is a symlink, not owned by this user or root, or writable by others:
-/// the runner executes what is in it.
-fn trusted_dir(dir: &Path) -> Result<(), Problem> {
-    let meta = std::fs::symlink_metadata(dir).map_err(|err| {
-        problem(
-            format!("{}: {err}", dir.display()),
-            "pick another --claude-dir",
-        )
-    })?;
+/// Refuses `path` when it, or any directory above it, is a symlink, is not owned by this user or
+/// root, or is writable by its group or others (unless it has the sticky bit, like `/tmp`): the
+/// runner executes what is in it, and whoever can rename or replace an entry on the way can
+/// substitute the binary. Only the part of `path` that exists is checked.
+fn trusted_path(path: &Path) -> Result<(), Problem> {
     let uid = rustix::process::getuid().as_raw();
-    if !meta.is_dir() || (meta.uid() != uid && meta.uid() != 0) || meta.mode() & 0o022 != 0 {
-        return Err(problem(
-            format!(
-                "{} is not a directory owned by the runner's user (or root) and closed to \
-                 writes by others",
-                dir.display()
-            ),
-            format!(
-                "fix it (`chmod go-w {}`) or pick another --claude-dir",
-                dir.display()
-            ),
-        ));
+    let mut chain: Vec<&Path> = path.ancestors().collect();
+    chain.reverse();
+    for dir in chain {
+        let meta = match std::fs::symlink_metadata(dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(problem(
+                    format!("{}: {err}", dir.display()),
+                    "pick another --claude-dir",
+                ));
+            }
+        };
+        let why = if meta.file_type().is_symlink() {
+            Some("a symlink (pass the real path)")
+        } else if !meta.is_dir() {
+            Some("not a directory")
+        } else if meta.uid() != uid && meta.uid() != 0 {
+            Some("owned by neither the runner's user nor root")
+        } else if meta.mode() & 0o022 != 0 && meta.mode() & STICKY == 0 {
+            Some("writable by its group or others without the sticky bit")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return Err(problem(
+                format!(
+                    "{} (on the way to {}) is {why}, so the runner would execute a binary \
+                     others could replace",
+                    dir.display(),
+                    path.display()
+                ),
+                format!(
+                    "fix it (for example `chmod go-w {}`) or pick another --claude-dir",
+                    dir.display()
+                ),
+            ));
+        }
     }
     Ok(())
 }
+
+/// The sticky bit: in a directory that is otherwise group- or world-writable (`/tmp`), only an
+/// entry's owner can rename or remove it.
+const STICKY: u32 = 0o1000;
 
 /// Copies `source`, which `version_of` must report as a supported version, to
 /// `<dir>/<version>/claude` (mode 0755; the directories made for it 0755) and returns the copy.
@@ -107,21 +156,20 @@ pub fn copy(
         ));
     };
     let target_dir = dir.join(found.to_string());
-    open_dirs(dir)?;
-    trusted_dir(dir)?;
+    // Judge what exists before making anything under it, then everything once it is made.
+    trusted_path(dir)?;
     open_dirs(&target_dir)?;
-    trusted_dir(&target_dir)?;
-    std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(OPEN)).map_err(
-        |err| {
-            problem(
-                format!("{}: {err}", target_dir.display()),
-                "pick another --claude-dir",
-            )
-        },
-    )?;
+    trusted_path(&target_dir)?;
+    open_up(&target_dir).map_err(|err| {
+        problem(
+            format!("{}: {err}", target_dir.display()),
+            "pick another --claude-dir",
+        )
+    })?;
     let target = target_dir.join("claude");
     let tmp = target_dir.join(format!(".claude.init-{}", std::process::id()));
-    let result = (|| {
+    let fail = |what: String| problem(what, "pick another --claude-dir");
+    let written = (|| {
         let mut from = std::fs::File::open(source)?;
         let mut to = OpenOptions::new()
             .write(true)
@@ -131,20 +179,38 @@ pub fn copy(
         std::io::copy(&mut from, &mut to)?;
         // The creation mode is masked by the umask: set it on the open file too.
         to.set_permissions(std::fs::Permissions::from_mode(OPEN))?;
-        to.sync_all()?;
-        std::fs::rename(&tmp, &target)?;
-        std::fs::File::open(&target_dir)?.sync_all()
+        to.sync_all()
+        // `to` is closed here: a file open for writing cannot be executed.
     })();
-    if let Err(err) = result {
+    if let Err(err) = written {
         let _ = std::fs::remove_file(&tmp);
-        return Err(problem(
-            format!(
-                "cannot copy {} to {}: {err}",
-                source.display(),
-                target.display()
-            ),
-            "pick another --claude-dir",
-        ));
+        return Err(fail(format!(
+            "cannot copy {} to {}: {err}",
+            source.display(),
+            target.display()
+        )));
+    }
+    // `source` may have changed since its version was read: the bytes now in the copy must be
+    // the version whose directory they go into.
+    let copied = version_of(&tmp);
+    if copied != Some(found) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(fail(format!(
+            "{} changed while it was copied (read as claude {found}, the copy is {}), so nothing \
+             was installed",
+            source.display(),
+            copied.map_or_else(|| "not a claude".to_owned(), |v| format!("claude {v}"))
+        )));
+    }
+    let placed =
+        std::fs::rename(&tmp, &target).and_then(|()| std::fs::File::open(&target_dir)?.sync_all());
+    if let Err(err) = placed {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(fail(format!(
+            "cannot copy {} to {}: {err}",
+            source.display(),
+            target.display()
+        )));
     }
     if let Some(closed) = slot_unreadable(&target) {
         return Err(problem(
@@ -243,7 +309,8 @@ mod tests {
 
         // Running it again replaces the copy in place.
         fs::write(&source, b"#!/bin/sh\necho newer build\n").expect("write");
-        let _ = super::copy(&source, &dir, supported);
+        let again = super::copy(&source, &dir, supported);
+        assert_eq!(again.expect("copied again"), target);
         assert_eq!(
             fs::read(&target).expect("copy"),
             fs::read(&source).expect("src")
@@ -279,10 +346,92 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).expect("chmod");
         let err = copy(&source, &dir, supported).expect_err("shared");
         assert!(
-            err.what.contains("closed to writes by others"),
+            err.what.contains("writable by its group or others"),
             "{}",
             err.what
         );
         assert!(!dir.join(MIN_SUPPORTED.to_string()).join("claude").exists());
+    }
+
+    /// A directory above the target that others can swap entries in, or a symlink on the way,
+    /// is refused before anything is made under it; the sticky bit (as on `/tmp`) is enough.
+    #[test]
+    fn every_ancestor_is_checked() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = fs::canonicalize(tmp.path()).expect("canonical");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let source = root.join("claude");
+        fs::write(&source, b"x").expect("write");
+
+        for (mode, ok) in [
+            (0o770, false),
+            (0o757, false),
+            (0o1777, true),
+            (0o1770, true),
+        ] {
+            let above = root.join(format!("above-{mode:o}"));
+            fs::create_dir(&above).expect("dir");
+            fs::set_permissions(&above, fs::Permissions::from_mode(mode)).expect("chmod");
+            let dir = above.join("deep/claude");
+            let got = copy(&source, &dir, supported);
+            if ok {
+                // Group/other bits may close the way for the slot, which is reported later.
+                assert!(got.is_ok() || slot_unreadable(&dir).is_some(), "{mode:o}");
+            } else {
+                let err = got.expect_err("writable ancestor");
+                assert!(
+                    err.what
+                        .contains(&format!("{} (on the way to", above.display())),
+                    "{}",
+                    err.what
+                );
+                assert!(!above.join("deep").exists(), "nothing made under {mode:o}");
+            }
+        }
+
+        let real = root.join("real");
+        fs::create_dir(&real).expect("dir");
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let err = copy(&source, &link.join("claude"), supported).expect_err("symlinked ancestor");
+        assert!(err.what.contains("a symlink"), "{}", err.what);
+        assert!(
+            err.what.contains(&link.display().to_string()),
+            "{}",
+            err.what
+        );
+        assert!(!real.join("claude").exists());
+    }
+
+    /// A source that changes between its version being read and the copy is not installed.
+    #[test]
+    fn a_source_replaced_during_the_copy_is_not_installed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = fs::canonicalize(tmp.path()).expect("canonical");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let source = root.join("claude");
+        fs::write(&source, b"x").expect("write");
+        let dir = root.join("out");
+        let racy = |p: &Path| {
+            let is_temp = p
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".claude.init-"));
+            Some(if is_temp {
+                Version(2, 1, 999)
+            } else {
+                MIN_SUPPORTED
+            })
+        };
+        let err = copy(&source, &dir, racy).expect_err("mismatch");
+        assert!(
+            err.what.contains("changed while it was copied"),
+            "{}",
+            err.what
+        );
+        let version_dir = dir.join(MIN_SUPPORTED.to_string());
+        assert!(!version_dir.join("claude").exists());
+        let left: Vec<_> = fs::read_dir(&version_dir).expect("read_dir").collect();
+        assert!(left.is_empty(), "the temporary copy is removed: {left:?}");
     }
 }

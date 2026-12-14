@@ -903,7 +903,8 @@ fn preflight_names_the_private_directory_the_slot_cannot_read() {
         text.contains(&format!("the slot user cannot read {}", closed.display())),
         "{text}"
     );
-    assert!(!text.contains("unknown"), "{text}");
+    // The failure the preflight started from is kept.
+    assert!(text.contains("the preflight failed with:"), "{text}");
 
     // A launch the sandbox refuses outright is reported the same way.
     let launcher = FakeLauncher::new(&s.root(), [Script::FailSpawn]);

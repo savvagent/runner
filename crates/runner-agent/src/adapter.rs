@@ -26,7 +26,7 @@ pub enum AgentError {
     #[error(
         "the slot user cannot read {} (on the way to {}): copy {agent} to a directory every user \
          can read (`savvagent-runner init --claude-dir`) or open that directory to others \
-         (`chmod o+x`)",
+         (`chmod o+x`); the preflight failed with: {cause}",
         closed.display(),
         program.display()
     )]
@@ -34,6 +34,8 @@ pub enum AgentError {
         agent: &'static str,
         closed: std::path::PathBuf,
         program: std::path::PathBuf,
+        /// What the preflight reported before the closed directory was found out.
+        cause: String,
     },
     /// The request or the adapter's configuration can't be used.
     #[error("invalid configuration: {0}")]

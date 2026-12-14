@@ -65,7 +65,10 @@ enum Command {
         no_browser: bool,
         /// Copy the supported claude, mode 0755, to <DIR>/<version>/claude (a directory every
         /// user, so the slot's, can read) and set `claude` in the configuration to the copy. The
-        /// original install is not changed. Without DIR: /opt/savvagent-runner/claude.
+        /// original install is not changed. Without DIR: /opt/savvagent-runner/claude. Found
+        /// afresh on every run, so rerun it after an upgrade. Refused when any directory from /
+        /// down is a symlink, owned by another user than yours or root, or group- or
+        /// world-writable without the sticky bit.
         #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = init::DEFAULT_CLAUDE_DIR)]
         claude_dir: Option<PathBuf>,
     },

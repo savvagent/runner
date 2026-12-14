@@ -396,6 +396,7 @@ impl ClaudeCodeAdapter {
                 agent: ID,
                 closed,
                 program: self.config.program.clone(),
+                cause: otherwise.to_string(),
             },
             None => otherwise,
         }
