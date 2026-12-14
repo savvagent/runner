@@ -48,13 +48,30 @@ pub enum HomeError {
     Sandbox(#[from] savvagent_sandbox::Error),
 }
 
+/// Whose a worktree is, to one slot (see [`Workshop::worktree_owner`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeOwner {
+    /// Handed to this slot: only this slot's workshop can take it back.
+    ThisSlot,
+    /// Everything in it is the runner's already: nothing to take back.
+    Runner,
+    /// Something in it is neither this slot's nor the runner's.
+    Other,
+}
+
 /// The sandbox side of a slot. Calls block: the pipeline runs on a blocking thread.
 pub trait Workshop: Send + Sync {
     /// A worktree on a new branch from fresh `origin/<default>`, bootstrapped, with the quick
     /// gate run on the base commit (design §6.3).
     fn prepare(&self, req: &PrepareInputs<'_>) -> Result<Prepared, PrepareError>;
-    /// Removes what [`Workshop::prepare`] made, at the end of the job.
+    /// Removes what [`Workshop::prepare`] made, at the end of the job. The tree is taken back
+    /// from the slot first; when that fails no git step runs, so the tree is left whole.
     fn discard(&self, repo: &Path, worktree: &Path, branch: &str) -> Result<(), PrepareError>;
+    /// Whose `worktree` (an existing tree an earlier runner left) is: this slot's when its root
+    /// carries the slot's group or anything in it is the slot's uid, the runner's when
+    /// everything in it is the runner's, else someone else's (another slot's). Symlinks are
+    /// never followed. Only this slot's [`Workshop::discard`] can take back a tree of its own.
+    fn worktree_owner(&self, worktree: &Path) -> std::io::Result<TreeOwner>;
     /// Moves the worktree between the slot and the runner.
     fn handoff(&self) -> Arc<dyn Handoff>;
     /// The quick gate and evidence commands, for verify, run with `command`.
@@ -123,6 +140,44 @@ impl Workshop for ExecutorWorkshop {
 
     fn discard(&self, repo: &Path, worktree: &Path, branch: &str) -> Result<(), PrepareError> {
         savvagent_runner_prepare::discard(&self.exec, repo, worktree, branch)
+    }
+
+    /// The root's owner and group, then every entry below it (directories the runner owns are
+    /// entered; symlinks and other users' directories are not). The first entry of the slot's
+    /// uid settles it.
+    fn worktree_owner(&self, worktree: &Path) -> std::io::Result<TreeOwner> {
+        use std::os::unix::fs::MetadataExt;
+        let slot = self.exec.config().slot;
+        let runner = rustix::process::getuid().as_raw();
+        let root = std::fs::symlink_metadata(worktree)?;
+        if root.uid() == slot.uid || root.gid() == slot.gid {
+            return Ok(TreeOwner::ThisSlot);
+        }
+        if root.uid() != runner || !root.is_dir() {
+            return Ok(TreeOwner::Other);
+        }
+        let mut other = false;
+        let mut dirs = vec![worktree.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                // A `DirEntry`'s metadata does not follow a symlink.
+                let meta = entry.metadata()?;
+                if meta.uid() == slot.uid {
+                    return Ok(TreeOwner::ThisSlot);
+                }
+                if meta.uid() != runner {
+                    other = true;
+                } else if meta.is_dir() {
+                    dirs.push(entry.path());
+                }
+            }
+        }
+        Ok(if other {
+            TreeOwner::Other
+        } else {
+            TreeOwner::Runner
+        })
     }
 
     fn handoff(&self) -> Arc<dyn Handoff> {

@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use common::*;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use savvagent_run_store::Phase;
@@ -2080,4 +2081,104 @@ async fn worktrees_left_for_jobs_no_longer_held_are_removed_at_startup() {
         ["feat/RUN-99-old".to_owned()],
         "only the stale worktree was discarded"
     );
+}
+
+/// Adds a worktree of the clone at `<store root>/<job>/wt` on a new branch, as a crashed runner
+/// would have left it, handed to slot `owner` (none: the runner's).
+fn leave_worktree(host: &Host, job: &str, branch: &str, owner: Option<u32>) -> PathBuf {
+    let stale = host.store_root().join(job).join("wt");
+    std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    git(
+        &host.repos.clone,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            branch,
+            stale.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(stale.join("work.txt"), "the agent's work").unwrap();
+    if let Some(owner) = owner {
+        std::fs::write(stale.join(OWNER_MARKER), owner.to_string()).unwrap();
+    }
+    stale
+}
+
+fn local_branches(host: &Host) -> String {
+    git(
+        &host.repos.clone,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    )
+}
+
+/// AC-1: a stale worktree handed to slot 2 is removed in full at startup through slot 2's
+/// workshop; slot 1's, which cannot take it back, never runs a step on it.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_stale_worktree_is_removed_through_the_slot_that_owns_it() {
+    let host = Host::new("");
+    let second = FakeWorkshop::for_slot(&host.tmp.path().join("slot-2"), 2);
+    let stale = leave_worktree(&host, "job-old", "feat/RUN-98-old", Some(2));
+
+    let running = host
+        .start_with(vec![host.workshop.clone(), Arc::clone(&second)], DRAIN)
+        .await;
+    pump!(host, [], SECOND, {
+        !second.discarded.lock().unwrap().is_empty()
+    });
+    running.stop_keeping_claims().await;
+
+    assert!(!stale.exists(), "the stale worktree was removed in full");
+    let branches = local_branches(&host);
+    assert!(!branches.contains("feat/RUN-98-old"), "{branches}");
+    assert_eq!(
+        second.discarded.lock().unwrap().as_slice(),
+        ["feat/RUN-98-old".to_owned()]
+    );
+    assert!(
+        host.workshop.discard_calls.lock().unwrap().is_empty(),
+        "slot 1 never tried to remove slot 2's tree"
+    );
+}
+
+/// AC-2: after a restart with fewer slots, a stale worktree handed to a slot that no longer
+/// exists is left whole (no workshop runs a step on it) with its branch, while one that is the
+/// runner's already is removed; the runner then claims work as usual.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_stale_worktree_of_a_slot_no_longer_configured_is_left_whole() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-72");
+    host.adapter.script("job-1", [Script::delivers()]);
+    host.forge.set_mode(PrMode::OpenForever);
+    let second = FakeWorkshop::for_slot(&host.tmp.path().join("slot-2"), 2);
+    let orphan = leave_worktree(&host, "job-gone", "feat/RUN-97-gone", Some(3));
+    let mine = leave_worktree(&host, "job-mine", "feat/RUN-96-mine", None);
+
+    let running = host
+        .start_with(vec![host.workshop.clone(), Arc::clone(&second)], DRAIN)
+        .await;
+    pump!(host, ["job-1"], SECOND, { host.agent_started("job-1") });
+    running.stop_keeping_claims().await;
+
+    assert!(
+        orphan.join("work.txt").is_file(),
+        "the orphaned tree is whole"
+    );
+    assert!(orphan.join(OWNER_MARKER).is_file());
+    let branches = local_branches(&host);
+    assert!(branches.contains("feat/RUN-97-gone"), "{branches}");
+    for workshop in [&host.workshop, &second] {
+        assert!(
+            !workshop
+                .discard_calls
+                .lock()
+                .unwrap()
+                .contains(&"feat/RUN-97-gone".to_owned()),
+            "slot {} ran a step on a tree it cannot take back",
+            workshop.slot
+        );
+    }
+    assert!(!mine.exists(), "the runner's own stale tree was removed");
+    assert!(!branches.contains("feat/RUN-96-mine"), "{branches}");
 }

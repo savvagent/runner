@@ -2,14 +2,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use savvagent_run_store::Phase;
+use savvagent_run_store::{Phase, RunStore};
 use savvagent_runner_config::{MAX_CONFIG_BYTES, RunnerConfig};
 use savvagent_runner_deliver::DeliveryRecord;
 use savvagent_runner_mcp::{ClaimHandle, DispatchError, Dispatcher, FailureKind, recover};
-use savvagent_runner_prepare::stale_worktrees;
+use savvagent_runner_prepare::{StaleWorktree, stale_worktrees};
 use savvagent_runner_supervisor::CommitIdentity;
 use tokio::sync::mpsc::{Sender, UnboundedSender, channel, unbounded_channel};
 use tokio::task::JoinSet;
@@ -20,7 +22,7 @@ use crate::joblog::JobLog;
 use crate::kinds::{dispatch_kind, join_kind};
 use crate::notes::PhaseNotes;
 use crate::review::ReviewTask;
-use crate::seams::{RepoTools, SlotTools, Workshop, find_repo};
+use crate::seams::{RepoTools, SlotTools, TreeOwner, Workshop, find_repo};
 
 /// How long a slot waits after a claim call fails for a reason other than the endpoint being
 /// unreachable (which the dispatcher already waits out).
@@ -132,11 +134,8 @@ impl Runner {
 
         // Recovery has resolved every claim it could: a worktree left for any other job is a
         // crashed runner's. Removed before any slot claims work.
-        tokio::select! {
-            () = reap_worktrees(&dispatcher, &repos, &slots) => {}
-            () = &mut shutdown => {
-                return finish_result(finish(dispatcher, JoinSet::new(), reviews, None).await);
-            }
+        if reap_worktrees(&dispatcher, &repos, &slots, &mut shutdown).await {
+            return finish_result(finish(dispatcher, JoinSet::new(), reviews, None).await);
         }
 
         // Every job task holds a sender: once they are all gone (aborted tasks included) the
@@ -267,9 +266,16 @@ async fn finish(
 
 /// Removes, with their branches, the worktrees each clone records under the run store's root
 /// for jobs the claims state does not hold: what a runner that crashed (or was stopped mid-job)
-/// left. A worktree may belong to any slot's uid, so each slot's workshop is tried in turn
-/// until one removes it. Best effort: failures are logged and the runner starts anyway.
-async fn reap_worktrees(dispatcher: &Dispatcher, repos: &Arc<Vec<RepoTools>>, slots: &[SlotTools]) {
+/// left. Best effort: failures are logged and the runner starts anyway.
+///
+/// When `shutdown` completes first, the reap stops after the worktree it is removing (it is
+/// never left half-removed), the rest are left for the next start, and true is returned.
+async fn reap_worktrees(
+    dispatcher: &Dispatcher,
+    repos: &Arc<Vec<RepoTools>>,
+    slots: &[SlotTools],
+    shutdown: impl Future<Output = ()>,
+) -> bool {
     let held: HashSet<String> = dispatcher
         .state()
         .records()
@@ -278,53 +284,129 @@ async fn reap_worktrees(dispatcher: &Dispatcher, repos: &Arc<Vec<RepoTools>>, sl
         .collect();
     let root = dispatcher.store().root().to_path_buf();
     let store = dispatcher.store().clone();
-    let repos = Arc::clone(repos);
+    let clones: Vec<(String, PathBuf)> = repos
+        .iter()
+        .map(|repo| (repo.slug.clone(), repo.clone.clone()))
+        .collect();
     let workshops: Vec<Arc<dyn Workshop>> = slots
         .iter()
         .map(|tools| Arc::clone(&tools.workshop))
         .collect();
-    let reaped = tokio::task::spawn_blocking(move || {
-        for repo in repos.iter() {
-            let stale = match stale_worktrees(&repo.clone, &root, |job| held.contains(job)) {
-                Ok(stale) => stale,
-                Err(err) => {
-                    let err = one_line(&store.redact_text(&err.to_string()));
-                    tracing::warn!(repo = %repo.slug, error = %err, "cannot list the clone's worktrees");
-                    continue;
-                }
-            };
-            for left in stale {
-                let job = left.job.as_str();
-                let Some(branch) = left.branch else {
-                    tracing::warn!(job, "a stale worktree has no branch; left as it is");
-                    continue;
-                };
-                let mut last = None;
-                let removed = workshops.iter().any(|workshop| {
-                    match workshop.discard(&repo.clone, &left.worktree, &branch) {
-                        Ok(()) => true,
-                        Err(err) => {
-                            last = Some(err.to_string());
-                            false
-                        }
-                    }
-                });
-                if removed {
-                    tracing::info!(job, "removed the worktree a stopped runner left");
-                } else {
-                    let err = one_line(&store.redact_text(&last.unwrap_or_default()));
-                    tracing::warn!(job, error = %err, "could not remove the worktree a stopped runner left");
-                }
-            }
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut reap = tokio::task::spawn_blocking({
+        let stop = Arc::clone(&stop);
+        move || {
+            reap_blocking(&clones, &root, &held, &workshops, &store, &stop);
         }
-    })
-    .await;
+    });
+    tokio::pin!(shutdown);
+    let (reaped, stopped) = tokio::select! {
+        reaped = &mut reap => (reaped, false),
+        () = &mut shutdown => {
+            stop.store(true, Ordering::SeqCst);
+            tracing::info!("stopping: the remaining stale worktrees are left for the next start");
+            (reap.await, true)
+        }
+    };
     if let Err(err) = reaped {
         tracing::error!(
             kind = join_kind(&err),
             "removing stale worktrees ended abnormally"
         );
     }
+    stopped
+}
+
+/// The blocking half of [`reap_worktrees`]: every stale worktree of every clone (by slug), until
+/// `stop` is set (checked before each one).
+fn reap_blocking(
+    clones: &[(String, PathBuf)],
+    root: &Path,
+    held: &HashSet<String>,
+    workshops: &[Arc<dyn Workshop>],
+    store: &RunStore,
+    stop: &AtomicBool,
+) {
+    for (slug, clone) in clones {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let stale = match stale_worktrees(clone, root, |job| held.contains(job)) {
+            Ok(stale) => stale,
+            Err(err) => {
+                let err = one_line(&store.redact_text(&err.to_string()));
+                tracing::warn!(repo = %slug, error = %err, "cannot list the clone's worktrees");
+                continue;
+            }
+        };
+        for left in stale {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            reap_one(clone, &left, workshops, store);
+        }
+    }
+}
+
+/// Removes one stale worktree through the workshop that can take it back: the slot it was
+/// handed to, or any slot when everything in it is the runner's already (or it is gone). A tree
+/// no workshop here can take back (its slot is not configured any more) is left whole, with a
+/// warning naming it: no git step runs on a tree that was not taken back.
+fn reap_one(clone: &Path, left: &StaleWorktree, workshops: &[Arc<dyn Workshop>], store: &RunStore) {
+    let job = left.job.as_str();
+    let worktree = left.worktree.display().to_string();
+    let Some(branch) = &left.branch else {
+        tracing::warn!(
+            job,
+            worktree,
+            "a stale worktree has no branch; left as it is"
+        );
+        return;
+    };
+    let workshop = match owning_workshop(&left.worktree, workshops) {
+        Ok(Some(workshop)) => workshop,
+        Ok(None) => {
+            tracing::warn!(
+                job,
+                worktree,
+                "a stale worktree belongs to a slot this runner does not have; left as it is"
+            );
+            return;
+        }
+        Err(err) => {
+            let err = one_line(&store.redact_text(&err.to_string()));
+            tracing::warn!(job, worktree, error = %err, "cannot tell whose a stale worktree is; left as it is");
+            return;
+        }
+    };
+    match workshop.discard(clone, &left.worktree, branch) {
+        Ok(()) => tracing::info!(job, "removed the worktree a stopped runner left"),
+        Err(err) => {
+            let err = one_line(&store.redact_text(&err.to_string()));
+            tracing::warn!(job, worktree, error = %err, "could not remove the worktree a stopped runner left");
+        }
+    }
+}
+
+/// The workshop to discard `worktree` through: the one whose slot it is, else (when it is the
+/// runner's, or no longer exists) the first. None when it is another slot's, one not here.
+fn owning_workshop<'a>(
+    worktree: &Path,
+    workshops: &'a [Arc<dyn Workshop>],
+) -> std::io::Result<Option<&'a Arc<dyn Workshop>>> {
+    if std::fs::symlink_metadata(worktree).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(workshops.first());
+    }
+    let mut runners = true;
+    for workshop in workshops {
+        match workshop.worktree_owner(worktree)? {
+            TreeOwner::ThisSlot => return Ok(Some(workshop)),
+            TreeOwner::Runner => {}
+            TreeOwner::Other => runners = false,
+        }
+    }
+    Ok(if runners { workshops.first() } else { None })
 }
 
 /// The slot tools of the slot that took `handle`'s claim: none when the claim names a slot this
@@ -598,5 +680,138 @@ mod tests {
             "no claim is renewed any more"
         );
         dispatcher.shutdown().await;
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args([
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// A workshop that removes worktrees with git and asks the runner to stop on its first one.
+    struct StoppingWorkshop {
+        stop: Arc<AtomicBool>,
+        discarded: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Workshop for StoppingWorkshop {
+        fn prepare(
+            &self,
+            _: &crate::PrepareInputs<'_>,
+        ) -> Result<savvagent_runner_prepare::Prepared, savvagent_runner_prepare::PrepareError>
+        {
+            unimplemented!()
+        }
+        fn discard(
+            &self,
+            repo: &Path,
+            worktree: &Path,
+            branch: &str,
+        ) -> Result<(), savvagent_runner_prepare::PrepareError> {
+            git(
+                repo,
+                &["worktree", "remove", "--force", worktree.to_str().unwrap()],
+            );
+            git(repo, &["branch", "-D", branch]);
+            self.discarded.lock().unwrap().push(branch.to_owned());
+            // The shutdown arrives while this one is being removed.
+            self.stop.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn worktree_owner(&self, _: &Path) -> std::io::Result<TreeOwner> {
+            Ok(TreeOwner::Runner)
+        }
+        fn handoff(&self) -> Arc<dyn savvagent_runner_supervisor::Handoff> {
+            unimplemented!()
+        }
+        fn gate_sandbox<'a>(
+            &'a self,
+            _: &'a savvagent_runner_prepare::SandboxCommand,
+        ) -> Box<dyn savvagent_runner_verify::GateSandbox + 'a> {
+            unimplemented!()
+        }
+        fn full_gate<'a>(
+            &'a self,
+            _: &'a savvagent_runner_prepare::SandboxCommand,
+        ) -> Box<dyn savvagent_runner_deliver::FullGate + 'a> {
+            unimplemented!()
+        }
+        fn agent_home(
+            &self,
+            _: &savvagent_run_store::Run,
+        ) -> Result<std::path::PathBuf, crate::HomeError> {
+            unimplemented!()
+        }
+        fn job_cache(
+            &self,
+            _: &savvagent_run_store::Run,
+        ) -> Result<std::path::PathBuf, crate::HomeError> {
+            unimplemented!()
+        }
+        fn release_agent_home(&self, _: &Path) -> Result<(), crate::HomeError> {
+            unimplemented!()
+        }
+        fn sweep_homes(&self) -> Result<(), crate::HomeError> {
+            unimplemented!()
+        }
+    }
+
+    /// AC-3: a shutdown asked for while a stale worktree is being removed stops the reap once
+    /// that one is done: the rest are left, whole, for the next start.
+    #[test]
+    fn a_shutdown_during_the_reap_stops_it_between_worktrees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = tmp.path().join("clone");
+        std::fs::create_dir_all(&clone).unwrap();
+        git(&clone, &["init", "-q"]);
+        git(&clone, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let root = tmp.path().join("runs");
+        let mut trees = Vec::new();
+        for n in 1..=3 {
+            let wt = root.join(format!("job-{n}")).join("wt");
+            std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+            let branch = format!("feat/RUN-{n}-left");
+            git(
+                &clone,
+                &["worktree", "add", "-q", "-b", &branch, wt.to_str().unwrap()],
+            );
+            trees.push(wt);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let workshop = Arc::new(StoppingWorkshop {
+            stop: Arc::clone(&stop),
+            discarded: std::sync::Mutex::new(Vec::new()),
+        });
+        let workshops: Vec<Arc<dyn Workshop>> = vec![workshop.clone()];
+
+        reap_blocking(
+            &[("runner".to_owned(), clone)],
+            &root,
+            &HashSet::new(),
+            &workshops,
+            &RunStore::open(&root),
+            &stop,
+        );
+
+        assert_eq!(
+            workshop.discarded.lock().unwrap().len(),
+            1,
+            "one tree removed"
+        );
+        let left = trees.iter().filter(|wt| wt.is_dir()).count();
+        assert_eq!(left, 2, "the remaining trees are left for the next start");
     }
 }

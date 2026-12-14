@@ -288,8 +288,9 @@ fn check_parent_exists(path: &Path) -> Result<(), PrepareError> {
 /// Removes what [`prepare`] made: takes the worktree back from the slot (the runner can't
 /// otherwise delete slot-owned files), removes it, prunes stale worktree records, and deletes
 /// the local branch. `prepare` calls it itself when it fails; a caller calls it with
-/// [`Prepared::worktree`] and [`Prepared::branch`] when the job ends. Each step that has
-/// something to undo runs; the first error is returned.
+/// [`Prepared::worktree`] and [`Prepared::branch`] when the job ends. When the tree cannot be
+/// taken back nothing else runs and that error is returned; otherwise each git step that has
+/// something to undo runs and the first error is returned.
 pub fn discard(
     exec: &Executor,
     repo: &Path,
@@ -300,13 +301,12 @@ pub fn discard(
     validate_branch_name(branch)?;
     let exists = std::fs::symlink_metadata(worktree).is_ok();
     // Taking the tree back is the sandbox's, not git's: it runs before the clone is locked.
-    let reclaimed = if exists {
-        exec.reclaim_workspace(worktree).map_err(PrepareError::from)
-    } else {
-        Ok(())
-    };
-    let removed = remove_checkout(&Git::new(repo), worktree, exists, branch);
-    reclaimed.and(removed)
+    // A tree that could not be taken back is left whole: git would remove what the runner can
+    // and stop at what it cannot, leaving half a tree.
+    if exists {
+        exec.reclaim_workspace(worktree)?;
+    }
+    remove_checkout(&Git::new(repo), worktree, exists, branch)
 }
 
 /// The git half of [`discard`], under the clone's [`CloneLock`]: removes the worktree (when
