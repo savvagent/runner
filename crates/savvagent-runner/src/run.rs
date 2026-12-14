@@ -449,6 +449,16 @@ pub fn build_slot(
     })
 }
 
+/// The line `run` starts with: how many slots run, and the repositories whose Tower jobs
+/// it claims (the repos are what the jobs are for, not where they come from).
+pub fn startup_line(slots: u32, repos: &[String]) -> String {
+    let noun = if repos.len() == 1 { "repo" } else { "repos" };
+    format!(
+        "savvagent-runner: running {slots} slot(s), claiming Tower jobs for {noun} {}",
+        repos.join(", ")
+    )
+}
+
 /// The message `run` ends with when its Savvagent session ends.
 fn session_ended(reason: &str) -> RunError {
     RunError(format!(
@@ -702,11 +712,7 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>, all: bool) -> Res
                 });
             }
         };
-        eprintln!(
-            "savvagent-runner: running {} slot(s), taking jobs from {}",
-            config.slots,
-            claim_from.join(", ")
-        );
+        eprintln!("{}", startup_line(config.slots, &claim_from));
         // RUN-44: best effort beside the slots; it never touches a claim.
         let heartbeat = dispatcher.start_heartbeat(savvagent_runner_mcp::VERSION);
         let ran = Runner {
@@ -753,6 +759,18 @@ pub fn run(config: Option<PathBuf>, runs_dir: Option<PathBuf>, all: bool) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_line_names_the_repos_it_claims_tower_jobs_for() {
+        assert_eq!(
+            startup_line(2, &["acme/widgets".to_string()]),
+            "savvagent-runner: running 2 slot(s), claiming Tower jobs for repo acme/widgets"
+        );
+        assert_eq!(
+            startup_line(3, &["acme/widgets".to_string(), "acme/gadgets".to_string()]),
+            "savvagent-runner: running 3 slot(s), claiming Tower jobs for repos acme/widgets, acme/gadgets"
+        );
+    }
 
     fn layout(root: &Path) -> Layout {
         Layout::new(
