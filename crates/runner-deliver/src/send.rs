@@ -12,9 +12,9 @@ use crate::DeliverError;
 use crate::record::DeliveryRecord;
 
 /// Sends what [`deliver`](crate::deliver) left in `delivery.json` for `job` (in review):
-/// `record_evidence` for each check, `file_issue` for each follow-up (filed held, and each new
-/// one gets a decision escalation, so a person triages it before anyone works on it), then a
-/// note that the PR is in review.
+/// `record_evidence` for each check, `file_issue` for each follow-up (filed held, or without a
+/// hold where Tower takes none, and each new one gets a decision escalation, so a person triages
+/// it before anyone works on it), then a note that the PR is in review.
 pub async fn send_delivery(
     dispatcher: &Dispatcher,
     job: &str,
@@ -55,9 +55,24 @@ pub async fn send_delivery(
         let mut issue = record.follow_ups[record.follow_ups_filed].clone();
         issue.hold = Some(Hold::untriaged_follow_up());
         let issue = &issue;
-        // Tracker refusing the request itself (`invalid_argument`) would refuse every retry:
-        // note it and go on, so the review note and the PR watcher are never held up by it.
-        match api.file_issue(issue).await {
+        // A Tower without holds (before SVC-310) cannot parse the request at all: file it again
+        // without the hold. Its triage decision below still keeps it for a person.
+        let answer = match api.file_issue(issue).await {
+            Err(err) if err.is_unknown_argument("hold") => {
+                tracing::warn!(
+                    job,
+                    "Tower's file_issue takes no hold; filing follow-up {number} without one"
+                );
+                let mut bare = issue.clone();
+                bare.hold = None;
+                api.file_issue(&bare).await
+            }
+            other => other,
+        };
+        // Tracker refusing the request itself (`invalid_argument`, or arguments it cannot parse)
+        // would refuse every retry: note it and go on, so the review note and the PR watcher are
+        // never held up by it.
+        match answer {
             Ok(answer) => {
                 let filed = &answer["filed"];
                 let ours = filed["result"].as_str() == Some("created") || resumed;
