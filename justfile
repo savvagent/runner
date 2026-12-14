@@ -24,12 +24,19 @@ psl_file := "crates/savvagent-runner/src/host_config/public_suffix_list.dat"
 psl:
     #!/usr/bin/env bash
     set -euo pipefail
-    tmp="$(mktemp)"
+    # Beside the target, so the final mv is an atomic rename on one filesystem.
+    tmp="$(mktemp "{{psl_file}}.XXXXXX")"
     trap 'rm -f "$tmp"' EXIT
     curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
         --output "$tmp" https://publicsuffix.org/list/public_suffix_list.dat
-    grep -q '^// ===BEGIN ICANN DOMAINS===$' "$tmp" && grep -qx 'co.uk' "$tmp" \
-        && grep -qx 'github.io' "$tmp" || { echo 'psl: the download is not the list' >&2; exit 1; }
+    grep -qx '// ===BEGIN ICANN DOMAINS===' "$tmp" \
+        && grep -qx '// ===END ICANN DOMAINS===' "$tmp" \
+        && grep -qx '// ===BEGIN PRIVATE DOMAINS===' "$tmp" \
+        && grep -qx '// ===END PRIVATE DOMAINS===' "$tmp" \
+        && grep -qx 'co.uk' "$tmp" && grep -qx 'github.io' "$tmp" \
+        && [ "$(wc -l < "$tmp")" -ge 10000 ] \
+        || { echo 'psl: the download is not the list' >&2; exit 1; }
+    chmod 644 "$tmp"
     mv "$tmp" "{{psl_file}}"
     trap - EXIT
     grep -m1 '^// VERSION:' "{{psl_file}}"

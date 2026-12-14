@@ -441,7 +441,7 @@ from a `[repos.sandbox]` table under its `[[repos]]` entry in the host configura
 
 | Key | What |
 |---|---|
-| `egress` | Hosts its commands and agent may reach through the egress proxy: `host`, `host:port`, `*.domain` or `*.domain:port` (port 443 by default). DNS names with at least two labels only: no IP address, no `localhost`, no `*.io`. At most 32. |
+| `egress` | Hosts its commands and agent may reach through the egress proxy: `host`, `host:port`, `*.domain` or `*.domain:port` (port 443 by default). DNS names with at least two labels only: no IP address, no `localhost`, no `*.io`. A wildcard is refused when its domain is a public suffix (`*.co.uk`, `*.github.io`, per the vendored Public Suffix List) or one of a short built-in list of shared multi-tenant cloud domains the Public Suffix List lacks (`amazonaws.com`, `cloudfront.net`, `googleusercontent.com`, `appspot.com`, `azure.com`, `windows.net`, `azurewebsites.net`, `cloudapp.net`, `herokuapp.com`), because anyone can get a host under them; the list is not exhaustive, and a wildcard over a subdomain you own under one (`*.mybucket.s3.amazonaws.com`) follows the Public Suffix List rule. At most 32. |
 | `expose` | Directories mounted read-only (and nosuid, nodev, without the mounts nested inside them) at the same path. Absolute, normalized, at most 16. |
 | `path` | Directories put in front of the default `PATH` (`/usr/local/bin:/usr/bin:/bin`); each inside an `expose` entry. At most 8. |
 | `env` | Variables set for every command and the agent. A value is plain text, or `{job_cache}` / `{job_cache}/<relative path>`: the job's own cache directory (owned by the slot, made before the bootstrap, separate from the agent's home, and removed with the job), for a tool's writable cache. Names the sandbox, the runner or the agent set (`PATH`, `HOME`, the proxy variables, `LD_*`, `SAVVAGENT_*`, `ANTHROPIC_*`, `CLAUDE_*`, `GH_*`, `GITHUB_*`, `GIT_*`, `SSH_*`, `XDG_*`, ...), names that make every shell or interpreter load code or certificates (`NODE_*`, `PYTHON*`, `PERL5*`, `RUBY*`, `JAVA_TOOL_OPTIONS`, `BASH_ENV`, `ENV`, `GCONV_PATH`, `SSL_CERT_FILE`, `SSL_CERT_DIR`), names that look like a credential, and a URL with a `user@` in it are refused. At most 16. |
@@ -449,6 +449,9 @@ from a `[repos.sandbox]` table under its `[[repos]]` entry in the host configura
 This table is the only grant. The repository's `runner.toml` has no key for any of it: an agent's
 branch can edit that file, and a merged change to it would apply to every later job, so nothing a
 repository writes can widen its own egress or reach into the runner's home.
+
+The Public Suffix List is vendored under MPL-2.0 at
+`crates/savvagent-runner/src/host_config/public_suffix_list.dat` and refreshed with `just psl`.
 
 When it starts, the runner checks every exposed directory and refuses to run if one:
 
