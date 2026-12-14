@@ -2024,3 +2024,60 @@ async fn a_claim_lost_during_the_full_gate_kills_its_sandbox_within_the_drain_ti
         "one agent, no retry"
     );
 }
+
+/// On startup, a worktree a stopped runner left under the store root
+/// for a job the claims state no longer holds is removed with its branch, before any claim; a
+/// held job's (in review) is left alone.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn worktrees_left_for_jobs_no_longer_held_are_removed_at_startup() {
+    let host = Host::new("");
+    host.add_job("job-2", "RUN-71");
+    host.adapter.script("job-2", [Script::delivers()]);
+    host.forge.set_mode(PrMode::OpenForever);
+    let first = host.start(2, DRAIN).await;
+    pump!(host, ["job-2"], MINUTE, {
+        host.phase_of("job-2") == Some(Phase::InReview)
+    });
+    first.stop_keeping_claims().await;
+    let held = host.run("job-2").dir().join("wt");
+    assert!(held.is_dir());
+
+    // What a crashed runner left: a worktree and branch for a job nobody holds any more.
+    let stale = host.store_root().join("job-old/wt");
+    std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    git(
+        &host.repos.clone,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/RUN-99-old",
+            stale.to_str().unwrap(),
+        ],
+    );
+    assert!(stale.is_dir());
+
+    let second = host.start(2, DRAIN).await;
+    pump!(host, ["job-2"], SECOND, {
+        host.workshop
+            .discarded
+            .lock()
+            .unwrap()
+            .contains(&"feat/RUN-99-old".to_owned())
+    });
+    second.stop_keeping_claims().await;
+
+    assert!(!stale.exists(), "the stale worktree was removed");
+    let branches = git(
+        &host.repos.clone,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    );
+    assert!(!branches.contains("feat/RUN-99-old"), "{branches}");
+    assert!(held.is_dir(), "the held job's worktree was left");
+    assert_eq!(
+        host.workshop.discarded.lock().unwrap().as_slice(),
+        ["feat/RUN-99-old".to_owned()],
+        "only the stale worktree was discarded"
+    );
+}

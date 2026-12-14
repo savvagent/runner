@@ -18,7 +18,9 @@ Savvagent only over the public MCP endpoint.
   timeline in `summary.json`, every write redacted of tokens).
 - `crates/runner-prepare/`: `savvagent-runner-prepare`, a job's worktree, bootstrap and baseline
   gate run, JUnit parsing and blame (design §6.3), and `scan_push`, the pre-push secret scan
-  over every object a push would send.
+  over every object a push would send. `lock.rs` is the per-clone lock its fetch, worktree and
+  branch steps take (slots share a clone), and `stale_worktrees` lists what a crashed runner
+  left, which the runner removes at startup.
 - `crates/savvagent-sandbox/`: the sandbox `Executor` every repo-code command runs through (slot
   uid, namespaces, egress allowlist, runner-side loopback services), and its
   `savvagent-sandbox-helper` binary. The README's "Sandbox" section covers the design and the

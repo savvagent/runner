@@ -1,6 +1,6 @@
 //! The runner: recovery, N slot loops and the review tasks, until told to stop.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,6 +9,7 @@ use savvagent_run_store::Phase;
 use savvagent_runner_config::{MAX_CONFIG_BYTES, RunnerConfig};
 use savvagent_runner_deliver::DeliveryRecord;
 use savvagent_runner_mcp::{ClaimHandle, DispatchError, Dispatcher, FailureKind, recover};
+use savvagent_runner_prepare::stale_worktrees;
 use savvagent_runner_supervisor::CommitIdentity;
 use tokio::sync::mpsc::{Sender, UnboundedSender, channel, unbounded_channel};
 use tokio::task::JoinSet;
@@ -126,6 +127,15 @@ impl Runner {
                     tracing::error!(job = %handle.job, why, "cannot resume a job in review");
                     abandon_review(&dispatcher, &repos, workshop, &handle).await;
                 }
+            }
+        }
+
+        // Recovery has resolved every claim it could: a worktree left for any other job is a
+        // crashed runner's. Removed before any slot claims work.
+        tokio::select! {
+            () = reap_worktrees(&dispatcher, &repos, &slots) => {}
+            () = &mut shutdown => {
+                return finish_result(finish(dispatcher, JoinSet::new(), reviews, None).await);
             }
         }
 
@@ -252,6 +262,68 @@ async fn finish(
             tracing::error!("the dispatcher is still in use; leaving the keeper running");
             false
         }
+    }
+}
+
+/// Removes, with their branches, the worktrees each clone records under the run store's root
+/// for jobs the claims state does not hold: what a runner that crashed (or was stopped mid-job)
+/// left. A worktree may belong to any slot's uid, so each slot's workshop is tried in turn
+/// until one removes it. Best effort: failures are logged and the runner starts anyway.
+async fn reap_worktrees(dispatcher: &Dispatcher, repos: &Arc<Vec<RepoTools>>, slots: &[SlotTools]) {
+    let held: HashSet<String> = dispatcher
+        .state()
+        .records()
+        .into_iter()
+        .map(|record| record.job)
+        .collect();
+    let root = dispatcher.store().root().to_path_buf();
+    let store = dispatcher.store().clone();
+    let repos = Arc::clone(repos);
+    let workshops: Vec<Arc<dyn Workshop>> = slots
+        .iter()
+        .map(|tools| Arc::clone(&tools.workshop))
+        .collect();
+    let reaped = tokio::task::spawn_blocking(move || {
+        for repo in repos.iter() {
+            let stale = match stale_worktrees(&repo.clone, &root, |job| held.contains(job)) {
+                Ok(stale) => stale,
+                Err(err) => {
+                    let err = one_line(&store.redact_text(&err.to_string()));
+                    tracing::warn!(repo = %repo.slug, error = %err, "cannot list the clone's worktrees");
+                    continue;
+                }
+            };
+            for left in stale {
+                let job = left.job.as_str();
+                let Some(branch) = left.branch else {
+                    tracing::warn!(job, "a stale worktree has no branch; left as it is");
+                    continue;
+                };
+                let mut last = None;
+                let removed = workshops.iter().any(|workshop| {
+                    match workshop.discard(&repo.clone, &left.worktree, &branch) {
+                        Ok(()) => true,
+                        Err(err) => {
+                            last = Some(err.to_string());
+                            false
+                        }
+                    }
+                });
+                if removed {
+                    tracing::info!(job, "removed the worktree a stopped runner left");
+                } else {
+                    let err = one_line(&store.redact_text(&last.unwrap_or_default()));
+                    tracing::warn!(job, error = %err, "could not remove the worktree a stopped runner left");
+                }
+            }
+        }
+    })
+    .await;
+    if let Err(err) = reaped {
+        tracing::error!(
+            kind = join_kind(&err),
+            "removing stale worktrees ended abnormally"
+        );
     }
 }
 

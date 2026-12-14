@@ -25,6 +25,10 @@ pub const CLAIM_REFUSAL_CODES: [&str; 5] = [
 /// Tower's code for a claim of a held job (SVC-310): a person has not released it yet.
 pub const JOB_HELD: &str = "job_held";
 
+/// JSON-RPC's "invalid params" error code. The MCP server answers it, with no Tower code, for
+/// arguments it cannot parse (an unknown field, a wrong type), before any tool runs.
+pub const INVALID_PARAMS: i64 = -32602;
+
 /// Why a tool call failed. Messages come from the server or the transport; none carries a
 /// request body or header, so no token.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -63,11 +67,31 @@ impl McpError {
         }
     }
 
-    /// Whether Tracker refused the request itself (`invalid_argument`): resending it unchanged
-    /// is refused again, so the caller notes it and goes on.
+    /// Whether Tracker refused the request itself: `invalid_argument`, or arguments the server
+    /// could not parse at all ([`INVALID_PARAMS`] with no Tower code). Resending it unchanged is
+    /// refused again, so the caller notes it and goes on.
     pub fn is_refusal(&self) -> bool {
-        matches!(self, Self::Rpc { kind: Some(kind), retriable: false, .. }
-            if kind == "invalid_argument")
+        match self {
+            Self::Rpc {
+                kind: Some(kind),
+                retriable: false,
+                ..
+            } => kind == "invalid_argument",
+            Self::Rpc {
+                code: INVALID_PARAMS,
+                kind: None,
+                retriable: false,
+                ..
+            } => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the server could not parse the arguments because it has no argument `name`
+    /// ([`INVALID_PARAMS`] naming it as an unknown field): a server older than the argument.
+    pub fn is_unknown_argument(&self, name: &str) -> bool {
+        matches!(self, Self::Rpc { code: INVALID_PARAMS, kind: None, message, .. }
+            if message.contains(&format!("unknown field `{name}`")))
     }
 
     /// Whether Tower said the claim is no longer the caller's ([`CLAIM_REFUSAL_CODES`]).
@@ -343,6 +367,37 @@ mod tests {
         assert!(race.is_transient() && !race.is_claim_refusal());
         let other = client.call_tool("x", json!({})).await.expect_err("other");
         assert!(!other.is_transient() && !other.is_claim_refusal());
+    }
+
+    #[tokio::test]
+    async fn arguments_the_server_cannot_parse_are_a_refusal() {
+        let (client, _) = client(vec![
+            json!({"jsonrpc": "2.0", "error": {"code": -32602, "message":
+                "failed to deserialize parameters: unknown field `hold`, expected one of `repo`"}}),
+            json!({"jsonrpc": "2.0", "error": {"code": -32602, "message":
+                "failed to deserialize parameters: invalid type: integer, expected a string"}}),
+            json!({"jsonrpc": "2.0", "error": {"code": -32602, "message": "unknown field `hold`",
+                "data": {"code": "not_claim_holder", "retriable": false}}}),
+            json!({"jsonrpc": "2.0", "error": {"code": -32603, "message": "unknown field `hold`"}}),
+        ]);
+        let unknown = client.call_tool("x", json!({})).await.expect_err("unknown");
+        assert!(unknown.is_refusal() && !unknown.is_transient());
+        assert!(unknown.is_unknown_argument("hold"));
+        assert!(!unknown.is_unknown_argument("repo"));
+        let mistyped = client
+            .call_tool("x", json!({}))
+            .await
+            .expect_err("mistyped");
+        assert!(mistyped.is_refusal() && !mistyped.is_unknown_argument("hold"));
+        // Tower's own refusal on the same JSON-RPC code is classed by its Tower code.
+        let tower = client.call_tool("x", json!({})).await.expect_err("tower");
+        assert!(!tower.is_refusal() && !tower.is_unknown_argument("hold"));
+        assert!(tower.is_claim_refusal());
+        let internal = client
+            .call_tool("x", json!({}))
+            .await
+            .expect_err("internal");
+        assert!(!internal.is_refusal() && !internal.is_unknown_argument("hold"));
     }
 
     #[test]
