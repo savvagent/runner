@@ -80,6 +80,13 @@ fn open_dirs(dir: &Path) -> Result<(), Problem> {
 /// production; a test's own temporary directory, so the test does not depend on who owns the
 /// directories above it, which in a user namespace is the overflow uid) down.
 fn trusted_path(from: &Path, path: &Path) -> Result<(), Problem> {
+    // A path outside `from` would leave nothing to check: refuse it rather than trust it.
+    if !path.starts_with(from) {
+        return Err(problem(
+            format!("{} is not under {}", path.display(), from.display()),
+            "pick another --claude-dir",
+        ));
+    }
     let uid = rustix::process::getuid().as_raw();
     let mut chain: Vec<&Path> = path
         .ancestors()
@@ -442,7 +449,30 @@ mod tests {
         let err = copy(Path::new("/"), &source, &link.join("claude"), supported)
             .expect_err("refused from /");
         assert!(err.what.contains("(on the way to"), "{}", err.what);
+        // Where everything above the temp directory is trusted (a host), it is the symlink.
+        if super::trusted_path(Path::new("/"), &root).is_ok() {
+            assert!(err.what.contains("a symlink"), "{}", err.what);
+            assert!(
+                err.what.contains(&link.display().to_string()),
+                "{}",
+                err.what
+            );
+        }
         assert!(!real.join("claude").exists());
+    }
+
+    #[test]
+    fn a_path_outside_the_trusted_root_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = fs::canonicalize(tmp.path()).expect("canonical");
+        let elsewhere = tempfile::tempdir().expect("tempdir");
+        let elsewhere = fs::canonicalize(elsewhere.path()).expect("canonical");
+        let source = root.join("claude");
+        fs::write(&source, b"x").expect("write");
+        let err = copy(&root, &source, &elsewhere.join("claude"), supported)
+            .expect_err("outside the root");
+        assert!(err.what.contains("is not under"), "{}", err.what);
+        assert!(!elsewhere.join("claude").exists());
     }
 
     /// A source that changes between its version being read and the copy is not installed.
