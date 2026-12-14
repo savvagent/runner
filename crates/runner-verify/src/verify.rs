@@ -693,7 +693,10 @@ impl Verifier {
         let instruction = format!(
             "The runner could not verify these acceptance checks:\n{}\n\nEvidence is accepted only \
              as one of:\n- {{\"test\": \"<id>\"}}: a test that passes (not skipped) in the quick \
-             gate;\n- {{\"command\": \"<name>\"}}: the name of an [evidence.commands] entry in \
+             gate, named by its id in the gate's JUnit report: its classname, `::`, then its name \
+             (with cargo-nextest `<binary id>::<test path>`, for example \
+             `my-crate::e2e::a_test`); several ids joined by `;` must all pass;\n- \
+             {{\"command\": \"<name>\"}}: the name of an [evidence.commands] entry in \
              .savvagent/runner.toml, which the runner runs itself (never a command line);\n- \
              {{\"file\": \"<path>\", \"symbol\": \"<name>\"}}: a file your change touches and a \
              name on a line it adds there.\nAdd what is missing (a test, usually), then write \

@@ -129,6 +129,13 @@ const REPORT_SCHEMA: &str = r#"{
                  "tried": "..."}
 }"#;
 
+/// How a test is named as evidence (RUN-62): the id the quick gate's JUnit report gives it.
+pub const TEST_ID_RULE: &str = "- A test id is the test's id in the quick gate's JUnit report: its \
+     classname, `::`, then its name. With cargo-nextest that is `<binary id>::<test path>`, for \
+     example `my-crate::e2e::a_test` for test `a_test` in integration test `e2e`, or \
+     `my-crate::parser::tests::a_test` for a unit test in the library. One test per check is \
+     enough; to name several, join their ids with `;`, and every one must pass.\n";
+
 impl Contract {
     /// The contract's Markdown, with rules and limits from the repo's `runner.toml`.
     pub fn render(&self, config: &RunnerConfig) -> String {
@@ -230,6 +237,7 @@ fn render_rules(out: &mut String, config: &RunnerConfig) {
          of your working directory, in this shape (leave out `escalation` unless you stop to ask \
          a person, for one of the reasons above):\n\n```json\n{REPORT_SCHEMA}\n```\n"
     ));
+    out.push_str(TEST_ID_RULE);
 }
 
 fn render_retry(out: &mut String, retry: &RetryContext, max_bytes: usize, label: &str) {

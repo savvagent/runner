@@ -128,6 +128,20 @@ fn fixed_rules_carry_human_only_reasons_and_the_fix_allowance() {
     assert!(none.contains("You may not stop to ask a person for anything."));
 }
 
+/// RUN-62: the report's rules say what a test id is, outside any data block.
+#[test]
+fn the_rules_say_what_a_test_id_is() {
+    let text = contract().render(&config(""));
+    let rules = outside_data(&text);
+    assert!(
+        rules.contains(savvagent_runner_agent::contract::TEST_ID_RULE),
+        "{rules}"
+    );
+    assert!(rules.contains("`<binary id>::<test path>`"), "{rules}");
+    assert!(rules.contains("`my-crate::e2e::a_test`"), "{rules}");
+    assert!(rules.contains("join their ids with `;`"), "{rules}");
+}
+
 #[test]
 fn the_default_human_only_list_is_rendered() {
     let text = contract().render(&config(""));

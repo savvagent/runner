@@ -504,8 +504,9 @@ The quick gate runs the tests with [cargo-nextest](https://nexte.st)'s `ci` prof
 `target/nextest/ci/junit.xml` (`gate.junit`) and the runner can confirm `{"test": id}` evidence
 and name a red baseline's failing tests. A test id is nextest's binary id and the test's path,
 joined by `::`: `savvagent-runner-config::config::bad_glob` for an integration test,
-`savvagent-runner-verify::evidence::tests::<name>` for a unit test. nextest runs no doctests, so
-the gate runs them first with `cargo test --doc`; the full gate and `just ci` stay on
+`savvagent-runner-verify::evidence::tests::<name>` for a unit test. Evidence may also name a
+test the way nextest prints it, with a space for the `::` after the binary id. nextest runs no
+doctests, so the gate runs them first with `cargo test --doc`; the full gate and `just ci` stay on
 `cargo test`. The runner's user needs cargo-nextest in its `~/.cargo/bin`
 (`cargo install --locked cargo-nextest@0.9.151`, once per host: the version the gate was written
 against). Without it, with one too old for the gate's `kind()` and `binary()` filters, or with a
@@ -814,7 +815,7 @@ account is never taken on trust:
    is reset away before delivery.
 6. `policy.max_diff_lines`, when set, caps the change against the base commit.
 7. Every acceptance check needs evidence the runner confirms itself: `{"test": id}` passed (not
-   skipped) in this gate run; `{"command": name}`, an `[evidence.commands]` entry the runner runs
+   skipped) in this gate run (several ids joined by `;` must all pass); `{"command": name}`, an `[evidence.commands]` entry the runner runs
    in the sandbox (a report never supplies a command line); or `{"file", "symbol"}`, a changed
    file with the symbol on a line the change adds. A check without it sends the agent back once,
    then becomes a `SPEC_AMBIGUOUS` decision escalation.

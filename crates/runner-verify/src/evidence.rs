@@ -14,6 +14,8 @@ use crate::tree::Diff;
 pub enum Proof {
     /// The test passed in this verify's gate run.
     Test(String),
+    /// Every one of these tests (two or more, named together) passed in this verify's gate run.
+    Tests(Vec<String>),
     /// The runner ran the named `[evidence.commands]` entry and it exited 0.
     Command(String),
     /// The file changed and the symbol is on a line the change adds to it.
@@ -107,13 +109,33 @@ pub fn check_evidence(
 
 fn prove(evidence: &Evidence, known: &Established<'_>) -> Result<Proof, Unverified> {
     match evidence {
-        Evidence::Test(id) => {
+        Evidence::Test(named) => {
             let tests = known.tests.ok_or(Unverified::NoTestResults)?;
-            match tests.outcome(id) {
-                Some(Outcome::Passed) => Ok(Proof::Test(id.clone())),
-                Some(Outcome::Skipped) => Err(Unverified::TestSkipped),
-                Some(Outcome::Failed) => Err(Unverified::TestFailed),
-                None => Err(Unverified::TestNotRun),
+            // The whole text first: a gate's JUnit id may itself contain the separator.
+            let whole = named.trim();
+            if let Some((id, outcome)) = find_test(tests, whole) {
+                return match outcome {
+                    Outcome::Passed => Ok(Proof::Test(id)),
+                    Outcome::Skipped => Err(Unverified::TestSkipped),
+                    Outcome::Failed => Err(Unverified::TestFailed),
+                };
+            }
+            let mut proved = Vec::new();
+            for id in whole.split(TEST_ID_SEPARATOR).map(str::trim) {
+                if id.is_empty() {
+                    continue;
+                }
+                let (id, outcome) = find_test(tests, id).ok_or(Unverified::TestNotRun)?;
+                match outcome {
+                    Outcome::Passed => proved.push(id),
+                    Outcome::Skipped => return Err(Unverified::TestSkipped),
+                    Outcome::Failed => return Err(Unverified::TestFailed),
+                }
+            }
+            match proved.len() {
+                0 => Err(Unverified::TestNotRun),
+                1 => Ok(Proof::Test(proved.remove(0))),
+                _ => Ok(Proof::Tests(proved)),
             }
         }
         Evidence::Command(name) => match known.commands.get(name) {
@@ -136,6 +158,24 @@ fn prove(evidence: &Evidence, known: &Established<'_>) -> Result<Proof, Unverifi
             }
         }
     }
+}
+
+/// What joins several test ids in one piece of test evidence: every one must pass.
+pub const TEST_ID_SEPARATOR: char = ';';
+
+/// The gate's result for test `id`, with the id as the gate's JUnit names it: `id` itself, or
+/// written the way cargo-nextest prints a test (`<binary id> <test path>`, one space), the JUnit
+/// id `<binary id>::<test path>`.
+fn find_test(tests: &TestResults, id: &str) -> Option<(String, Outcome)> {
+    if let Some(outcome) = tests.outcome(id) {
+        return Some((id.to_owned(), outcome));
+    }
+    let (binary, test) = id.split_once(' ')?;
+    if binary.is_empty() || test.is_empty() || test.contains(char::is_whitespace) {
+        return None;
+    }
+    let junit = format!("{binary}::{test}");
+    tests.outcome(&junit).map(|outcome| (junit, outcome))
 }
 
 /// Whether `word` occurs in `line` with no identifier character right before or after it.
@@ -227,6 +267,57 @@ mod tests {
             let report = [entry("AC-1", evidence.clone())];
             let got = check_evidence(&["AC-1".to_owned()], &report, &known);
             assert_eq!(got[0].outcome, want, "{evidence:?}");
+        }
+        // RUN-62: nextest's printed form names the same tests.
+        let nextest = parse_junit(
+            br#"<testsuite><testcase classname="pkg::e2e" name="works"/><testcase classname="pkg::e2e" name="skips"><skipped/></testcase><testcase classname="pkg" name="m::tests::fails"><failure/></testcase><testcase classname="pkg" name="m::tests::passes"/><testcase name="param[a;b]"/><testcase name="spaced name"/><testcase classname="spaced" name="name"><failure/></testcase></testsuite>"#,
+        )
+        .expect("junit");
+        let known_nextest = Established {
+            tests: Some(&nextest),
+            ..known
+        };
+        let cases = [
+            ("pkg::e2e::works", Ok(Proof::Test("pkg::e2e::works".into()))),
+            ("pkg::e2e works", Ok(Proof::Test("pkg::e2e::works".into()))),
+            (
+                " pkg::e2e works ",
+                Ok(Proof::Test("pkg::e2e::works".into())),
+            ),
+            ("pkg::e2e skips", Err(Unverified::TestSkipped)),
+            ("pkg m::tests::fails", Err(Unverified::TestFailed)),
+            ("pkg::e2e nope", Err(Unverified::TestNotRun)),
+            ("pkg::e2e  works", Err(Unverified::TestNotRun)),
+            ("pkg::e2e works now", Err(Unverified::TestNotRun)),
+            ("works", Err(Unverified::TestNotRun)),
+            // Several tests: every one must pass, and the first that doesn't says why.
+            (
+                "pkg::e2e works; pkg m::tests::passes",
+                Ok(Proof::Tests(vec![
+                    "pkg::e2e::works".into(),
+                    "pkg::m::tests::passes".into(),
+                ])),
+            ),
+            // A JUnit id that holds the separator or a space is matched whole, as written.
+            ("param[a;b]", Ok(Proof::Test("param[a;b]".into()))),
+            ("spaced name", Ok(Proof::Test("spaced name".into()))),
+            ("pkg::e2e works; pkg::e2e nope", Err(Unverified::TestNotRun)),
+            (
+                "pkg::e2e works;pkg::e2e skips",
+                Err(Unverified::TestSkipped),
+            ),
+            (
+                "pkg m::tests::fails; pkg::e2e works",
+                Err(Unverified::TestFailed),
+            ),
+            ("pkg::e2e works;", Ok(Proof::Test("pkg::e2e::works".into()))),
+            (" ; ", Err(Unverified::TestNotRun)),
+            ("", Err(Unverified::TestNotRun)),
+        ];
+        for (named, want) in cases {
+            let report = [entry("AC-1", Evidence::Test(named.into()))];
+            let got = check_evidence(&["AC-1".to_owned()], &report, &known_nextest);
+            assert_eq!(got[0].outcome, want, "{named:?}");
         }
         // A missing entry, and an entry for an id the issue doesn't have.
         let report = [entry("AC-9", Evidence::Test("ok".into()))];
