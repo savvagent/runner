@@ -112,6 +112,9 @@ struct Inner {
     minted: u64,
     filed: u64,
     duplicate_titles: Vec<String>,
+    /// (tool, argument) pairs the server has no such argument for: a call carrying one is
+    /// answered as the MCP server answers arguments it cannot parse.
+    unknown_arguments: Vec<(String, String)>,
     contexts: HashMap<String, Value>,
     /// `whoami`'s token scopes; `None` answers every scope the runner asks for.
     scopes: Option<Vec<String>>,
@@ -440,6 +443,15 @@ impl FakeTower {
         self.lock().omit_token.push(job.to_owned());
     }
 
+    /// Have no argument `argument` on tool `name`, like a server from before it: a call that
+    /// carries it is answered JSON-RPC invalid params with no Tower code, as the MCP server
+    /// answers an unknown field, and does nothing.
+    pub fn without_argument(&self, name: &str, argument: &str) {
+        self.lock()
+            .unknown_arguments
+            .push((name.to_owned(), argument.to_owned()));
+    }
+
     /// Answer `file_issue` with `title` as a duplicate of an open issue.
     pub fn duplicate_title(&self, title: &str) {
         self.lock().duplicate_titles.push(title.to_owned());
@@ -658,6 +670,22 @@ impl FakeTower {
                     at: Instant::now(),
                     reached: true,
                 });
+                let unknown = inner.unknown_arguments.iter().find(|(name, argument)| {
+                    *name == tool && args.get(argument).is_some_and(|v| !v.is_null())
+                });
+                if let Some((_, argument)) = unknown {
+                    return Ok(Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": crate::client::INVALID_PARAMS,
+                            "message": format!(
+                                "failed to deserialize parameters: unknown field `{argument}`, \
+                                 expected one of `repo`, `title`"
+                            ),
+                        },
+                    })));
+                }
                 inner.call(&tool, &args).map(|value| {
                     json!({
                         "structuredContent": value,

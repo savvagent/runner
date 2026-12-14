@@ -859,7 +859,10 @@ pull request as the final check. A gate that exits 0 without a usable JUnit file
    freeing the slot.
 6. The evidence for each acceptance check, the agent's follow-ups (each new one held by a
    decision escalation until a person triages it) and a note go to Tracker, resumably from the
-   run's `delivery.json`.
+   run's `delivery.json`. Each follow-up is filed with a Tower hold, so its job is not ready
+   until a person releases it; a Tower that has no `hold` argument yet (before SVC-310) gets it
+   again without one, and its job is then claimable at once. A follow-up Tracker refuses, or
+   whose arguments it cannot parse, is noted and skipped, never retried.
 7. The watcher reads the PR every `handoff.poll_minutes` (5). Merged: the merge SHA is recorded on
    each check, the run is `done`, and the job is handed on by `handoff.after_merge`
    (`await_deploy`, or `close_issue`). Closed unmerged: the job fails `OTHER`, "PR closed by
