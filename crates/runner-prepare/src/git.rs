@@ -33,12 +33,16 @@ const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(600);
 #[derive(Debug, Clone)]
 pub(crate) struct Git {
     repo: PathBuf,
+    /// `GIT_INDEX_FILE`, for [`Git::export_tree`]: an index of the runner's own, never the
+    /// clone's.
+    index: Option<PathBuf>,
 }
 
 impl Git {
     pub(crate) fn new(repo: &Path) -> Self {
         Self {
             repo: repo.to_path_buf(),
+            index: None,
         }
     }
 
@@ -82,22 +86,25 @@ impl Git {
             // Objects are what they are: a replace ref or a grafts file must not make git show
             // the runner (the pre-push scan, say) a different object than a push sends.
             .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_GRAFT_FILE", "/dev/null")
-            .args([
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "http.lowSpeedLimit=1000",
-                "-c",
-                "http.lowSpeedTime=60",
-            ])
-            .arg("-C")
-            .arg(&self.repo)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .env("GIT_GRAFT_FILE", "/dev/null");
+        if let Some(index) = &self.index {
+            cmd.env("GIT_INDEX_FILE", index);
+        }
+        cmd.args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "http.lowSpeedLimit=1000",
+            "-c",
+            "http.lowSpeedTime=60",
+        ])
+        .arg("-C")
+        .arg(&self.repo)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
         cmd
     }
 
@@ -244,6 +251,32 @@ impl Git {
         self.run_for(
             "fetch",
             ["fetch", "--no-tags", "--quiet", remote, &refspec],
+            GIT_NETWORK_TIMEOUT,
+        )
+        .map(drop)
+    }
+
+    /// Writes `commit`'s tree into the empty directory `dest`, through a throwaway index at
+    /// `index` (`read-tree`, then `checkout-index --prefix`): the clone's own index, HEAD and
+    /// worktrees are untouched.
+    pub(crate) fn export_tree(
+        &self,
+        commit: &str,
+        index: &Path,
+        dest: &Path,
+    ) -> Result<(), PrepareError> {
+        let git = Self {
+            repo: self.repo.clone(),
+            index: Some(index.to_path_buf()),
+        };
+        git.run("read-tree", ["read-tree", commit])?;
+        let mut prefix = dest.as_os_str().to_owned();
+        prefix.push("/");
+        let mut arg = std::ffi::OsString::from("--prefix=");
+        arg.push(prefix);
+        git.run_for(
+            "checkout-index",
+            [OsStr::new("checkout-index"), OsStr::new("-a"), &arg],
             GIT_NETWORK_TIMEOUT,
         )
         .map(drop)
@@ -452,7 +485,7 @@ fn git_failure(action: &'static str, status: ExitStatus, stderr: &[u8]) -> Prepa
 }
 
 /// SIGKILL to the process group git leads (it was started with `process_group(0)`).
-fn kill_group(child: &Child) {
+pub(crate) fn kill_group(child: &Child) {
     if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
         let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
     }

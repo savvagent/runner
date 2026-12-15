@@ -239,13 +239,15 @@ fn runner_error(source: &str) -> String {
     format!("runner error: {source}")
 }
 
-/// Empties the job's cache, at the same path `cache` the gates' variables name, before a gate.
+/// Empties the job's cache, at the same path `cache` the gates' variables name, before a gate;
+/// with `seed`, it then holds fresh copies of the seed's crates.
 fn fresh_cache(
     workshop: &dyn crate::Workshop,
     run: &Run,
     cache: &std::path::Path,
+    seed: Option<&crate::CacheSeed>,
 ) -> Result<(), String> {
-    match workshop.job_cache(run) {
+    match workshop.job_cache(run, seed) {
         Ok(fresh) if fresh == cache => Ok(()),
         Ok(fresh) => Err(format!(
             "the job's cache moved from {} to {}",
@@ -545,9 +547,22 @@ impl Pipeline {
         if self.lost() {
             return Ended::Lost;
         }
+        // The crate seed, when the repository has one: filled by the runner, outside the
+        // sandbox, from the base commit, before prepare and before the first job cache. A
+        // failure is a warning: the caches then start empty.
+        let seed = self.repo.crate_seed.as_ref().and_then(|seed| {
+            crate::crate_seed::refill(
+                seed,
+                &self.repo.clone,
+                &self.repo.remote,
+                &self.repo.default_branch,
+                self.repo.sandbox.cargo_home_in_job_cache(),
+                &self.job,
+            )
+        });
         // The job's cache first: the repository's commands may keep a tool's cache in it (a
         // `{job_cache}` variable of the host configuration), from the bootstrap on.
-        let cache = match workshop.job_cache(run) {
+        let cache = match workshop.job_cache(run, seed.as_ref()) {
             Ok(cache) => cache,
             Err(err) => return self.tool_error("prepare", &err),
         };
@@ -737,7 +752,7 @@ impl Pipeline {
                 // The agent could write the job's cache (it is in the slot's home), and nothing
                 // it leaves there shows in the diff: a cargo config with a `rustc-wrapper`, an
                 // edited crate source. So each gate starts from an empty cache.
-                if let Err(err) = fresh_cache(&**workshop, run, &cache) {
+                if let Err(err) = fresh_cache(&**workshop, run, &cache, seed.as_ref()) {
                     return self.tool_error("verify", &err);
                 }
                 let mut sandbox = workshop.gate_sandbox(&command);
@@ -835,7 +850,7 @@ impl Pipeline {
                 self.progress(None);
                 // The verify gate ran the agent's code (its tests, a `build.rs`) as the slot,
                 // with the same cache: what it wrote there must not steer the full gate either.
-                if let Err(err) = fresh_cache(&**workshop, run, &cache) {
+                if let Err(err) = fresh_cache(&**workshop, run, &cache, seed.as_ref()) {
                     return self.tool_error("deliver", &err);
                 }
                 let mut gate = workshop.full_gate(&command);

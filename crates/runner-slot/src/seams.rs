@@ -19,6 +19,7 @@ use savvagent_runner_supervisor::Handoff;
 use savvagent_runner_verify::{ExecutorSandbox, GateSandbox};
 use savvagent_sandbox::Executor;
 
+use crate::crate_seed::{CacheSeed, CrateSeed};
 use crate::sandbox::RepoSandbox;
 
 /// What [`Workshop::prepare`] is asked: [`PrepareRequest`], with the job's own sandbox command
@@ -104,7 +105,11 @@ pub trait Workshop: Send + Sync {
     /// configuration. Removed with [`Workshop::release_agent_home`]. Any leftover is replaced,
     /// at the same path: the pipeline calls it again before each gate (verify, then the full
     /// gate), so no gate reads what the agent, or the code an earlier gate ran, wrote there.
-    fn job_cache(&self, run: &Run) -> Result<PathBuf, HomeError>;
+    ///
+    /// With `seed` (the repository's crate seed, filled), the fresh directory gets copies of
+    /// the seed's `.crate` files before the slot is handed it, so the slot owns the copies and
+    /// nothing it does to them reaches the seed. A failed copy leaves it empty.
+    fn job_cache(&self, run: &Run, seed: Option<&CacheSeed>) -> Result<PathBuf, HomeError>;
     /// Removes `home` (made by [`Workshop::agent_home`]) at the end of the job.
     fn release_agent_home(&self, home: &Path) -> Result<(), HomeError>;
     /// Takes back and removes everything under the slot's home: what an earlier runner (or a
@@ -129,13 +134,18 @@ impl ExecutorWorkshop {
         &self.exec
     }
 
-    /// `name` under the slot's home, empty and owned by the slot; any leftover is replaced.
-    fn fresh_slot_dir(&self, name: &str) -> Result<PathBuf, HomeError> {
+    /// `name` under the slot's home, owned by the slot; any leftover is replaced. Empty, or
+    /// holding copies of `seed`'s crates, made by the runner before the directory and all in it
+    /// are handed to the slot.
+    fn fresh_slot_dir(&self, name: &str, seed: Option<&CacheSeed>) -> Result<PathBuf, HomeError> {
         let dir = self.exec.config().slot_home.join(name);
         if std::fs::symlink_metadata(&dir).is_ok() {
             self.release_agent_home(&dir)?;
         }
         std::fs::create_dir_all(&dir)?;
+        if let Some(seed) = seed {
+            seed.fill(&dir);
+        }
         self.exec.prepare_home(&dir)?;
         Ok(dir)
     }
@@ -239,12 +249,12 @@ impl Workshop for ExecutorWorkshop {
 
     /// `<slot home>/<job>`, handed to the slot: under the slot's home, so the sandbox sees it.
     fn agent_home(&self, run: &Run) -> Result<PathBuf, HomeError> {
-        self.fresh_slot_dir(run.job())
+        self.fresh_slot_dir(run.job(), None)
     }
 
     /// `<job>.cache`: a job id is `[A-Za-z0-9][A-Za-z0-9_-]*`, so it never names an agent home.
-    fn job_cache(&self, run: &Run) -> Result<PathBuf, HomeError> {
-        self.fresh_slot_dir(&format!("{}.cache", run.job()))
+    fn job_cache(&self, run: &Run, seed: Option<&CacheSeed>) -> Result<PathBuf, HomeError> {
+        self.fresh_slot_dir(&format!("{}.cache", run.job()), seed)
     }
 
     fn release_agent_home(&self, home: &Path) -> Result<(), HomeError> {
@@ -309,6 +319,8 @@ pub struct RepoTools {
     /// Egress, read-only directories and variables for every command of this repository's jobs
     /// (bootstrap, gates, evidence and the agent), from the operator's host configuration.
     pub sandbox: RepoSandbox,
+    /// The repository's crate seed, when the host configuration opts it in (off by default).
+    pub crate_seed: Option<CrateSeed>,
 }
 
 impl std::fmt::Debug for RepoTools {
@@ -319,6 +331,7 @@ impl std::fmt::Debug for RepoTools {
             .field("remote", &self.remote)
             .field("default_branch", &self.default_branch)
             .field("sandbox", &self.sandbox)
+            .field("crate_seed", &self.crate_seed)
             .finish_non_exhaustive()
     }
 }

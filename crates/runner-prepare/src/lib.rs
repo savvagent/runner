@@ -22,6 +22,7 @@ mod junit;
 mod lock;
 mod prepare;
 mod scan;
+mod seed;
 
 pub use branch::{
     BranchInputs, IssueType, MAX_BRANCH_BYTES, MAX_SLUG_BYTES, render_branch, validate_branch_name,
@@ -41,4 +42,8 @@ pub use prepare::{
 pub use scan::{
     MAX_SCAN_OBJECT_BYTES, MAX_SCAN_OBJECTS, MAX_SCAN_TOTAL_BYTES, ObjectKind, SCAN_DEADLINE,
     SecretFinding, scan_push,
+};
+pub use seed::{
+    FILL_TIMEOUT, Filled, REGISTRY_CACHE, SeedError, SeedFill, copy_crate_seed, fill_command,
+    fill_crate_seed,
 };

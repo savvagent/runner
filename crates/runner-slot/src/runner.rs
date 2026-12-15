@@ -816,6 +816,7 @@ mod tests {
         fn job_cache(
             &self,
             _: &savvagent_run_store::Run,
+            _: Option<&crate::CacheSeed>,
         ) -> Result<std::path::PathBuf, crate::HomeError> {
             unimplemented!()
         }

@@ -21,6 +21,8 @@ Savvagent only over the public MCP endpoint.
   over every object a push would send. `lock.rs` is the per-clone lock its fetch, worktree and
   branch steps take (slots share a clone), and `stale_worktrees` lists what a crashed runner
   left, which the runner removes at startup.
+  `seed.rs` fills a repository's crate seed (`cargo fetch --locked` on the base commit, as the
+  runner) and copies its `.crate` files into a fresh job cache (`crate_seed = true`).
 - `crates/savvagent-sandbox/`: the sandbox `Executor` every repo-code command runs through (slot
   uid, namespaces, egress allowlist, runner-side loopback services), and its
   `savvagent-sandbox-helper` binary. The README's "Sandbox" section covers the design and the

@@ -2259,3 +2259,161 @@ async fn a_stale_worktree_of_a_slot_no_longer_configured_is_left_whole() {
     assert!(!mine.exists(), "the runner's own stale tree was removed");
     assert!(!branches.contains("feat/RUN-96-mine"), "{branches}");
 }
+
+/// The `.crate` files the seed tests' `Cargo.lock` locks, in the index cargo names for
+/// crates.io.
+const SEED_INDEX: &str = "index.crates.io-1949cf8c6b5b557f";
+const SEED_LOCK: &str = "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"b\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+
+/// Commits `SEED_LOCK` to the base, and gives the host a crate seed filled by a fake `cargo`
+/// that "downloads" what the lock names (or fails, with `fails`), logging each run.
+fn seeded_host(fails: bool) -> (Host, PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let host = Host::new("");
+    let clone = &host.repos.clone;
+    std::fs::write(clone.join("Cargo.lock"), SEED_LOCK).unwrap();
+    git(clone, &["add", "-A"]);
+    git(clone, &["commit", "-q", "-m", "lock"]);
+    git(clone, &["push", "-q", "origin", "main"]);
+    let bin = host.tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = host.tmp.path().join("cargo.log");
+    let exit = if fails {
+        "echo 'error: no network' >&2; exit 101\n"
+    } else {
+        ""
+    };
+    std::fs::write(
+        bin.join("cargo"),
+        format!(
+            "#!/bin/sh\necho \"$*\" >> {log}\n{exit}d=\"$CARGO_HOME/registry/cache/{SEED_INDEX}\"\n\
+             mkdir -p \"$d\"\nfor c in a-1.0.0 b-2.0.0; do printf 'crate %s' $c > \"$d/$c.crate\"; done\n",
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("cargo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let seed = host.state_dir().join("crate-seeds").join("repo");
+    *host.crate_seed.lock().unwrap() = Some(savvagent_runner_slot::CrateSeed {
+        dir: seed.clone(),
+        cargo: bin.join("cargo"),
+        path: "/usr/local/bin:/usr/bin:/bin".into(),
+    });
+    *host.sandbox.lock().unwrap() = RepoSandbox {
+        env: vec![("CARGO_HOME".into(), EnvValue::InJobCache("cargo".into()))],
+        ..RepoSandbox::default()
+    };
+    (host, seed, log)
+}
+
+/// Runs `job-1` to delivery, with the agent and the quick gate each planting a cargo config in
+/// the job's cache.
+async fn deliver_planting(host: &Host) {
+    host.add_job("job-1", "RUN-77");
+    let planted = "[build]\nrustc-wrapper = \"/bin/true\"\n";
+    host.adapter
+        .script("job-1", [Script::delivers().planting_cargo_config(planted)]);
+    *host.workshop.quick_plants.lock().unwrap() = Some(planted.to_owned());
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("awaiting-deploy")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+    assert_eq!(host.phase("job-1"), Phase::Done);
+}
+
+/// Every file under `dir`, sorted.
+fn files_under(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                dirs.push(entry.path());
+            } else {
+                out.push(entry.path());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// AC-1: a repository without a crate seed (the default) gets an empty job cache before
+/// every gate, as before.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_unconfigured_repository_gets_an_empty_job_cache() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-77");
+    host.adapter.script("job-1", [Script::delivers()]);
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("awaiting-deploy")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+    assert!(!host.state_dir().join("crate-seeds").exists());
+    let seen = host.workshop.cache_seen.lock().unwrap().clone();
+    let gates: Vec<&str> = seen.iter().map(|(gate, _)| *gate).collect();
+    assert_eq!(gates, ["quick", "full"]);
+    for (gate, files) in &seen {
+        assert!(files.is_empty(), "{gate}: {files:?}");
+    }
+}
+
+/// AC-2: with a crate seed, the first job cache and each reset before the verify and full
+/// gates hold copies of the seed's crates (and only them: what the agent and the quick gate
+/// planted is gone), and the seed is unchanged by anything written in the job's cache. AC-3:
+/// the seed was filled once, by `cargo fetch --locked`, before prepare.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_seeded_repository_gets_the_seeds_crates_in_every_fresh_job_cache() {
+    let (host, seed, log) = seeded_host(false);
+    deliver_planting(&host).await;
+
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "fetch --locked\n");
+    let seed_files = files_under(&seed.join("cargo"));
+    let crates = |root: &std::path::Path| -> Vec<PathBuf> {
+        ["a-1.0.0.crate", "b-2.0.0.crate"]
+            .iter()
+            .map(|c| root.join("registry/cache").join(SEED_INDEX).join(c))
+            .collect()
+    };
+    assert_eq!(seed_files, crates(&seed.join("cargo")));
+    for file in &seed_files {
+        let name = file.file_stem().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            format!("crate {name}")
+        );
+    }
+    let events = host.workshop.events.lock().unwrap().clone();
+    assert_eq!(
+        events.iter().filter(|e| *e == "job_cache:job-1").count(),
+        3,
+        "{events:?}"
+    );
+    let cargo_home = host.workshop.home_root().join("job-1.cache/cargo");
+    let seen = host.workshop.cache_seen.lock().unwrap().clone();
+    let gates: Vec<&str> = seen.iter().map(|(gate, _)| *gate).collect();
+    assert_eq!(gates, ["quick", "full"]);
+    for (gate, files) in &seen {
+        let mut files = files.clone();
+        files.sort();
+        assert_eq!(files, crates(&cargo_home), "{gate}");
+    }
+}
+
+/// AC-5: a failed fill is a warning; the job goes on, every gate with an empty job cache.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_failed_seed_fill_leaves_the_job_cache_empty_and_the_job_goes_on() {
+    let (host, seed, log) = seeded_host(true);
+    deliver_planting(&host).await;
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "fetch --locked\n");
+    assert!(files_under(&seed.join("cargo")).is_empty());
+    let seen = host.workshop.cache_seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    for (gate, files) in &seen {
+        assert!(files.is_empty(), "{gate}: {files:?}");
+    }
+}

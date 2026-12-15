@@ -33,8 +33,8 @@ use savvagent_runner_prepare::{
     render_branch,
 };
 use savvagent_runner_slot::{
-    HomeError, PrepareInputs, RepoSandbox, RepoTools, Runner, RunnerError, RunnerSettings,
-    SlotTools, TreeOwner, Workshop,
+    CacheSeed, CrateSeed, HomeError, PrepareInputs, RepoSandbox, RepoTools, Runner, RunnerError,
+    RunnerSettings, SlotTools, TreeOwner, Workshop,
 };
 use savvagent_runner_supervisor::{CommitIdentity, Handoff, NoHandoff};
 use savvagent_runner_verify::{CommandRun, GateSandbox, VerifyError};
@@ -483,7 +483,7 @@ impl Workshop for FakeWorkshop {
         })
     }
 
-    fn job_cache(&self, run: &Run) -> Result<PathBuf, HomeError> {
+    fn job_cache(&self, run: &Run, seed: Option<&CacheSeed>) -> Result<PathBuf, HomeError> {
         self.events
             .lock()
             .unwrap()
@@ -494,6 +494,10 @@ impl Workshop for FakeWorkshop {
             fs::remove_dir_all(&cache)?;
         }
         fs::create_dir_all(&cache)?;
+        // Seeded as the real one is: copies made before the cache is handed on.
+        if let Some(seed) = seed {
+            seed.fill(&cache);
+        }
         Ok(cache)
     }
 
@@ -1194,6 +1198,8 @@ pub struct Host {
     pub forge: Arc<FakeForge>,
     /// The repository's sandbox settings, as the host configuration would give them.
     pub sandbox: Mutex<RepoSandbox>,
+    /// The repository's crate seed, as the host configuration would give it (none by default).
+    pub crate_seed: Mutex<Option<CrateSeed>>,
 }
 
 impl Host {
@@ -1212,6 +1218,7 @@ impl Host {
             adapter,
             forge,
             sandbox: Mutex::new(RepoSandbox::default()),
+            crate_seed: Mutex::new(None),
         }
     }
 
@@ -1308,6 +1315,7 @@ impl Host {
                 pusher: Arc::new(GitPusher::new(&self.repos.clone, "origin").unwrap()),
                 forge: self.forge.clone(),
                 sandbox: self.sandbox.lock().unwrap().clone(),
+                crate_seed: self.crate_seed.lock().unwrap().clone(),
             }],
             slots: workshops
                 .into_iter()
