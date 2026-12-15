@@ -10,7 +10,10 @@
 //! job sees what an earlier one left. An agent that could not be stopped keeps its home until
 //! the next start's sweep. Once recovery is done, and still before any claim, the worktrees an
 //! earlier runner left in a clone (`<store root>/<job>/wt`) for jobs the claims state no longer
-//! holds are removed with their branches (`savvagent_runner_prepare::stale_worktrees`).
+//! holds are removed with their branches (`savvagent_runner_prepare::stale_worktrees`), each
+//! through the workshop of the slot it was handed to (`Workshop::worktree_owner`); one whose
+//! slot this runner no longer has is left whole, with a warning. A shutdown stops the reap
+//! between worktrees.
 //!
 //! # A job's life
 //!
@@ -93,4 +96,6 @@ pub use job::{JobEnd, JobEnv, RunnerSettings, run_job};
 pub use review::{MAX_REVIEW_FAILURES, RETRY_WAIT, ReviewTask};
 pub use runner::{CLAIM_RETRY_WAIT, Runner, RunnerError};
 pub use sandbox::{EnvValue, RepoSandbox};
-pub use seams::{ExecutorWorkshop, HomeError, PrepareInputs, RepoTools, SlotTools, Workshop};
+pub use seams::{
+    ExecutorWorkshop, HomeError, PrepareInputs, RepoTools, SlotTools, TreeOwner, Workshop,
+};

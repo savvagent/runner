@@ -33,7 +33,7 @@ use savvagent_runner_prepare::{
 };
 use savvagent_runner_slot::{
     HomeError, PrepareInputs, RepoSandbox, RepoTools, Runner, RunnerError, RunnerSettings,
-    SlotTools, Workshop,
+    SlotTools, TreeOwner, Workshop,
 };
 use savvagent_runner_supervisor::{CommitIdentity, Handoff, NoHandoff};
 use savvagent_runner_verify::{CommandRun, GateSandbox, VerifyError};
@@ -229,6 +229,9 @@ fn junit(outcome: Quick) -> TestResults {
 
 /// A [`Workshop`] over git alone: a real worktree of the clone, scripted gates, no sandbox.
 pub struct FakeWorkshop {
+    /// The slot this workshop is: a worktree whose [`OWNER_MARKER`] names another slot is not
+    /// its to take back.
+    pub slot: u32,
     /// Serializes git on the clone.
     git: Mutex<()>,
     home_root: PathBuf,
@@ -241,6 +244,8 @@ pub struct FakeWorkshop {
     /// The hanging gates running now.
     pub gates_hanging: Arc<AtomicUsize>,
     pub discarded: Mutex<Vec<String>>,
+    /// Every `discard` call, made or refused, by branch.
+    pub discard_calls: Mutex<Vec<String>>,
     pub homes_released: Mutex<Vec<PathBuf>>,
     /// The job caches released, apart from the homes.
     pub caches_released: Mutex<Vec<PathBuf>>,
@@ -250,11 +255,21 @@ pub struct FakeWorkshop {
     pub commands: Mutex<Vec<(&'static str, SandboxCommand)>>,
 }
 
+/// A file in a worktree naming the slot it was handed to (in place of file ownership, which a
+/// test cannot change): absent, the tree is the runner's.
+pub const OWNER_MARKER: &str = ".fake-slot-owner";
+
 impl FakeWorkshop {
     pub fn new(dir: &Path) -> Arc<Self> {
+        Self::for_slot(dir, 1)
+    }
+
+    /// Slot `slot`'s workshop, its homes under `dir`.
+    pub fn for_slot(dir: &Path, slot: u32) -> Arc<Self> {
         let home_root = dir.join("homes");
         fs::create_dir_all(&home_root).unwrap();
         Arc::new(Self {
+            slot,
             git: Mutex::new(()),
             home_root,
             quick: Mutex::new(VecDeque::new()),
@@ -263,6 +278,7 @@ impl FakeWorkshop {
             gate_ends: Arc::new(Mutex::new(Vec::new())),
             gates_hanging: Arc::new(AtomicUsize::new(0)),
             discarded: Mutex::new(Vec::new()),
+            discard_calls: Mutex::new(Vec::new()),
             homes_released: Mutex::new(Vec::new()),
             caches_released: Mutex::new(Vec::new()),
             events: Mutex::new(Vec::new()),
@@ -284,6 +300,13 @@ impl FakeWorkshop {
             .filter(|e| *e == "sweep")
             .count()
     }
+}
+
+/// The slot [`OWNER_MARKER`] names in `worktree`, if any.
+fn marked_owner(worktree: &Path) -> Option<u32> {
+    fs::read_to_string(worktree.join(OWNER_MARKER))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
 }
 
 fn git_error(detail: String) -> PrepareError {
@@ -346,6 +369,16 @@ impl Workshop for FakeWorkshop {
     }
 
     fn discard(&self, repo: &Path, worktree: &Path, branch: &str) -> Result<(), PrepareError> {
+        self.discard_calls.lock().unwrap().push(branch.to_owned());
+        // Taking the tree back: only its own slot can, and nothing else runs if it cannot.
+        if let Some(owner) = marked_owner(worktree)
+            && owner != self.slot
+        {
+            return Err(PrepareError::Git {
+                action: "fake reclaim",
+                detail: format!("the tree is slot {owner}'s, not slot {}'s", self.slot),
+            });
+        }
         let _guard = self.git.lock().unwrap();
         if worktree.exists() {
             try_git(
@@ -363,6 +396,15 @@ impl Workshop for FakeWorkshop {
         try_git(repo, &["branch", "-D", branch]).map_err(git_error)?;
         self.discarded.lock().unwrap().push(branch.to_owned());
         Ok(())
+    }
+
+    fn worktree_owner(&self, worktree: &Path) -> std::io::Result<TreeOwner> {
+        fs::symlink_metadata(worktree)?;
+        Ok(match marked_owner(worktree) {
+            None => TreeOwner::Runner,
+            Some(owner) if owner == self.slot => TreeOwner::ThisSlot,
+            Some(_) => TreeOwner::Other,
+        })
     }
 
     fn handoff(&self) -> Arc<dyn Handoff> {
@@ -1135,6 +1177,13 @@ impl Host {
 
     /// Starts a runner with `slots` slots on this host's state and store.
     pub async fn start(&self, slots: u32, drain: Duration) -> Running {
+        self.start_with(vec![self.workshop.clone(); slots as usize], drain)
+            .await
+    }
+
+    /// Starts a runner with one slot per workshop: `workshops[i]` is slot `i + 1`'s.
+    pub async fn start_with(&self, workshops: Vec<Arc<FakeWorkshop>>, drain: Duration) -> Running {
+        let slots = u32::try_from(workshops.len()).unwrap();
         let api = Arc::new(TowerApi::new(McpClient::new(self.fake.transport())));
         let dispatcher = Dispatcher::start(
             api,
@@ -1149,10 +1198,6 @@ impl Host {
         )
         .await
         .unwrap();
-        let tools = SlotTools {
-            workshop: self.workshop.clone(),
-            adapter: self.adapter.clone(),
-        };
         let runner = Runner {
             dispatcher: Arc::new(dispatcher),
             repos: vec![RepoTools {
@@ -1164,7 +1209,13 @@ impl Host {
                 forge: self.forge.clone(),
                 sandbox: self.sandbox.lock().unwrap().clone(),
             }],
-            slots: vec![tools; slots as usize],
+            slots: workshops
+                .into_iter()
+                .map(|workshop| SlotTools {
+                    workshop,
+                    adapter: self.adapter.clone(),
+                })
+                .collect(),
             identity: identity(),
             settings: RunnerSettings { drain },
             credential_notice: CREDENTIAL_NOTICE.to_owned(),
