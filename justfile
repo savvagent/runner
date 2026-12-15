@@ -11,6 +11,8 @@ clippy:
 test:
     cargo build --workspace --locked
     cargo test --workspace --locked
+    # The sandbox-host tests of runner-slot, ignored in the runner's sandboxed gates (RUN-68).
+    cargo test -p savvagent-runner-slot --test sandbox_host --locked -- --ignored
 
 # Dependency advisories, licenses, bans and sources, per deny.toml. Needs cargo-deny 0.22.2:
 # `cargo install --locked cargo-deny@0.22.2`.
