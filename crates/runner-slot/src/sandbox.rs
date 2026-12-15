@@ -12,6 +12,16 @@ use std::path::{Path, PathBuf};
 use savvagent_runner_prepare::SandboxCommand;
 use savvagent_sandbox::{DEFAULT_PATH, EgressAllowlist, EnvPolicy};
 
+/// `CARGO_HOME` under the job cache when the host configuration sets none.
+pub const DEFAULT_CARGO_HOME: &str = "cargo";
+
+/// The variables that make cargo run a program around rustc. Empty, cargo runs none.
+pub const RUSTC_WRAPPERS: &[&str] = &[
+    "RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+];
+
 /// A variable's value: fixed, or a path inside the job's cache directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnvValue {
@@ -77,6 +87,28 @@ impl RepoSandbox {
         vars
     }
 
+    /// The cargo variables the bootstrap, the gates and evidence commands get unless the host
+    /// configuration sets them, so nothing written outside the job cache steers them:
+    /// `CARGO_HOME` in the job cache (else cargo reads `$HOME/.cargo/config.toml` from the slot's
+    /// home, which outlives the job and the agent can write), and the rustc wrappers empty
+    /// (cargo then runs no wrapper, whatever a configuration file asks for).
+    pub fn cargo_defaults(&self, job_cache: &Path) -> Vec<(String, OsString)> {
+        let set = |name: &str| self.env.iter().any(|(n, _)| n == name);
+        let mut vars = Vec::new();
+        if !set("CARGO_HOME") {
+            vars.push((
+                "CARGO_HOME".to_owned(),
+                job_cache.join(DEFAULT_CARGO_HOME).into_os_string(),
+            ));
+        }
+        for name in RUSTC_WRAPPERS {
+            if !set(name) {
+                vars.push(((*name).to_owned(), OsString::new()));
+            }
+        }
+        vars
+    }
+
     /// The egress allowlist. Fails only on a rule the host configuration should have refused.
     pub fn allowlist(&self) -> savvagent_sandbox::Result<EgressAllowlist> {
         self.egress
@@ -84,11 +116,13 @@ impl RepoSandbox {
             .try_fold(EgressAllowlist::new(), |list, rule| list.allow(rule))
     }
 
-    /// What every repository command of a job whose cache directory is `job_cache` runs with.
+    /// What every repository command of a job whose cache directory is `job_cache` runs with:
+    /// [`RepoSandbox::env`], then [`RepoSandbox::cargo_defaults`] for what it leaves unset.
     pub fn command(&self, job_cache: &Path) -> savvagent_sandbox::Result<SandboxCommand> {
         let env = self
             .env(job_cache)
             .into_iter()
+            .chain(self.cargo_defaults(job_cache))
             .fold(EnvPolicy::new(), |policy, (name, value)| {
                 policy.set(name, value)
             });
@@ -104,6 +138,8 @@ impl RepoSandbox {
 
 #[cfg(test)]
 mod tests {
+    use std::process::{Command, Output};
+
     use super::*;
 
     fn rust() -> RepoSandbox {
@@ -201,5 +237,170 @@ mod tests {
             ..RepoSandbox::default()
         };
         assert!(sandbox.command(Path::new("/j")).is_err());
+    }
+
+    /// The real cargo, run as a gate would be: the runner's environment without any cargo or
+    /// rustc variable, `HOME` set to the slot's `home`, then `vars`, in `dir`. Toolchain lookup
+    /// keeps working: the cargo that built this test runs (no rustup lookup from `dir`), with
+    /// its own rustc, and `RUSTUP_HOME` stays the runner's.
+    fn cargo(dir: &Path, home: &Path, vars: &[(String, OsString)], args: &[&str]) -> Output {
+        let rustup_home = std::env::var_os("RUSTUP_HOME").unwrap_or_else(|| {
+            let home = std::env::var_os("HOME").expect("the test's HOME");
+            Path::new(&home).join(".rustup").into_os_string()
+        });
+        let cargo = Path::new(env!("CARGO"));
+        let mut cmd = Command::new(cargo);
+        for (name, _) in std::env::vars_os() {
+            let name = name.to_string_lossy();
+            if name.starts_with("CARGO") || name.starts_with("RUSTC") {
+                cmd.env_remove(&*name);
+            }
+        }
+        let rustc = cargo.with_file_name("rustc");
+        if rustc.is_file() {
+            cmd.env("RUSTC", rustc);
+        }
+        cmd.current_dir(dir)
+            .env("HOME", home)
+            .env("RUSTUP_HOME", rustup_home)
+            .envs(vars.iter().map(|(n, v)| (n, v)))
+            .args(args)
+            .output()
+            .expect("run cargo")
+    }
+
+    /// The defaults for a repository whose host configuration sets none of them.
+    fn bare() -> RepoSandbox {
+        RepoSandbox {
+            env: vec![(
+                "RUSTUP_HOME".into(),
+                EnvValue::Literal("/home/r/.rustup".into()),
+            )],
+            ..RepoSandbox::default()
+        }
+    }
+
+    fn names(vars: &[(String, OsString)]) -> Vec<&str> {
+        vars.iter().map(|(n, _)| n.as_str()).collect()
+    }
+
+    /// AC-2: with no `CARGO_HOME` in the host configuration, the gates get one in the job
+    /// cache, so cargo does not read `$HOME/.cargo/config.toml` from the slot's home. Shown
+    /// with the real cargo: an alias defined there resolves without the default, not with it.
+    #[test]
+    fn gates_do_not_read_the_slot_homes_cargo_config() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("slot-home");
+        let job_cache = tmp.path().join("job-1.cache");
+        let dir = tmp.path().join("wt");
+        for d in [&home.join(".cargo"), &job_cache, &dir] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        std::fs::write(
+            home.join(".cargo/config.toml"),
+            "[alias]\nslot-home-probe = \"version\"\n",
+        )
+        .expect("planted config");
+
+        let defaults = bare().cargo_defaults(&job_cache);
+        assert_eq!(
+            defaults.first(),
+            Some(&(
+                "CARGO_HOME".to_owned(),
+                job_cache.join("cargo").into_os_string()
+            ))
+        );
+        let env = format!("{:?}", bare().command(&job_cache).expect("command").env);
+        assert!(env.contains("CARGO_HOME"), "{env}");
+
+        let without = cargo(&dir, &home, &[], &["slot-home-probe"]);
+        assert!(
+            without.status.success(),
+            "the planted alias works when cargo reads the slot home: {}",
+            String::from_utf8_lossy(&without.stderr)
+        );
+        let with = cargo(&dir, &home, &defaults, &["slot-home-probe"]);
+        assert!(
+            !with.status.success(),
+            "the slot home's config was read: {}",
+            String::from_utf8_lossy(&with.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&with.stderr).contains("no such command"),
+            "{}",
+            String::from_utf8_lossy(&with.stderr)
+        );
+    }
+
+    /// AC-3: the gates get `RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER` and
+    /// `RUSTC_WORKSPACE_WRAPPER` empty unless the host configuration sets them (then its value
+    /// stands). Shown with the real cargo: a wrapper a configuration file names breaks the build
+    /// without them and is not run with them.
+    #[test]
+    fn gates_clear_the_rustc_wrappers_unless_the_host_sets_them() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("slot-home");
+        let job_cache = tmp.path().join("job-1.cache");
+        let dir = tmp.path().join("wt");
+        for d in [&home, &job_cache, &dir.join("src"), &dir.join(".cargo")] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .expect("manifest");
+        std::fs::write(dir.join("src/lib.rs"), "pub fn probe() {}\n").expect("lib");
+        std::fs::write(
+            dir.join(".cargo/config.toml"),
+            "[build]\nrustc-wrapper = \"/nonexistent/wrapper\"\n\
+             rustc-workspace-wrapper = \"/nonexistent/wrapper\"\n",
+        )
+        .expect("planted config");
+
+        let defaults = bare().cargo_defaults(&job_cache);
+        for name in RUSTC_WRAPPERS {
+            assert!(
+                defaults.contains(&((*name).to_owned(), OsString::new())),
+                "{name} cleared: {defaults:?}"
+            );
+        }
+        let env = format!("{:?}", bare().command(&job_cache).expect("command").env);
+        for name in RUSTC_WRAPPERS {
+            assert!(env.contains(name), "{name}: {env}");
+        }
+
+        let args = ["check", "--offline", "--quiet"];
+        let cargo_home = [(
+            "CARGO_HOME".to_owned(),
+            job_cache.join("cargo").into_os_string(),
+        )];
+        let without = cargo(&dir, &home, &cargo_home, &args);
+        assert!(
+            !without.status.success(),
+            "the planted wrapper is used without the defaults"
+        );
+        let with = cargo(&dir, &home, &defaults, &args);
+        assert!(
+            with.status.success(),
+            "the planted wrapper still ran: {}",
+            String::from_utf8_lossy(&with.stderr)
+        );
+
+        // A host configuration that sets them keeps its values, and CARGO_HOME its own.
+        let mut host = bare();
+        host.env.push((
+            "RUSTC_WRAPPER".into(),
+            EnvValue::Literal("/opt/sccache".into()),
+        ));
+        host.env
+            .push(("CARGO_HOME".into(), EnvValue::InJobCache("c".into())));
+        let defaults = host.cargo_defaults(&job_cache);
+        assert_eq!(
+            names(&defaults),
+            ["CARGO_BUILD_RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"]
+        );
+        let vars = host.env(&job_cache);
+        assert!(vars.contains(&("RUSTC_WRAPPER".to_owned(), "/opt/sccache".into())));
     }
 }

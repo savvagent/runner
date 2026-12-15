@@ -289,11 +289,22 @@ pub struct ScriptedGate {
     pub runs: usize,
     /// Tripped while the gate runs: the slot's stop arrives mid-gate.
     pub trips: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Paths to look for in the tree when the gate runs.
+    pub watch: Vec<&'static str>,
+    /// For each run, the paths of `watch` the tree held.
+    pub saw: Vec<Vec<&'static str>>,
 }
 
 impl FullGate for ScriptedGate {
-    fn run(&mut self, _root: &Path, _config: &RunnerConfig) -> Result<FullGateRun, DeliverError> {
+    fn run(&mut self, root: &Path, _config: &RunnerConfig) -> Result<FullGateRun, DeliverError> {
         self.runs += 1;
+        let saw = self
+            .watch
+            .iter()
+            .copied()
+            .filter(|path| fs::symlink_metadata(root.join(path)).is_ok())
+            .collect();
+        self.saw.push(saw);
         if let Some(flag) = &self.trips {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         }

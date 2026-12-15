@@ -285,7 +285,9 @@ fn deliver_pass(
     record.save(cx.run)?;
     event(cx, "pr", &pr.url)?;
 
-    // 5. gate.full on the pushed commit, in the sandbox.
+    // 5. gate.full on the pushed commit, in the sandbox. Verify's reset kept ignored files, so
+    // a cargo configuration its bootstrap, gate or evidence commands left goes first.
+    cx.tree.remove_untracked_cargo_config()?;
     cx.handoff.hand_over(cx.root)?;
     let ran = cx.gate.run(cx.root, cx.config);
     if let Err(err) = cx.handoff.reclaim(cx.root) {

@@ -499,9 +499,17 @@ What a Rust repository needs:
 - `~/.rustup` and `~/.cargo/bin` exposed, `~/.cargo/bin` on `path`, and `RUSTUP_HOME` pointing
   at `~/.rustup` (inside the sandbox `HOME` is the slot's home, not the runner's);
 - `CARGO_HOME = "{job_cache}/cargo"`: cargo's registry cache, written by the slot, one per job
-  (each job downloads its crates again);
+  (each job downloads its crates again). It is also the default for the bootstrap, gates and
+  evidence commands when `env` sets no `CARGO_HOME`, so cargo never reads a
+  `~/.cargo/config.toml` from the slot's home, which outlives the job;
 - egress to `index.crates.io` and `static.crates.io` (the sparse index and the crate downloads);
 - any tool the gates run (`cargo-nextest`, say) installed in `~/.cargo/bin`.
+
+Unless `env` sets them, `RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER`
+are set empty for the bootstrap, gates and evidence commands, so cargo runs no wrapper a
+configuration file names. Before the quick gate and the full gate the runner removes every
+`.cargo/config` and `.cargo/config.toml` in the worktree that git does not track (ignored or
+not): only a committed one, which is in the pull request's diff, reaches a gate.
 
 #### Running the runner on this repository
 

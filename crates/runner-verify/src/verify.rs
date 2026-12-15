@@ -498,6 +498,7 @@ impl Verifier {
         report: &Report,
         commit: &str,
     ) -> Result<Sandboxed, VerifyError> {
+        cx.tree.remove_untracked_cargo_config()?;
         cx.handoff.hand_over(cx.root)?;
         let ran = self.gate_and_commands(cx, report);
         let reclaimed = cx.handoff.reclaim(cx.root);
