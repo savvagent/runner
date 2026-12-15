@@ -29,7 +29,8 @@ use savvagent_runner_mcp::state::StateDir;
 use savvagent_runner_mcp::testkit::FakeTower;
 use savvagent_runner_mcp::{DispatchConfig, Dispatcher, McpClient, TowerApi};
 use savvagent_runner_prepare::{
-    GateRun, PrepareError, Prepared, SandboxCommand, TestResults, parse_junit, render_branch,
+    GateRun, PrepareError, Prepared, SandboxCommand, StaleDiscard, TestResults, parse_junit,
+    render_branch,
 };
 use savvagent_runner_slot::{
     HomeError, PrepareInputs, RepoSandbox, RepoTools, Runner, RunnerError, RunnerSettings,
@@ -431,7 +432,18 @@ impl Workshop for FakeWorkshop {
         Ok(())
     }
 
-    fn worktree_owner(&self, worktree: &Path) -> std::io::Result<TreeOwner> {
+    fn discard_stale(
+        &self,
+        repo: &Path,
+        worktree: &Path,
+        branch: &str,
+        _: &dyn Fn() -> bool,
+    ) -> Result<StaleDiscard, PrepareError> {
+        self.discard(repo, worktree, branch)
+            .map(|()| StaleDiscard::Removed)
+    }
+
+    fn worktree_owner(&self, worktree: &Path, _: &dyn Fn() -> bool) -> std::io::Result<TreeOwner> {
         fs::symlink_metadata(worktree)?;
         Ok(match marked_owner(worktree) {
             None => TreeOwner::Runner,
