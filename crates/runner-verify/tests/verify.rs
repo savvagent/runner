@@ -586,6 +586,34 @@ fn ac2_a_passed_test_is_evidence_and_the_job_delivers_the_verified_commit() {
     assert_eq!(git(&h.root, &["status", "--porcelain"]), "");
 }
 
+/// RUN-69: a cargo config the agent leaves in the worktree is removed before the runner commits
+/// the tree, so it is neither in the verified commit nor read by the quick gate.
+#[test]
+fn a_cargo_config_the_agent_leaves_in_the_worktree_is_not_committed_or_gated() {
+    let mut h = harness("", &["AC-1"]);
+    h.write("src/lib.rs", "pub fn base() {}\npub fn feature() {}\n");
+    h.write(
+        ".cargo/config.toml",
+        "[build]\nrustc-wrapper = \"/bin/true\"\n",
+    );
+    h.write(
+        "crates/x/.cargo/config",
+        "[build]\nrustc-wrapper = \"/bin/true\"\n",
+    );
+    h.report(test_report("AC-1", "feature_works"));
+    h.gate(green(&[("feature_works", "pass")]));
+    let Verdict::Deliver(delivery) = h.verify() else {
+        panic!("expected delivery");
+    };
+    let committed = git(&h.root, &["diff", "--name-only", &h.base, &delivery.commit]);
+    assert_eq!(
+        committed, "src/lib.rs",
+        "only the agent's change is committed"
+    );
+    assert!(!h.root.join(".cargo/config.toml").exists());
+    assert!(!h.root.join("crates/x/.cargo/config").exists());
+}
+
 #[test]
 fn ac2_a_skipped_test_is_not_evidence() {
     let mut h = harness("", &["AC-1"]);
