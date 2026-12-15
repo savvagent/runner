@@ -24,7 +24,7 @@ use crate::issue::{IssueError, IssueInfo, parse_issue};
 use crate::joblog::{JobLog, upload_failure_tail};
 use crate::kinds::{dispatch_kind, join_kind, lost_kind, mcp_kind};
 use crate::notes::PhaseNotes;
-use crate::pipeline::{CANCELLED, Ended, Pipeline, Progress};
+use crate::pipeline::{CANCELLED, CancelGate, Ended, Pipeline, Progress};
 use crate::recheck::{RecheckRequest, Rechecker};
 use crate::review::ReviewTask;
 use crate::seams::{RepoTools, SlotTools, Workshop, find_repo};
@@ -163,6 +163,37 @@ impl ClaimWatch {
         tracing::warn!(job = %self.job, kind = lost_kind(&reason), "the claim was lost; stopping the slot");
         self.flag.trip();
         self.reason = Some(reason);
+    }
+}
+
+/// Watches for a cancel request a claim renewal shows (RUN-81): the first time one does, and
+/// delivery has not started, the stop flag trips, so whatever runs (prepare, the agent, verify, a
+/// gate) is stopped and the job is cancelled. Cancel safe, like [`ClaimWatch`].
+struct CancelWatch {
+    job: String,
+    signal: LostSignal,
+    flag: StopFlag,
+    gate: CancelGate,
+    seen: bool,
+}
+
+impl CancelWatch {
+    /// Completes when a cancel request is first seen, after acting on it; never again.
+    async fn cancelled(&mut self) {
+        if self.seen {
+            return std::future::pending().await;
+        }
+        self.signal.cancelled().await;
+        self.seen = true;
+        if self.gate.cancel() {
+            tracing::info!(job = %self.job, "a cancel was requested; stopping the slot");
+            self.flag.trip();
+        } else {
+            tracing::info!(
+                job = %self.job,
+                "a cancel was requested after delivery started; delivery goes on"
+            );
+        }
     }
 }
 
@@ -331,6 +362,7 @@ pub async fn run_job(env: &JobEnv, handle: ClaimHandle) -> JobEnd {
     let _trip = TripOnDrop(flag.clone());
     let (tx, mut progress) = unbounded_channel::<Progress>();
     let (recheck_tx, mut rechecks) = unbounded_channel::<RecheckRequest>();
+    let gate = CancelGate::default();
     let mut rechecker = Rechecker {
         job: job.clone(),
         key: info.key.clone(),
@@ -348,6 +380,7 @@ pub async fn run_job(env: &JobEnv, handle: ClaimHandle) -> JobEnd {
         drain: env.settings.drain,
         flag: flag.clone(),
         lost: handle.lost.clone(),
+        cancel: gate.clone(),
         progress: tx,
         rechecks: recheck_tx,
     };
@@ -357,6 +390,13 @@ pub async fn run_job(env: &JobEnv, handle: ClaimHandle) -> JobEnd {
         signal: handle.lost.clone(),
         flag: flag.clone(),
         reason: None,
+    };
+    let mut cancel = CancelWatch {
+        job: job.clone(),
+        signal: handle.lost.clone(),
+        flag: flag.clone(),
+        gate,
+        seen: false,
     };
     let joined = loop {
         tokio::select! {
@@ -368,6 +408,7 @@ pub async fn run_job(env: &JobEnv, handle: ClaimHandle) -> JobEnd {
                 answer_recheck(&mut rechecker, &api, &mut watch, request).await;
             }
             () = watch.lost() => {}
+            () = cancel.cancelled() => {}
         }
     };
     while let Ok(message) = progress.try_recv() {

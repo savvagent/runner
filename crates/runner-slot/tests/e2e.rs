@@ -1230,6 +1230,115 @@ async fn a_cancel_requested_during_verify_is_caught_before_the_push() {
     );
 }
 
+/// RUN-81 AC-2/AC-4: a cancel requested while the agent is still running is seen at the next
+/// claim renewal, not only once the agent exits: the agent is stopped, nothing is verified,
+/// pushed or opened, and the job is cancelled (not failed, not abandoned) with the runner's note
+/// and a job-log entry naming the cancel.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_cancel_requested_while_the_agent_runs_stops_it_at_the_next_renewal() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-63");
+    // Never finishes on its own: only a stop ends it.
+    host.adapter.script("job-1", [Script::hangs()]);
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], SECOND, host.agent_started("job-1"));
+    host.fake.request_cancel("job-1");
+    let seen = host.renewals("job-1");
+    pump!(host, ["job-1"], MINUTE, host.renewals("job-1") > seen);
+    // The supervisor looks at its stop flag every second of real time: small steps from here,
+    // so the clock does not run on to later renewals meanwhile.
+    pump!(host, ["job-1"], SECOND, {
+        host.fake.job_status("job-1") == Some("cancelled")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+
+    // One renewal saw the request; no other read of the job was needed.
+    assert_eq!(host.renewals("job-1"), seen + 1);
+    assert!(host.fake.calls_named("get_job").is_empty());
+    // The agent was stopped, not left to finish.
+    assert_eq!(host.adapter.log("job-1").names(), ["terminate"]);
+    let cancels = host.fake.calls_named("cancel_job");
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(
+        cancels[0].args["note"],
+        "runner: a cancel was requested; the job is cancelled"
+    );
+    assert!(host.fake.calls_named("fail_job").is_empty());
+    assert_eq!(host.repos.remote_branches(), ["main"]);
+    assert!(host.forge.opened.lock().unwrap().is_empty());
+    assert_eq!(command_phases(&host), ["prepare"]);
+    assert!(host.fake.calls_named("record_evidence").is_empty());
+    assert_eq!(host.phase("job-1"), Phase::Failed);
+    host.assert_not_resolved("job-1", "RUN-63");
+    host.assert_notes_are(
+        "RUN-63",
+        &[
+            "runner: claimed",
+            "runner: preparing",
+            "runner: working",
+            "runner: failed: a cancel was requested; the job is cancelled",
+        ],
+    );
+    let notes: Vec<serde_json::Value> = host
+        .fake
+        .job_logs("job-1")
+        .iter()
+        .flat_map(|args| args["entries"].as_array().cloned().unwrap_or_default())
+        .filter(|entry| entry["phase"] == "failed")
+        .map(|entry| entry["note"].clone())
+        .collect();
+    assert_eq!(
+        notes,
+        [json!("a cancel was requested; the job is cancelled")]
+    );
+    assert_eq!(host.workshop.homes_released.lock().unwrap().len(), 1);
+}
+
+/// RUN-81 AC-4: a cancel requested once delivery is done (the PR is open and watched) is not
+/// acted on: the push and the PR stay, the job is neither cancelled nor failed, and the review
+/// goes on to its usual end.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_cancel_requested_after_delivery_leaves_the_push_and_the_pr() {
+    let host = Host::new("");
+    host.add_job("job-1", "RUN-64");
+    host.adapter.script("job-1", [Script::delivers()]);
+    host.forge.set_mode(PrMode::OpenForever);
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.phase_of("job-1") == Some(Phase::InReview)
+            && host
+                .notes("RUN-64")
+                .iter()
+                .any(|n| n.starts_with("runner: delivered"))
+    });
+    let pushed = host.repos.remote_branches();
+    assert_eq!(pushed.len(), 2, "{pushed:?}");
+    host.fake.request_cancel("job-1");
+    let seen = host.renewals("job-1");
+    pump!(host, ["job-1"], MINUTE, host.renewals("job-1") >= seen + 2);
+
+    assert_eq!(host.phase("job-1"), Phase::InReview);
+    assert_eq!(host.fake.job_status("job-1"), Some("in-progress"));
+    assert!(host.fake.calls_named("cancel_job").is_empty());
+    assert!(host.fake.calls_named("fail_job").is_empty());
+    assert_eq!(host.repos.remote_branches(), pushed);
+    assert_eq!(host.forge.opened.lock().unwrap().len(), 1);
+
+    // The review ends as it would have: the PR merges and the job is handed on.
+    host.forge.set_mode(PrMode::MergeAfter(0));
+    pump!(
+        host,
+        ["job-1"],
+        MINUTE,
+        host.fake.job_status("job-1") == Some("awaiting-deploy")
+    );
+    running.stop().await;
+    assert_eq!(host.phase("job-1"), Phase::Done);
+    assert!(host.fake.calls_named("cancel_job").is_empty());
+    host.assert_resolved_once("job-1", "RUN-64");
+}
+
 /// RUN-24: Tower refusing `cancel_job` for a reason other than the claim fails the job as the
 /// runner's own error, so its claim is never left held.
 #[tokio::test(flavor = "current_thread", start_paused = true)]

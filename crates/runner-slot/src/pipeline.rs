@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use savvagent_run_store::{Phase, Run, StoreError};
@@ -61,6 +61,41 @@ pub(crate) enum Ended {
     Cancelled,
 }
 
+/// Who wins between a cancel request a claim renewal shows (the async half) and delivery (this
+/// half), decided once: a cancel that wins stops the job wherever it is, with nothing pushed;
+/// once delivery has won (the last check before delivery found no cancel), a cancel is not acted
+/// on, so nothing pushed or opened is undone. The review that follows does not watch for one.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CancelGate(Arc<AtomicU8>);
+
+impl CancelGate {
+    const OPEN: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const DELIVERING: u8 = 2;
+
+    /// A cancel was requested: true when it stops the job (delivery has not started).
+    pub fn cancel(&self) -> bool {
+        self.swap(Self::CANCELLED)
+    }
+
+    /// Delivery starts: true unless a cancel got there first.
+    fn deliver(&self) -> bool {
+        self.swap(Self::DELIVERING)
+    }
+
+    /// Whether a cancel won.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == Self::CANCELLED
+    }
+
+    fn swap(&self, to: u8) -> bool {
+        self.0
+            .compare_exchange(Self::OPEN, to, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+            || self.0.load(Ordering::SeqCst) == to
+    }
+}
+
 /// Sent to the async half: post the phase notes up to the first `at_len` timeline entries, with
 /// `reason` on the last of them. `at_len` is the timeline's length when this was sent, so a
 /// reason belongs to the phase that was current then, not to one written since (see `notes`).
@@ -83,6 +118,8 @@ pub(crate) struct Pipeline {
     pub drain: Duration,
     pub flag: StopFlag,
     pub lost: LostSignal,
+    /// A cancel a claim renewal showed (the async half trips `flag` when it wins the gate).
+    pub cancel: CancelGate,
     pub progress: UnboundedSender<Progress>,
     /// Where the checks before delivery are asked (RUN-24): the async half answers each.
     pub rechecks: UnboundedSender<RecheckRequest>,
@@ -263,7 +300,15 @@ impl Pipeline {
     /// went to review. The cleanup is a drop guard, so it also runs when `drive` panics.
     pub fn execute(self) -> Ended {
         let mut cleanup = Cleanup::new(&self);
-        let ended = self.drive(&mut cleanup);
+        let mut ended = self.drive(&mut cleanup);
+        // A cancel stopped the work the way a lost claim does, but the claim is still ours: the
+        // job is cancelled, not abandoned.
+        if matches!(ended, Ended::Lost)
+            && self.cancel.is_cancelled()
+            && self.lost.reason().is_none()
+        {
+            ended = self.cancelled();
+        }
         cleanup.keep_worktree = matches!(ended, Ended::InReview { .. });
         drop(cleanup);
         ended
@@ -384,7 +429,8 @@ impl Pipeline {
         Ended::CredentialRejected
     }
 
-    /// A cancel was requested: the run ends `failed`, nothing pushed (RUN-24).
+    /// A cancel was requested: the run ends `failed`, nothing pushed (RUN-24), whether the
+    /// check before delivery saw it or a claim renewal did and stopped the work (RUN-81).
     fn cancelled(&self) -> Ended {
         let recorded = self.run.append_event(&serde_json::json!({
             "kind": "slot",
@@ -415,8 +461,9 @@ impl Pipeline {
     /// its next report is verified against the new checks. With no resume left a person
     /// decides: nothing is delivered against checks the issue no longer has.
     ///
-    /// A cancel requested after the `last` check is not seen: the push, the PR and the review
-    /// go on, and the job ends as a delivered one does.
+    /// A cancel a claim renewal shows stops the job at any point before delivery (see
+    /// [`CancelGate`]); one requested after the `last` check is not acted on: the push, the PR
+    /// and the review go on, and the job ends as a delivered one does.
     fn before_delivery(
         &self,
         last: bool,
@@ -839,6 +886,10 @@ impl Pipeline {
                     }
                     Next::End(ended) => return ended,
                 }
+                // From here a cancel is not acted on: what is pushed stays pushed.
+                if !self.cancel.deliver() {
+                    return self.cancelled();
+                }
                 // From here a lost claim kills the full gate's sandbox, and deliver checks it
                 // again right before the push (`DeliverStep::Stopped`).
                 if self.lost() {
@@ -920,6 +971,23 @@ impl Pipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cancel_and_delivery_are_decided_once() {
+        let gate = CancelGate::default();
+        assert!(gate.cancel(), "a cancel before delivery stops the job");
+        assert!(gate.cancel(), "and is still a cancel when seen again");
+        assert!(!gate.deliver(), "delivery does not start after a cancel");
+        assert!(gate.is_cancelled());
+
+        let gate = CancelGate::default();
+        assert!(gate.deliver());
+        assert!(
+            !gate.cancel(),
+            "a cancel after delivery started is not acted on"
+        );
+        assert!(!gate.is_cancelled());
+    }
 
     #[test]
     fn a_decision_prefix_is_printable_short_and_still_a_prefix() {

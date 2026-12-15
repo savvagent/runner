@@ -441,6 +441,15 @@ What follows from this:
   refuses the credential, it stops claiming on every slot, hands that job back to the queue
   (`repend_job`, or fails it if Tower will not take it back) and stays up idle until it is
   restarted with a working credential; jobs other slots hold run on.
+- **Cancelling a job.** A cancel requested with Tower's `request_cancel` takes effect within
+  about one claim renewal interval (`RENEW_EVERY`, 10 minutes). The claim keeper reads
+  `cancelRequestedAt` from each renewal's answer, so this costs no extra Tower call. The slot then
+  stops whatever is running (prepare, the agent and its process group, verify, a gate), pushes
+  and opens nothing, and ends the job with `cancel_job`. A phase note and a job-log entry say "a
+  cancel was requested". The check right before the push also reads the job, so a cancel
+  requested after the last renewal is still honoured before anything is pushed. Once that check
+  has passed, delivery goes on: a cancel requested after that point closes no PR and reverts
+  no push. The PR is watched to its end as usual, and a person closes it if it should not merge.
 - **After a restart**, before it claims anything, it resolves the claims it held: a job that was
   mid-run is failed (`OTHER`: runner restarted), and a job in review is watched again.
 
