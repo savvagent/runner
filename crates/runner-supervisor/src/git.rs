@@ -151,6 +151,56 @@ impl GitWorktree {
         self.output("clean", &["clean", "-q", "-ffdX"]).map(drop)
     }
 
+    /// Removes every cargo configuration git does not track, ignored or not: a `.cargo/config`
+    /// or `.cargo/config.toml` in any directory, and a `.cargo` that is not a directory (a
+    /// symlink to one elsewhere). Cargo reads them from the gate's working directory up, so one
+    /// the agent or an earlier gate left out of the commit would steer the next gate unseen. A
+    /// tracked one stays: it is in the diff, for review. Build output under ignored directories
+    /// is kept. The tree must be the runner's (reclaimed). The removed paths, sorted.
+    pub fn remove_untracked_cargo_config(&self) -> Result<Vec<RepoPath>, WorktreeError> {
+        // No exclude options: `--others` then lists ignored files too. The pathspecs are the
+        // runner's own, so their glob magic is turned back on for this one call.
+        let listing = self.output_with(
+            "ls-files",
+            &[
+                "ls-files",
+                "-z",
+                "--others",
+                "--",
+                ":(glob)**/.cargo",
+                ":(glob)**/.cargo/config",
+                ":(glob)**/.cargo/config.toml",
+            ],
+            &[("GIT_LITERAL_PATHSPECS", "0")],
+        )?;
+        let mut paths = listing
+            .split(|b| *b == 0)
+            .filter(|raw| !raw.is_empty())
+            .map(RepoPath::parse_bytes)
+            .collect::<Result<Vec<_>, _>>()?;
+        // A pathspec naming a directory matches what is under it: keep only the names above.
+        paths.retain(|path| {
+            let parts: Vec<&str> = path.components().collect();
+            match parts.as_slice() {
+                [.., ".cargo"] => true,
+                [.., ".cargo", leaf] => matches!(*leaf, "config" | "config.toml"),
+                _ => false,
+            }
+        });
+        paths.sort();
+        paths.dedup();
+        let io = |action| move |source| WorktreeError::Io { action, source };
+        let root = safefs::open_root(&self.root).map_err(io("open the worktree"))?;
+        for path in &paths {
+            if let Some((dir, leaf)) =
+                safefs::open_parent(&root, path, false).map_err(io("open the parent directory"))?
+            {
+                safefs::remove_entry(&dir, &leaf).map_err(io("remove the entry"))?;
+            }
+        }
+        Ok(paths)
+    }
+
     /// Stages everything (`add -A`) and commits it as `identity`, with hooks off and no signing;
     /// the new commit's full id. An unchanged tree still gets a commit, so every verify step has
     /// its own. `message` is the runner's text.

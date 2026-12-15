@@ -34,6 +34,9 @@ pub trait VerifyTree {
     fn base(&self) -> &str;
     /// Removes every ignored file.
     fn clean_ignored(&mut self) -> Result<(), WorktreeError>;
+    /// Removes every cargo configuration git does not track (ignored or not), so only one that
+    /// is in the diff can steer a gate. Called right before the tree goes to a gate.
+    fn remove_untracked_cargo_config(&mut self) -> Result<(), WorktreeError>;
     /// Commits everything as `identity`; the new commit id.
     fn commit(&mut self, identity: &CommitIdentity, message: &str)
     -> Result<String, WorktreeError>;
@@ -57,6 +60,10 @@ impl VerifyTree for GitWorktree {
 
     fn clean_ignored(&mut self) -> Result<(), WorktreeError> {
         GitWorktree::clean_ignored(self)
+    }
+
+    fn remove_untracked_cargo_config(&mut self) -> Result<(), WorktreeError> {
+        GitWorktree::remove_untracked_cargo_config(self).map(drop)
     }
 
     fn commit(

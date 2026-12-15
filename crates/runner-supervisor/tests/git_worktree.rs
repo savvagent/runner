@@ -526,6 +526,63 @@ fn reset_to_restores_a_commit_and_drops_untracked_but_not_ignored_files() {
     assert!(repo.root().join("src/lib.rs").exists());
 }
 
+/// An untracked cargo configuration (ignored or not, in any directory, or a `.cargo`
+/// symlink) is removed before a gate; a tracked one stays and is in the diff for review; build
+/// output and other files under `.cargo` are kept.
+#[test]
+fn untracked_cargo_config_is_removed_and_a_tracked_one_is_in_the_diff() {
+    let repo = Repo::new();
+    let tree = repo.tree();
+    let root = repo.root();
+    fs::create_dir_all(root.join("tracked/.cargo")).unwrap();
+    fs::write(root.join("tracked/.cargo/config.toml"), "[build]\n").unwrap();
+    let head = tree.commit_all(&identity(), "tracked config").unwrap();
+    let changed: Vec<String> = tree
+        .diff_stat(&repo.base, &head)
+        .unwrap()
+        .iter()
+        .map(|s| s.path.as_str().to_owned())
+        .collect();
+    assert_eq!(changed, ["tracked/.cargo/config.toml"]);
+
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("config.toml"), "[build]\n").unwrap();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[build]\nrustc-wrapper = \"/x\"\n",
+    )
+    .unwrap();
+    fs::write(root.join(".cargo/notes.txt"), "kept\n").unwrap();
+    fs::create_dir_all(root.join("target/.cargo")).unwrap();
+    fs::write(root.join("target/.cargo/config"), "[build]\n").unwrap();
+    fs::write(root.join("target/out"), "build\n").unwrap();
+    fs::create_dir_all(root.join("sub")).unwrap();
+    symlink(outside.path(), root.join("sub/.cargo")).unwrap();
+
+    let removed: Vec<String> = tree
+        .remove_untracked_cargo_config()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().to_owned())
+        .collect();
+    assert_eq!(
+        removed,
+        [".cargo/config.toml", "sub/.cargo", "target/.cargo/config"]
+    );
+    assert!(!root.join(".cargo/config.toml").exists());
+    assert!(!root.join("target/.cargo/config").exists());
+    assert!(fs::symlink_metadata(root.join("sub/.cargo")).is_err());
+    assert!(
+        outside.path().join("config.toml").exists(),
+        "a symlink is removed, not followed"
+    );
+    assert!(root.join("tracked/.cargo/config.toml").exists());
+    assert!(root.join(".cargo/notes.txt").exists());
+    assert!(root.join("target/out").exists());
+    assert!(tree.remove_untracked_cargo_config().unwrap().is_empty());
+}
+
 #[test]
 fn clean_ignored_removes_a_nested_repository_inside_an_ignored_directory() {
     let repo = Repo::new();

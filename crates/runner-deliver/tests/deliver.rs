@@ -225,6 +225,38 @@ fn a_green_delivery_pushes_the_commit_opens_the_pr_and_enters_review() {
     assert!(full.contains("exited 0"), "{full}");
 }
 
+/// AC-1: a cargo configuration git does not track (an ignored one verify's reset kept, left by
+/// the agent or by code an earlier gate ran) is gone before the full gate; a tracked one is in
+/// the delivered commit's diff and stays.
+#[test]
+fn the_full_gate_sees_only_a_tracked_cargo_config() {
+    let mut j = job("");
+    let wt = j.repos.wt.clone();
+    fs::create_dir_all(wt.join("tracked/.cargo")).unwrap();
+    j.repos.commit_as_runner(".gitignore", "/.cargo/\n");
+    let commit = j
+        .repos
+        .commit_as_runner("tracked/.cargo/config.toml", "[build]\n");
+    let changed = git(&wt, &["diff", "--name-only", &j.repos.base, &commit]);
+    assert!(
+        changed.lines().any(|l| l == "tracked/.cargo/config.toml"),
+        "{changed}"
+    );
+    fs::create_dir_all(wt.join(".cargo")).unwrap();
+    fs::write(
+        wt.join(".cargo/config.toml"),
+        "[build]\nrustc-wrapper = \"/x\"\n",
+    )
+    .unwrap();
+    j.gate.watch = vec![".cargo/config.toml", "tracked/.cargo/config.toml"];
+    j.gate.exits.push_back(0);
+
+    let step = j.deliver(&delivery(&commit, "Made widgets work."));
+
+    assert!(matches!(step, DeliverStep::InReview(_)), "{step:?}");
+    assert_eq!(j.gate.saw, [vec!["tracked/.cargo/config.toml"]]);
+}
+
 #[test]
 fn a_red_full_gate_sends_the_job_back_and_the_fix_goes_to_the_same_pr() {
     let mut j = job("");
