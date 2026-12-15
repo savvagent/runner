@@ -229,7 +229,10 @@ impl Verifier {
         // 2. The report: read as hostile input, kept in the run record, removed from the tree.
         let report = self.take_report(cx)?;
 
-        // 3. Commit what the agent left, after removing what git ignores.
+        // 3. Commit what the agent left, after removing what git ignores and any cargo
+        //    configuration it added (RUN-69): committed, it would steer the quick gate and the
+        //    evidence commands before anyone reviews it. One the repository already tracks stays.
+        cx.tree.remove_untracked_cargo_config()?;
         cx.tree.clean_ignored()?;
         let commit = cx.tree.commit(
             cx.identity,
