@@ -502,11 +502,68 @@ mod tests {
         // State, verifier, code, access and refresh tokens were all registered.
         assert!(s.registered.lock().expect("lock").len() >= 5);
 
-        // A second login reuses the client (same port, same id).
+        // A second login whose recorded port is busy (held here, so the outcome does not depend
+        // on what else on the host holds loopback ports) registers a new client on another port.
+        let _taken = hold(recorded_port(&s));
         let again = s.login(browser()).await.expect("signs in again");
-        assert!(!again.registered);
-        assert_eq!(s.auth.clients().len(), 1);
+        assert!(again.registered);
+        assert_eq!(s.auth.clients().len(), 2);
         assert_eq!(s.keyring.tokens().len(), 2);
+        let second = s.state.oauth_client().expect("reads").expect("recorded");
+        assert_ne!(second.client_id, record.client_id);
+        assert_ne!(second.redirect_uri, record.redirect_uri);
+    }
+
+    /// The port of the recorded client's redirect URI.
+    fn recorded_port(s: &Setup) -> u16 {
+        let record = s.state.oauth_client().expect("reads").expect("recorded");
+        Url::parse(&record.redirect_uri)
+            .expect("uri")
+            .port()
+            .expect("port")
+    }
+
+    /// Binds `127.0.0.1:port` for the caller. Something else may grab the freed port first
+    /// (another test, under load) and let it go again: keep trying until this test holds it
+    /// (RUN-37).
+    fn hold(port: u16) -> std::net::TcpListener {
+        let mut tries = 0;
+        loop {
+            match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => return listener,
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && tries < 500 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => panic!("takes the port: {err}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_login_whose_port_is_free_reuses_the_client() {
+        let s = setup().await;
+        s.login(browser()).await.expect("signs in");
+        // Wait out anything holding the recorded port, then free it just before the login. Should
+        // another process grab it in that window, the login registers a new client on another
+        // port (as above): try again with that one.
+        for attempt in 1.. {
+            let before = s.state.oauth_client().expect("reads").expect("recorded");
+            let clients = s.auth.clients().len();
+            drop(hold(recorded_port(&s)));
+            let again = s.login(browser()).await.expect("signs in again");
+            if !again.registered {
+                assert_eq!(s.auth.clients().len(), clients, "no new registration");
+                assert_eq!(s.state.oauth_client().expect("reads"), Some(before));
+                assert_eq!(s.keyring.tokens().len(), attempt + 1);
+                return;
+            }
+            assert_eq!(s.auth.clients().len(), clients + 1);
+            assert!(
+                attempt < 10,
+                "the recorded port was never free for the login"
+            );
+        }
     }
 
     #[tokio::test]
@@ -514,23 +571,7 @@ mod tests {
         let s = setup().await;
         s.login(browser()).await.expect("signs in");
         let first = s.state.oauth_client().expect("reads").expect("recorded");
-        let port = Url::parse(&first.redirect_uri)
-            .expect("uri")
-            .port()
-            .expect("port");
-        // Something else may grab the freed port first (another test, under load) and let it go
-        // again: keep trying until this test holds it (RUN-37).
-        let mut tries = 0;
-        let _taken = loop {
-            match std::net::TcpListener::bind(("127.0.0.1", port)) {
-                Ok(listener) => break listener,
-                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && tries < 500 => {
-                    tries += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(err) => panic!("takes the port: {err}"),
-            }
-        };
+        let _taken = hold(recorded_port(&s));
 
         // A new client, but the keyring refuses its token: the record still names the old one.
         s.keyring.fail(true);
