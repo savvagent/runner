@@ -20,6 +20,7 @@
 //! slug = "runner"
 //! github = "savvagent/runner"
 //! clone = "/srv/savvagent-runner/clones/runner"
+//! crate_seed = true     # pre-fill each job cache with the base commit's crates (off by default)
 //!
 //! [repos.sandbox]
 //! egress = ["index.crates.io", "static.crates.io"]
@@ -107,6 +108,8 @@ struct RawRepo {
     remote: Option<String>,
     trunk: Option<String>,
     #[serde(default)]
+    crate_seed: bool,
+    #[serde(default)]
     sandbox: sandbox::RawSandbox,
 }
 
@@ -126,6 +129,10 @@ pub struct RepoConfig {
     /// Egress, read-only directories and variables for every sandboxed command of its jobs.
     /// Checked against the filesystem by [`HostConfig::check_exposures`] at startup.
     pub sandbox: RepoSandbox,
+    /// Whether the runner keeps a crate seed for this repository (`crate_seed = true`, off by
+    /// default): `.crate` files it fills from the base commit's `Cargo.lock`, outside the
+    /// sandbox, and copies into each fresh job cache. Needs `CARGO_HOME` in the job cache.
+    pub crate_seed: bool,
 }
 
 /// The validated host configuration.
@@ -264,6 +271,11 @@ impl HostConfig {
             }
             let sandbox = sandbox::parse(&format!("repos[{index}].sandbox"), repo.sandbox)
                 .map_err(HostConfigError::Invalid)?;
+            if repo.crate_seed && sandbox.cargo_home_in_job_cache().is_none() {
+                return invalid(format!(
+                    "repos[{index}]: crate_seed needs CARGO_HOME in the job cache                      (`{{job_cache}}/...`, or unset)"
+                ));
+            }
             repos.push(RepoConfig {
                 slug: repo.slug,
                 github: repo.github,
@@ -271,6 +283,7 @@ impl HostConfig {
                 remote,
                 trunk,
                 sandbox,
+                crate_seed: repo.crate_seed,
             });
         }
         Ok(Self {
@@ -670,6 +683,47 @@ clone = "/srv/clones/other"
         assert!(err.starts_with("repos[1].sandbox.egress[0]:"), "{err}");
         let err = refusal(&format!("{FULL}[repos.sandbox]\nwritable = [\"/x\"]\n"));
         assert!(err.contains("unknown field"), "{err}");
+    }
+
+    /// The README documents the crate seed: the setting, where it lives, when it is refilled,
+    /// and why only the runner writes it.
+    #[test]
+    fn the_readme_documents_the_crate_seed() {
+        let readme = include_str!("../../../README.md");
+        let start = readme
+            .find("#### A repository's crate seed")
+            .expect("crate seed section");
+        let section = &readme[start..];
+        for needle in [
+            "`crate_seed = true`",
+            "**Where it lives.**",
+            "<state>/crate-seeds/<slug>",
+            "**When it is filled.**",
+            "cargo fetch --locked",
+            "**Why only the runner writes it.**",
+        ] {
+            assert!(section.contains(needle), "README lacks {needle}");
+        }
+    }
+
+    /// A repository's crate seed is off unless `crate_seed = true`, and needs the job's
+    /// `CARGO_HOME` in its job cache.
+    #[test]
+    fn the_crate_seed_is_off_by_default_and_needs_cargo_home_in_the_job_cache() {
+        let config = parse(FULL).expect("parses");
+        assert!(config.repos.iter().all(|r| !r.crate_seed));
+        let on = format!("{FULL}crate_seed = true\n");
+        let config = parse(&on).expect("parses");
+        assert!(!config.repos[0].crate_seed);
+        assert!(config.repos[1].crate_seed);
+        let cached = format!("{on}[repos.sandbox]\nenv = {{ CARGO_HOME = \"{{job_cache}}/c\" }}\n");
+        assert!(parse(&cached).expect("parses").repos[1].crate_seed);
+        let fixed = format!("{on}[repos.sandbox]\nenv = {{ CARGO_HOME = \"/opt/cargo\" }}\n");
+        let err = refusal(&fixed);
+        assert!(
+            err.contains("repos[1]: crate_seed needs CARGO_HOME"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -109,6 +109,17 @@ impl RepoSandbox {
         vars
     }
 
+    /// The job's `CARGO_HOME` relative to its cache directory: the host configuration's
+    /// `{job_cache}/<path>`, else [`DEFAULT_CARGO_HOME`]. `None` when it is a fixed path outside
+    /// the job cache.
+    pub fn cargo_home_in_job_cache(&self) -> Option<PathBuf> {
+        match self.env.iter().find(|(name, _)| name == "CARGO_HOME") {
+            None => Some(PathBuf::from(DEFAULT_CARGO_HOME)),
+            Some((_, EnvValue::InJobCache(relative))) => Some(relative.clone()),
+            Some((_, EnvValue::Literal(_))) => None,
+        }
+    }
+
     /// The egress allowlist. Fails only on a rule the host configuration should have refused.
     pub fn allowlist(&self) -> savvagent_sandbox::Result<EgressAllowlist> {
         self.egress

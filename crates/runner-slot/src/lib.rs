@@ -79,6 +79,7 @@
 //! Repository code runs through a [`Workshop`] (the sandbox side) and the agent through an
 //! `AgentAdapter`, so the end-to-end tests need no sandbox host, network or model.
 
+pub mod crate_seed;
 mod gitq;
 pub mod issue;
 mod job;
@@ -92,6 +93,7 @@ mod runner;
 pub mod sandbox;
 pub mod seams;
 
+pub use crate_seed::{CacheSeed, CrateSeed};
 pub use job::{JobEnd, JobEnv, RunnerSettings, run_job};
 pub use review::{MAX_REVIEW_FAILURES, RETRY_WAIT, ReviewTask};
 pub use runner::{CLAIM_RETRY_WAIT, Runner, RunnerError};

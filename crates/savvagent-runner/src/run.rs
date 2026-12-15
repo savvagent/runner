@@ -26,7 +26,9 @@ use savvagent_runner_mcp::state::{OAuthClientRecord, StateDir};
 use savvagent_runner_mcp::{
     DispatchConfig, Dispatcher, HttpTransport, Secret, TowerApi, Transport,
 };
-use savvagent_runner_slot::{ExecutorWorkshop, RepoTools, Runner, RunnerSettings, SlotTools};
+use savvagent_runner_slot::{
+    CrateSeed, ExecutorWorkshop, RepoTools, Runner, RunnerSettings, SlotTools,
+};
 use savvagent_runner_supervisor::{CommitIdentity, DEFAULT_DRAIN};
 use savvagent_sandbox::{Executor, SandboxConfig, SubordinateIds};
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -282,6 +284,21 @@ impl Layout {
         self.state.join("gh").join(slug)
     }
 
+    /// Repository `slug`'s crate seed, `<state>/crate-seeds/<slug>`: the runner's, outside every
+    /// slot's home (`<state>/slots/<n>`), and under the state directory, which no repository may
+    /// expose to its sandbox.
+    pub fn crate_seed(&self, slug: &str) -> PathBuf {
+        self.state.join("crate-seeds").join(slug)
+    }
+
+    /// Makes repository `slug`'s crate seed directory (0700, its parent too) and returns it.
+    pub fn prepare_crate_seed(&self, slug: &str) -> Result<PathBuf, RunError> {
+        private_dir(&self.state.join("crate-seeds"), 0o700)?;
+        let dir = self.crate_seed(slug);
+        private_dir(&dir, 0o700)?;
+        Ok(dir)
+    }
+
     /// Makes slot `n`'s home and runtime directory and returns them.
     ///
     /// The runtime directory is 0700: the sandbox's sockets are in it and the slot must not
@@ -375,6 +392,25 @@ fn build_repo(
         store,
     )
     .map_err(ctx(format!("repository {}", repo.slug)))?;
+    let crate_seed = if repo.crate_seed {
+        let dir = layout.prepare_crate_seed(&repo.slug)?;
+        let cargo = find_cargo(&repo.sandbox.path, std::env::var_os("PATH").as_deref())
+            .ok_or_else(|| {
+                RunError(format!(
+                    "repository {}: crate_seed is on but no cargo was found in its sandbox path \
+                     or the runner's PATH",
+                    repo.slug
+                ))
+            })?;
+        let mut path = cargo
+            .parent()
+            .map(|dir| dir.as_os_str().to_owned())
+            .unwrap_or_default();
+        path.push(":/usr/local/bin:/usr/bin:/bin");
+        Some(CrateSeed { dir, cargo, path })
+    } else {
+        None
+    };
     Ok(RepoTools {
         slug: repo.slug.clone(),
         clone: repo.clone.clone(),
@@ -383,7 +419,25 @@ fn build_repo(
         pusher: Arc::new(pusher),
         forge: Arc::new(forge),
         sandbox: repo.sandbox.clone(),
+        crate_seed,
     })
+}
+
+/// The `cargo` the runner fills a crate seed with: the first executable `cargo` in the
+/// repository's sandbox `path`, else in the runner's `PATH` (absolute entries only).
+fn find_cargo(sandbox_path: &[PathBuf], runner_path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let runner = runner_path
+        .map(|p| std::env::split_paths(p).collect::<Vec<_>>())
+        .unwrap_or_default();
+    sandbox_path
+        .iter()
+        .chain(runner.iter())
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("cargo"))
+        .find(|cargo| {
+            std::fs::metadata(cargo)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
 }
 
 /// What no repository may expose to its sandbox: the runner's `homes` (each as a whole: the
@@ -1204,6 +1258,94 @@ mod tests {
             err.to_string().contains("repos[0].sandbox.expose[0]"),
             "{err}"
         );
+    }
+
+    /// Crate seed AC-4: a repository's crate seed is the runner's (0700), at
+    /// `<state>/crate-seeds/<slug>`, under no slot's home, and neither its sandbox command's
+    /// `expose` nor `expose_read_only` reaches it (the state directory is protected, so no
+    /// exposure may name it either). The fill's cargo is the sandbox path's.
+    #[test]
+    fn the_crate_seed_is_the_runners_and_never_exposed_to_a_sandbox() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(tmp.path()).expect("canonical");
+        let home = root.join("home");
+        let rustup = home.join(".rustup");
+        let cargo_bin = home.join(".cargo/bin");
+        std::fs::create_dir_all(&rustup).expect("rustup");
+        std::fs::create_dir_all(&cargo_bin).expect("cargo bin");
+        std::fs::write(cargo_bin.join("cargo"), "#!/bin/sh\n").expect("cargo");
+        std::fs::set_permissions(cargo_bin.join("cargo"), Permissions::from_mode(0o755))
+            .expect("chmod");
+        let clone = root.join("clone");
+        let text = format!(
+            "slots = 2\nhost = \"h\"\nclaude = \"/bin/true\"\ngh = \"/usr/bin/gh\"\n\
+             helper = \"/bin/true\"\n[commit]\nname = \"n\"\nemail = \"e@example.com\"\n\
+             [[repos]]\nslug = \"runner\"\ngithub = \"savvagent/runner\"\nclone = {clone:?}\n\
+             crate_seed = true\n\
+             [repos.sandbox]\negress = [\"index.crates.io\"]\nexpose = [{rustup:?}, {cargo_bin:?}]\n\
+             path = [{cargo_bin:?}]\nenv = {{ CARGO_HOME = \"{{job_cache}}/cargo\" }}\n",
+            clone = clone.display().to_string(),
+            rustup = rustup.display().to_string(),
+            cargo_bin = cargo_bin.display().to_string(),
+        );
+        let config = HostConfig::from_toml_str(&text, || "h".into()).expect("config");
+        let store = RunStore::open(root.join("runs"));
+        let layout = Layout::new(
+            home.join(".local/state/savvagent-runner"),
+            root.join("run/savvagent-runner"),
+        );
+        let repos = build_repos(
+            &config,
+            &layout,
+            &Secret::new("fake-github-token-0003"),
+            &store,
+        )
+        .expect("repos");
+        let seed = repos[0].crate_seed.clone().expect("seeded");
+        assert_eq!(seed.dir, layout.state().join("crate-seeds/runner"));
+        assert_eq!(seed.cargo, cargo_bin.join("cargo"));
+        assert_eq!(mode(&seed.dir), 0o700);
+        assert_eq!(mode(&layout.state().join("crate-seeds")), 0o700);
+        for n in 1..=crate::host_config::MAX_SLOTS {
+            assert!(!seed.dir.starts_with(layout.slot_home(n)), "slot {n}");
+        }
+        let job_cache = layout.slot_home(1).join("job-1.cache");
+        let command = repos[0].sandbox.command(&job_cache).expect("command");
+        for exposed in command.expose.iter().chain(&command.expose_read_only) {
+            assert!(
+                !seed.dir.starts_with(exposed) && !exposed.starts_with(&seed.dir),
+                "{} reaches the seed",
+                exposed.display()
+            );
+        }
+        assert!(command.expose.is_empty());
+        let env = format!("{:?}", command.env);
+        assert!(!env.contains("crate-seeds"), "{env}");
+
+        // No repository may expose the seed: it is under the protected state directory.
+        let protected = protected(
+            &config,
+            &home.join(".config/savvagent-runner/config.toml"),
+            store.root(),
+            &layout,
+            vec![root.join("elsewhere")],
+            |_| None,
+        );
+        let bad = HostConfig::from_toml_str(
+            &text.replace(
+                &format!("{:?}, ", rustup.display().to_string()),
+                &format!("{:?}, ", seed.dir.display().to_string()),
+            ),
+            || "h".into(),
+        )
+        .expect("config");
+        assert!(bad.check_exposures(&protected).is_err());
+
+        // Off by default: no seed, no directory.
+        let off =
+            HostConfig::from_toml_str(&text.replace("crate_seed = true\n", ""), || "h".into())
+                .expect("config");
+        assert!(!off.repos[0].crate_seed);
     }
 
     fn two_repos(root: &Path) -> HostConfig {

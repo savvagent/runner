@@ -247,6 +247,7 @@ github = "savvagent/runner"  # owner/name
 clone = "/srv/savvagent-runner/clones/runner"
 # remote = "origin"
 # trunk = "main"
+# crate_seed = true          # default false: see "A repository's crate seed"
 ```
 
 Then start it, in a terminal or as a systemd user service (see
@@ -499,7 +500,8 @@ What a Rust repository needs:
 - `~/.rustup` and `~/.cargo/bin` exposed, `~/.cargo/bin` on `path`, and `RUSTUP_HOME` pointing
   at `~/.rustup` (inside the sandbox `HOME` is the slot's home, not the runner's);
 - `CARGO_HOME = "{job_cache}/cargo"`: cargo's registry cache, written by the slot, one per job
-  (each job downloads its crates again). It is also the default for the bootstrap, gates and
+  (each job downloads its crates again, unless the repository has a
+  [crate seed](#a-repositorys-crate-seed)). It is also the default for the bootstrap, gates and
   evidence commands when `env` sets no `CARGO_HOME`, so cargo never reads a
   `~/.cargo/config.toml` from the slot's home, which outlives the job;
 - egress to `index.crates.io` and `static.crates.io` (the sparse index and the crate downloads);
@@ -510,6 +512,42 @@ are set empty for the bootstrap, gates and evidence commands, so cargo runs no w
 configuration file names. Before the quick gate and the full gate the runner removes every
 `.cargo/config` and `.cargo/config.toml` in the worktree that git does not track (ignored or
 not): only a committed one, which is in the pull request's diff, reaches a gate.
+
+#### A repository's crate seed
+
+The job cache is made fresh before the bootstrap and again before the verify gate and the full
+gate (so nothing the agent or an earlier gate wrote there steers a gate), and each fresh cache
+would download every crate again. `crate_seed = true` in a `[[repos]]` entry (off by default)
+pre-fills each fresh job cache instead:
+
+- **Where it lives.** `<state>/crate-seeds/<slug>` (`~/.local/state/savvagent-runner/crate-seeds/<slug>`
+  by default), 0700 and the runner's: one per repository, never shared between repositories,
+  not under any slot's home (`<state>/slots/<n>`), never mounted into a sandbox, and under the
+  state directory, which no `expose` entry may overlap. Its `cargo/` is the fill's
+  `CARGO_HOME`; its `Cargo.lock` is the lockfile it was last filled from.
+- **When it is filled.** Before each job's prepare, the runner fetches the trunk into its clone
+  and reads the base commit's `Cargo.lock` from git. Only when that differs from the one the seed
+  was last filled from does it export the base commit's tree from git into the seed's own
+  `checkout/` (never a job's worktree or job cache), remove `.cargo/config`,
+  `.cargo/config.toml`, `rust-toolchain` and `rust-toolchain.toml` from it, and run
+  `cargo fetch --locked` there, as the runner, outside the sandbox, with the seed's `CARGO_HOME`
+  and an environment built from nothing but `PATH`, `HOME`, `RUSTUP_HOME`, `LANG` and `LC_ALL`
+  (no repository variable, no token). Crates the new lockfile no longer names are pruned. The
+  `cargo` is the first one in the repository's `[repos.sandbox] path`, else in the runner's
+  `PATH`. The runner's own host needs to reach `index.crates.io` and `static.crates.io`.
+- **How a job gets it.** Each fresh job cache (the first and each reset before a gate) gets
+  copies (never hard links, so the slot holds no runner-owned inode) of the seed's `.crate` files
+  under `<CARGO_HOME>/registry/cache/`, made by the runner before the cache is handed to the
+  slot, which then owns them. `CARGO_HOME` must be in the job cache (`{job_cache}/...`, or
+  unset); a fixed `CARGO_HOME` with `crate_seed = true` is refused at startup. cargo still
+  checks every `.crate` against the checksum in `Cargo.lock`.
+- **Why only the runner writes it.** The seed outlives jobs and feeds every later job's gates.
+  If a job, its agent or the code a gate runs could write to it, one job could plant a crate or
+  a cargo config that steers another job's gates. So nothing is ever copied from a job cache or
+  a worktree into it, and the fill runs only on the trunk's committed tree.
+
+A failed fill (no network, a lockfile cargo refuses) or a failed copy (a missing or unreadable
+seed) is logged as a warning, and the job goes on with an empty job cache, as without the seed.
 
 #### Running the runner on this repository
 
