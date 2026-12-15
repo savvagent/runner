@@ -23,6 +23,41 @@ commands elsewhere. A target repository describes its gates, scope and threshold
 Every command that executes repo code goes through the sandbox in `crates/savvagent-sandbox`
 (see [Sandbox](#sandbox)).
 
+## Why the runner
+
+Savvagent Tower and Tracker already let coding agents take work: an agent reads the `worker` and
+`general-development` guides, then claims a job, leases its branch, renews both, runs the gates,
+opens the pull request, records evidence and finishes the job. That works when an attentive person
+is watching. Left unattended, it asks the model to be the whole system: to follow a long protocol
+step by step, to judge its own work, to keep tokens out of its own transcript and to run
+untrusted repository code on a machine it can reach the network from. Each of those can fail
+quietly, and the failure looks like success: a job marked done whose tests never ran, a claim
+that lapsed mid-work, a PR whose evidence is the agent's say-so.
+
+The runner moves everything that does not need a model out of the model and into code:
+
+- **The protocol is code.** The runner claims, leases, renews, notes, escalates, completes and
+  hands off. The agent never sees a Tower or Tracker tool, so it cannot skip a step, misuse a
+  token or close an issue it should not.
+- **"Done" is decided by the runner, not reported by the agent.** The runner runs the gates itself,
+  blames failures against the base commit, and accepts only evidence it can confirm (a test that
+  passed in its own run, a command from the repository's config, a symbol in the diff). The
+  agent's report is read as hostile input.
+- **The agent works in a box.** Every command that runs repository code goes through a sandbox
+  with its own uid, namespaces and an egress allowlist. The model credential stays outside it;
+  the agent only gets a per-run token for a loopback endpoint the runner controls.
+- **A supervisor watches the work.** Stalls, loops, out-of-scope edits and budget overruns are
+  caught while they happen, and handled by fixed rules: retry, revert and resume, or escalate.
+- **Delivery is guarded.** The runner commits, scans the push for secrets, pushes from its own
+  clone, opens the PR with agent text defanged, runs the full gate on the pushed commit and
+  follows the PR until it is merged or closed. By default a person merges.
+
+The result is a worker a team can leave running: N slots on a host, each job always ending
+resolved or handed to a person, with a run record that shows what happened and why. It is a
+standalone, open-source binary that talks to Savvagent only over the public MCP endpoint, so it
+runs on the team's own machines with the team's own model key, and anything it can do, another
+client of that endpoint could do too.
+
 ## Platform support
 
 Linux only in v1. The sandbox relies on Linux user and network namespaces; other platforms are not
