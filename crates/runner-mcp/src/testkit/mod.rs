@@ -444,8 +444,8 @@ impl FakeTower {
     }
 
     /// Have no argument `argument` on tool `name`, like a server from before it: a call that
-    /// carries it is answered JSON-RPC invalid params with no Tower code, as the MCP server
-    /// answers an unknown field, and does nothing.
+    /// carries it is answered with a tool error saying it failed to deserialize the parameters,
+    /// as Tower's MCP server answers an unknown field, and does nothing.
     pub fn without_argument(&self, name: &str, argument: &str) {
         self.lock()
             .unknown_arguments
@@ -674,15 +674,19 @@ impl FakeTower {
                     *name == tool && args.get(argument).is_some_and(|v| !v.is_null())
                 });
                 if let Some((_, argument)) = unknown {
+                    // As Tower's MCP server answers it (RUN-66): a tool result with `isError`.
                     return Ok(Some(json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "error": {
-                            "code": crate::client::INVALID_PARAMS,
-                            "message": format!(
-                                "failed to deserialize parameters: unknown field `{argument}`, \
-                                 expected one of `repo`, `title`"
-                            ),
+                        "result": {
+                            "isError": true,
+                            "content": [{
+                                "type": "text",
+                                "text": format!(
+                                    "failed to deserialize parameters: unknown field \
+                                     `{argument}`, expected one of `repo`, `title`"
+                                ),
+                            }],
                         },
                     })));
                 }
