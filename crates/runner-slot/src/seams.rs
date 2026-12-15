@@ -68,8 +68,8 @@ pub trait Workshop: Send + Sync {
     /// caches (a `{job_cache}` variable of the host configuration). Made before the bootstrap,
     /// so it is not the agent home: the repository's commands must not seed the agent's
     /// configuration. Removed with [`Workshop::release_agent_home`]. Any leftover is replaced,
-    /// at the same path: the pipeline calls it again before each verify, so the gates never
-    /// read what the agent wrote there.
+    /// at the same path: the pipeline calls it again before each gate (verify, then the full
+    /// gate), so no gate reads what the agent, or the code an earlier gate ran, wrote there.
     fn job_cache(&self, run: &Run) -> Result<PathBuf, HomeError>;
     /// Removes `home` (made by [`Workshop::agent_home`]) at the end of the job.
     fn release_agent_home(&self, home: &Path) -> Result<(), HomeError>;

@@ -179,6 +179,37 @@ async fn a_cargo_config_the_agent_plants_in_the_job_cache_reaches_no_gate() {
     }
 }
 
+/// RUN-30: the verify gate runs the agent's code (its tests, a `build.rs`) as the slot, with the
+/// job's cache as `CARGO_HOME`. What that code writes there does not reach the full gate.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_cargo_config_the_quick_gate_plants_in_the_job_cache_reaches_no_full_gate() {
+    let host = Host::new("");
+    *host.sandbox.lock().unwrap() = RepoSandbox {
+        env: vec![("CARGO_HOME".into(), EnvValue::InJobCache("cargo".into()))],
+        ..RepoSandbox::default()
+    };
+    host.add_job("job-1", "RUN-77");
+    *host.workshop.quick_plants.lock().unwrap() =
+        Some("[build]\nrustc-wrapper = \"/bin/true\"\n".to_owned());
+    host.adapter.script("job-1", [Script::delivers()]);
+    let running = host.start(1, DRAIN).await;
+    pump!(host, ["job-1"], MINUTE, {
+        host.fake.job_status("job-1") == Some("awaiting-deploy")
+            && !host.workshop.discarded.lock().unwrap().is_empty()
+    });
+    running.stop().await;
+    assert_eq!(host.phase("job-1"), Phase::Done);
+
+    let seen = host.workshop.cache_seen.lock().unwrap().clone();
+    let gates: Vec<&str> = seen.iter().map(|(gate, _)| *gate).collect();
+    assert_eq!(gates, ["quick", "full"]);
+    let (_, full) = &seen[1];
+    assert!(
+        full.is_empty(),
+        "the full gate saw the quick gate's cache: {full:?}"
+    );
+}
+
 /// RUN-28: with no sandbox settings (the default), no command gets egress or an exposure.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_repo_without_sandbox_settings_gets_no_egress() {
@@ -897,7 +928,9 @@ async fn every_slot_home_is_swept_once_before_any_job_starts() {
             "job_cache:job-1",
             "prepare",
             "agent_home:job-1",
-            // Fresh again for the gates: nothing the agent left in it reaches them.
+            // Fresh again for each gate: nothing the agent, or the code verify ran, left in it
+            // reaches the next one.
+            "job_cache:job-1",
             "job_cache:job-1"
         ]
     );

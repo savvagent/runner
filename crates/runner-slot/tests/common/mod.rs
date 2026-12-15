@@ -250,6 +250,9 @@ pub struct FakeWorkshop {
     pub commands: Mutex<Vec<(&'static str, SandboxCommand)>>,
     /// Each gate run (`quick` or `full`) and the files in every job cache when it ran.
     pub cache_seen: CacheSeen,
+    /// Written to `cargo/config.toml` in every job cache by each quick gate after it ran, as
+    /// repository code the gate runs (a test, a `build.rs`) could.
+    pub quick_plants: Mutex<Option<String>>,
 }
 
 /// Each gate run (`quick` or `full`) and the files in every job cache when it ran.
@@ -296,6 +299,7 @@ impl FakeWorkshop {
             events: Mutex::new(Vec::new()),
             commands: Mutex::new(Vec::new()),
             cache_seen: Arc::new(Mutex::new(Vec::new())),
+            quick_plants: Mutex::new(None),
         })
     }
 
@@ -515,6 +519,19 @@ impl GateSandbox for ScriptedSandbox<'_> {
             if stopped {
                 // As `ExecutorSandbox` answers a gate its stop killed.
                 return Err(VerifyError::Stopped);
+            }
+        }
+        if let Some(planted) = self.shop.quick_plants.lock().unwrap().clone() {
+            for entry in fs::read_dir(&self.shop.home_root)
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let cache = entry.path();
+                if cache.extension().is_some_and(|e| e == "cache") {
+                    fs::create_dir_all(cache.join("cargo")).unwrap();
+                    fs::write(cache.join("cargo/config.toml"), &planted).unwrap();
+                }
             }
         }
         let results = junit(outcome);
