@@ -730,9 +730,24 @@ mod tests {
     }
 
     /// A workshop that removes worktrees with git and asks the runner to stop on its first one.
+    /// It reports every tree as `owner`'s; with `left_whole` set, `discard_stale` leaves each
+    /// tree whole, naming that entry, instead of removing it.
     struct StoppingWorkshop {
         stop: Arc<AtomicBool>,
         discarded: std::sync::Mutex<Vec<String>>,
+        owner: TreeOwner,
+        left_whole: Option<PathBuf>,
+    }
+
+    impl StoppingWorkshop {
+        fn new(stop: &Arc<AtomicBool>) -> Self {
+            Self {
+                stop: Arc::clone(stop),
+                discarded: std::sync::Mutex::new(Vec::new()),
+                owner: TreeOwner::Runner,
+                left_whole: None,
+            }
+        }
     }
 
     impl Workshop for StoppingWorkshop {
@@ -766,11 +781,16 @@ mod tests {
             branch: &str,
             _: &dyn Fn() -> bool,
         ) -> Result<StaleDiscard, savvagent_runner_prepare::PrepareError> {
+            if let Some(entry) = &self.left_whole {
+                return Ok(StaleDiscard::LeftWhole {
+                    entry: entry.clone(),
+                });
+            }
             self.discard(repo, worktree, branch)
                 .map(|()| StaleDiscard::Removed)
         }
         fn worktree_owner(&self, _: &Path, _: &dyn Fn() -> bool) -> std::io::Result<TreeOwner> {
-            Ok(TreeOwner::Runner)
+            Ok(self.owner)
         }
         fn handoff(&self) -> Arc<dyn savvagent_runner_supervisor::Handoff> {
             unimplemented!()
@@ -829,10 +849,7 @@ mod tests {
             trees.push(wt);
         }
         let stop = Arc::new(AtomicBool::new(false));
-        let workshop = Arc::new(StoppingWorkshop {
-            stop: Arc::clone(&stop),
-            discarded: std::sync::Mutex::new(Vec::new()),
-        });
+        let workshop = Arc::new(StoppingWorkshop::new(&stop));
         let workshops: Vec<Arc<dyn Workshop>> = vec![workshop.clone()];
 
         reap_blocking(
@@ -851,5 +868,161 @@ mod tests {
         );
         let left = trees.iter().filter(|wt| wt.is_dir()).count();
         assert_eq!(left, 2, "the remaining trees are left for the next start");
+    }
+
+    /// Collects every event logged on this thread while the guard lives.
+    fn capture_logs() -> (
+        Arc<std::sync::Mutex<Vec<u8>>>,
+        tracing::subscriber::DefaultGuard,
+    ) {
+        #[derive(Clone)]
+        struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = Arc::<std::sync::Mutex<Vec<u8>>>::default();
+        let sink = Sink(Arc::clone(&logs));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn logged(logs: &Arc<std::sync::Mutex<Vec<u8>>>) -> String {
+        String::from_utf8(logs.lock().unwrap().clone()).unwrap()
+    }
+
+    /// A clone with one stale worktree, `<tmp>/runs/job-1/wt` on `feat/RUN-1-left`: the clone,
+    /// the runs root and the worktree.
+    fn one_stale_tree(tmp: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let clone = tmp.join("clone");
+        std::fs::create_dir_all(&clone).unwrap();
+        git(&clone, &["init", "-q"]);
+        git(&clone, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let root = tmp.join("runs");
+        let wt = root.join("job-1").join("wt");
+        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/RUN-1-left",
+                wt.to_str().unwrap(),
+            ],
+        );
+        (clone, root, wt)
+    }
+
+    /// Reaps `clone` through `workshop` on this thread, capturing what is logged.
+    fn reap_logged(clone: PathBuf, root: &Path, workshop: StoppingWorkshop) -> String {
+        let (logs, _guard) = capture_logs();
+        let workshops: Vec<Arc<dyn Workshop>> = vec![Arc::new(workshop)];
+        reap_blocking(
+            &[("runner".to_owned(), clone)],
+            root,
+            &HashSet::new(),
+            &workshops,
+            &RunStore::open(root),
+            &AtomicBool::new(false),
+        );
+        logged(&logs)
+    }
+
+    fn warnings(log: &str) -> Vec<&str> {
+        log.lines().filter(|line| line.contains(" WARN ")).collect()
+    }
+
+    /// A stale tree handed to a slot this runner does not have is left whole, with one warning
+    /// naming the job and the tree.
+    #[test]
+    fn a_stale_tree_of_a_slot_not_here_is_left_with_a_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (clone, root, wt) = one_stale_tree(tmp.path());
+        let mut workshop = StoppingWorkshop::new(&Arc::new(AtomicBool::new(false)));
+        workshop.owner = TreeOwner::Other;
+
+        let log = reap_logged(clone, &root, workshop);
+
+        let warns = warnings(&log);
+        assert_eq!(warns.len(), 1, "{log}");
+        let warn = warns[0];
+        assert!(
+            warn.contains(
+                "a stale worktree belongs to a slot this runner does not have; left as it is"
+            ),
+            "{warn}"
+        );
+        assert!(
+            warn.contains("job=\"job-1\"") || warn.contains("job=job-1"),
+            "{warn}"
+        );
+        assert!(warn.contains(&wt.display().to_string()), "{warn}");
+        assert!(wt.is_dir(), "the tree is left whole");
+    }
+
+    /// A stale tree still partly another's after it was taken back is left whole, with one
+    /// warning naming the job, the tree and the entry.
+    #[test]
+    fn a_stale_tree_left_whole_by_the_workshop_is_warned_about() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (clone, root, wt) = one_stale_tree(tmp.path());
+        let entry = wt.join("src").join("foreign.rs");
+        let mut workshop = StoppingWorkshop::new(&Arc::new(AtomicBool::new(false)));
+        workshop.left_whole = Some(entry.clone());
+
+        let log = reap_logged(clone, &root, workshop);
+
+        let warns = warnings(&log);
+        assert_eq!(warns.len(), 1, "{log}");
+        let warn = warns[0];
+        assert!(
+            warn.contains(
+                "a stale worktree is still partly another's after it was taken back; left as it is"
+            ),
+            "{warn}"
+        );
+        assert!(
+            warn.contains("job=\"job-1\"") || warn.contains("job=job-1"),
+            "{warn}"
+        );
+        assert!(
+            warn.contains(&format!("worktree=\"{}\"", wt.display())),
+            "{warn}"
+        );
+        assert!(
+            warn.contains(&format!("entry=\"{}\"", entry.display())),
+            "{warn}"
+        );
+        assert!(wt.is_dir(), "the tree is left whole");
+    }
+
+    /// A stale tree the workshop removes is logged at INFO, with no warning.
+    #[test]
+    fn a_removed_stale_tree_is_logged_without_a_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (clone, root, wt) = one_stale_tree(tmp.path());
+        let workshop = StoppingWorkshop::new(&Arc::new(AtomicBool::new(false)));
+
+        let log = reap_logged(clone, &root, workshop);
+
+        assert!(warnings(&log).is_empty(), "{log}");
+        assert!(
+            log.lines().any(|line| line.contains(" INFO ")
+                && line.contains("removed the worktree a stopped runner left")
+                && line.contains("job-1")),
+            "{log}"
+        );
+        assert!(!wt.exists(), "the tree is removed");
     }
 }
