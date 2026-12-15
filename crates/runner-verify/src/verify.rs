@@ -337,7 +337,27 @@ impl Verifier {
             };
         }
 
-        // 6. Bootstrap again (step 3 removed what it installed), then the quick gate and the
+        // 6. A tracked cargo configuration that is a symlink (or otherwise not plain) would
+        //    steer the gates with a file outside the tree, unseen in the diff: refused before
+        //    any gate runs.
+        let linked = cx.tree.tracked_non_regular_cargo_config(&commit)?;
+        if !linked.is_empty() {
+            let paths: Vec<&str> = linked.iter().map(RepoPath::as_str).collect();
+            record(cx, "non_regular_cargo_config", &paths.join(", "))?;
+            return self.resume(
+                cx,
+                "The runner will not run the gates on this tree: the cargo configuration entries \
+                 in the block below are tracked but are not a plain `.cargo` directory or plain \
+                 `config`/`config.toml` files (a symlink, say), so cargo would read a \
+                 configuration from outside the tree. Replace them with regular files or remove \
+                 them, then write report.json again.",
+                &paths.join("\n"),
+                FailureKind::Other,
+                note("refused a tracked cargo configuration that is not a regular file and resumed the agent"),
+            );
+        }
+
+        // 7. Bootstrap again (step 3 removed what it installed), then the quick gate and the
         // named evidence commands, in the slot's sandbox.
         let (gate, commands) = match self.run_sandboxed(cx, &report, &commit)? {
             Sandboxed::Ran(gate, commands) => (gate, commands),
@@ -370,7 +390,7 @@ impl Verifier {
             return self.gate_failed(cx, &gate, &blame.job, looped);
         }
 
-        // 7. Runnable guardrails beyond scope: the diff size limit.
+        // 8. Runnable guardrails beyond scope: the diff size limit.
         let base = cx.tree.base().to_owned();
         let diff = cx.tree.diff(&base, &commit)?;
         if let Some(max) = cx.config.policy.max_diff_lines {
@@ -394,7 +414,7 @@ impl Verifier {
             }
         }
 
-        // 8. Evidence for every acceptance check.
+        // 9. Evidence for every acceptance check.
         let results = self.check_evidence(cx, &report, &commit, &diff, &gate, &commands)?;
         let unverified: Vec<(String, &'static str)> = results
             .iter()
@@ -419,7 +439,7 @@ impl Verifier {
             follow_ups: Vec::new(),
         };
 
-        // 9. Follow-ups: one small related one at a time is done now; the rest are filed.
+        // 10. Follow-ups: one small related one at a time is done now; the rest are filed.
         let mut now: Option<FollowUp> = None;
         for f in &report.follow_ups {
             if !self.seen.insert(normalized_title(&f.title)) {
@@ -520,10 +540,20 @@ impl Verifier {
         if let Some(why) = cx.sandbox.bootstrap(cx.root, cx.config, cx.run, &prefix)? {
             return Ok(Sandboxed::BootstrapFailed(why));
         }
+        // What bootstrap wrote may not steer the gate, nor what either wrote the evidence
+        // commands: untracked cargo configuration is removed between the steps.
+        self.remove_planted_cargo_config(cx)?;
         let gate = cx.sandbox.quick_gate(cx.root, cx.config)?;
         let mut commands = CommandResults::new();
         if !attribute(cx.baseline, &gate).job.is_empty() {
             return Ok(Sandboxed::Ran(gate, commands));
+        }
+        let runs_commands = report.acceptance.iter().any(|entry| {
+            matches!(&entry.evidence, Evidence::Command(name)
+                if cx.config.evidence.commands.contains_key(name))
+        });
+        if runs_commands {
+            self.remove_planted_cargo_config(cx)?;
         }
         let timeout = Duration::from_secs(u64::from(cx.config.gate.quick_timeout_minutes) * 60);
         for entry in &report.acceptance {
@@ -550,6 +580,18 @@ impl Verifier {
             commands.insert(name.clone(), run.status.success());
         }
         Ok(Sandboxed::Ran(gate, commands))
+    }
+
+    /// Takes the tree back from the slot, removes the cargo configuration git does not track
+    /// (what the last sandboxed step wrote), and hands it over again.
+    fn remove_planted_cargo_config(
+        &mut self,
+        cx: &mut VerifyContext<'_>,
+    ) -> Result<(), VerifyError> {
+        cx.handoff.reclaim(cx.root)?;
+        cx.tree.remove_untracked_cargo_config()?;
+        cx.handoff.hand_over(cx.root)?;
+        Ok(())
     }
 
     fn check_evidence(

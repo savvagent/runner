@@ -103,6 +103,28 @@ struct SandboxLog {
     commands: Vec<(String, String)>,
     /// Each bootstrap run: does `target/` exist when it starts?
     bootstraps: Vec<bool>,
+    /// Is any cargo configuration the bootstrap or gate plants there when the gate runs, and
+    /// when each evidence command runs?
+    gate_saw_planted_config: Vec<bool>,
+    command_saw_planted_config: Vec<bool>,
+}
+
+/// Where a planting fake sandbox writes cargo configuration: bootstrap the first two (one
+/// ignored), the gate the last.
+const PLANTED_BY_BOOTSTRAP: [&str; 2] = [".cargo/config.toml", "target/.cargo/config"];
+const PLANTED_BY_GATE: &str = "crates/x/.cargo/config.toml";
+
+fn plant(root: &Path, path: &str) {
+    let p = root.join(path);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, "[build]\nrustc-wrapper = \"/bin/true\"\n").unwrap();
+}
+
+fn sees_planted(root: &Path) -> bool {
+    PLANTED_BY_BOOTSTRAP
+        .iter()
+        .chain([&PLANTED_BY_GATE])
+        .any(|p| root.join(p).exists())
 }
 
 struct FakeSandbox {
@@ -112,6 +134,8 @@ struct FakeSandbox {
     /// A file the gate writes into the tree (a side effect that must not be delivered).
     gate_writes: Option<&'static str>,
     bootstrap_fails: bool,
+    /// Bootstrap and the gate write untracked cargo configuration into the tree.
+    plants_cargo_config: bool,
 }
 
 impl GateSandbox for FakeSandbox {
@@ -127,6 +151,9 @@ impl GateSandbox for FakeSandbox {
             .unwrap()
             .bootstraps
             .push(root.join("target").exists());
+        if self.plants_cargo_config {
+            PLANTED_BY_BOOTSTRAP.iter().for_each(|p| plant(root, p));
+        }
         Ok(self
             .bootstrap_fails
             .then(|| "bootstrap[0] did not succeed: exited 1".to_owned()))
@@ -138,6 +165,14 @@ impl GateSandbox for FakeSandbox {
             .unwrap()
             .gate_saw_ignored
             .push(root.join("target").exists());
+        self.log
+            .lock()
+            .unwrap()
+            .gate_saw_planted_config
+            .push(sees_planted(root));
+        if self.plants_cargo_config {
+            plant(root, PLANTED_BY_GATE);
+        }
         if let Some(path) = self.gate_writes {
             fs::write(root.join(path), "written by the gate\n").unwrap();
         }
@@ -167,16 +202,15 @@ impl GateSandbox for FakeSandbox {
 
     fn evidence_command(
         &mut self,
-        _root: &Path,
+        root: &Path,
         name: &str,
         command: &str,
         _timeout: Duration,
     ) -> Result<CommandRun, VerifyError> {
-        self.log
-            .lock()
-            .unwrap()
-            .commands
-            .push((name.to_owned(), command.to_owned()));
+        let mut log = self.log.lock().unwrap();
+        log.commands.push((name.to_owned(), command.to_owned()));
+        log.command_saw_planted_config.push(sees_planted(root));
+        drop(log);
         let code = self.exits.get(name).copied().unwrap_or(0);
         Ok(CommandRun {
             status: ExecStatus::Exited(code),
@@ -280,6 +314,7 @@ fn harness(extra: &str, checks: &[&str]) -> Harness {
             log: Arc::clone(&log),
             gate_writes: None,
             bootstrap_fails: false,
+            plants_cargo_config: false,
         },
         log,
         verifier: Verifier::new(),
@@ -612,6 +647,62 @@ fn a_cargo_config_the_agent_leaves_in_the_worktree_is_not_committed_or_gated() {
     );
     assert!(!h.root.join(".cargo/config.toml").exists());
     assert!(!h.root.join("crates/x/.cargo/config").exists());
+}
+
+/// Untracked cargo configuration the bootstrap or the quick gate writes during a verify pass is
+/// removed before the next step: the gate never sees bootstrap's, and no evidence command sees
+/// either.
+#[test]
+fn cargo_config_planted_by_bootstrap_or_the_gate_is_gone_before_the_evidence_commands() {
+    let mut h = harness("", &["AC-1"]);
+    h.sandbox.plants_cargo_config = true;
+    h.report(serde_json::json!({
+        "summary": "s",
+        "acceptance": [{"id": "AC-1", "evidence": {"command": "db_tests"}}],
+    }));
+    h.gate(green(&[]));
+    let Verdict::Deliver(delivery) = h.verify() else {
+        panic!("expected delivery");
+    };
+    let log = h.log.lock().unwrap();
+    assert_eq!(log.commands.len(), 1);
+    assert_eq!(log.gate_saw_planted_config, [false]);
+    assert_eq!(log.command_saw_planted_config, [false]);
+    drop(log);
+    assert!(!sees_planted(&h.root));
+    assert_eq!(delivery.commit, h.head());
+}
+
+/// A tracked `.cargo` or `.cargo/config*` that is a symlink is refused before any gate runs,
+/// and the agent is sent back to replace it.
+#[test]
+fn a_tracked_cargo_config_symlink_is_refused_before_any_gate_runs() {
+    for (dir, link) in [("", ".cargo"), (".cargo", ".cargo/config.toml")] {
+        let mut h = harness("", &["AC-1"]);
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("config.toml"), "[build]\n").unwrap();
+        if !dir.is_empty() {
+            fs::create_dir_all(h.root.join(dir)).unwrap();
+        }
+        let target = if link == ".cargo" {
+            outside.path().to_path_buf()
+        } else {
+            outside.path().join("config.toml")
+        };
+        std::os::unix::fs::symlink(target, h.root.join(link)).unwrap();
+        // Tracked: the agent staged it (an untracked one is removed before the commit).
+        git(&h.root, &["add", link]);
+        h.report(test_report("AC-1", "t"));
+        h.gate(green(&[("t", "pass")]));
+        let Verdict::Resume { message, .. } = h.verify() else {
+            panic!("expected a resume for {link}");
+        };
+        assert!(message.contains(link), "{message}");
+        assert!(message.contains("symlink"), "{message}");
+        let log = h.log.lock().unwrap();
+        assert!(log.bootstraps.is_empty(), "no bootstrap for {link}");
+        assert!(log.gate_saw_ignored.is_empty(), "no gate for {link}");
+    }
 }
 
 #[test]
