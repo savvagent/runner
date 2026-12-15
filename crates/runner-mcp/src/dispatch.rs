@@ -9,7 +9,8 @@
 //! claimable job it polls every minute. A refused `claim_jobs` (someone else took the job, its
 //! issue closed, a lost race) moves on to the next ready job. So does one refused `job_held` (a
 //! person has not released the job's hold yet, SVC-310): that is no work, not an error, and it is
-//! logged once per job, not on every poll.
+//! logged once per job, not on every poll. A repository paused with [`Dispatcher::pause_repo`]
+//! (its trunk cannot run any job) is skipped until the pause runs out or is lifted.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -163,6 +164,9 @@ pub struct Dispatcher {
     stopped: tokio::sync::watch::Sender<bool>,
     /// Jobs a `claim_jobs` was refused `job_held` for, already logged.
     held_logged: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Repositories no slot claims from until the instant given (or until
+    /// [`Dispatcher::resume_repo`]): a prepare failure of the repository's own, not a job's.
+    paused: std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>,
 }
 
 impl Dispatcher {
@@ -207,6 +211,7 @@ impl Dispatcher {
             board,
             stopped: tokio::sync::watch::Sender::new(false),
             held_logged: std::sync::Mutex::default(),
+            paused: std::sync::Mutex::default(),
         })
     }
 
@@ -225,6 +230,39 @@ impl Dispatcher {
     /// Whether [`Dispatcher::stop_claiming`] was called.
     pub fn claiming_stopped(&self) -> bool {
         *self.stopped.borrow()
+    }
+
+    /// Stops every slot claiming from `repo` until `until` passes or [`Dispatcher::resume_repo`]
+    /// is called: a prepare failure showed the repository (its trunk, or the host's setup for
+    /// it) cannot run any job. Other repositories are claimed from as before; claims already
+    /// held are not touched. A later call replaces the instant.
+    pub fn pause_repo(&self, repo: &str, until: tokio::time::Instant) {
+        self.paused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(repo.to_owned(), until);
+    }
+
+    /// Lets slots claim from `repo` again. True when it was paused.
+    pub fn resume_repo(&self, repo: &str) -> bool {
+        self.paused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(repo)
+            .is_some_and(|until| until > tokio::time::Instant::now())
+    }
+
+    /// Whether no slot claims from `repo` now: it was paused and the pause has not run out.
+    pub fn repo_paused(&self, repo: &str) -> bool {
+        let mut paused = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        match paused.get(repo) {
+            Some(until) if *until > tokio::time::Instant::now() => true,
+            Some(_) => {
+                paused.remove(repo);
+                false
+            }
+            None => false,
+        }
     }
 
     /// Sleeps for `delay`, or less when claiming stops meanwhile.
@@ -330,12 +368,20 @@ impl Dispatcher {
         identity: &SlotIdentity,
     ) -> Result<Option<ClaimHandle>, DispatchError> {
         for repo in &self.config.repos {
+            // A paused repository's jobs stay pending: others are still claimed from.
+            if self.repo_paused(repo) {
+                continue;
+            }
             let jobs = self.api.ready(repo, &identity.agent_token).await?;
             for job in jobs {
                 // Checked before each claim: one that Tower granted is always kept (and so
                 // resolved), never dropped on the floor.
                 if self.claiming_stopped() {
                     return Err(DispatchError::ClaimingStopped);
+                }
+                // Paused by another slot meanwhile: its next job would fail the same way.
+                if self.repo_paused(repo) {
+                    break;
                 }
                 match self.try_claim(identity, repo, &job).await? {
                     Attempt::Claimed(handle) => return Ok(Some(handle)),

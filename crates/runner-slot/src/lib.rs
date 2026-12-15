@@ -6,6 +6,10 @@
 //! run it ([`run_job`]), repeat. A slot is busy only while the job needs it: once the PR is open
 //! the slot is free and a [`ReviewTask`] watches the PR.
 //!
+//! Before any slot claims, and after the stale worktrees are removed, each repository's trunk is
+//! fetched and its `runner.toml` read there: one that is missing or invalid is logged and the
+//! repository starts paused ([`pause`]).
+//!
 //! Before it claims anything the runner empties every slot's home (`Workshop::sweep_homes`), so no
 //! job sees what an earlier one left. An agent that could not be stopped keeps its home until
 //! the next start's sweep. Once recovery is done, and still before any claim, the worktrees an
@@ -45,17 +49,20 @@
 //!
 //! # The resolution rule
 //!
-//! Every job ends in exactly one of these, and a job is never re-pended or retried by the
-//! runner:
+//! Every job ends in exactly one of these. A job is never retried by the runner, and re-pended
+//! only when it did nothing wrong and nothing was pushed: a refused credential, or a paused
+//! repository (only before any agent ran for the job):
 //!
 //! | End | Tower |
 //! |---|---|
+//! | Prepare failed for a cause that is the repository's or the host's (no or an invalid `runner.toml` on trunk, a failing bootstrap, a red baseline, the sandbox or toolchain setup, a trunk that cannot be fetched) | `repend_job`, and the repository is paused ([`pause`]) until its trunk moves or a back-off passes; Tower refusing it: `fail_job` as in the rows below (`GATE_FAILED` for a red baseline, else `TOOL_ERROR` `runner error: prepare`) |
+//! | The model API refused the runner's credential (RUN-43) | `repend_job`, and the runner claims nothing more; Tower refusing it: `fail_job` `TOOL_ERROR` |
 //! | The agent's work was delivered and the PR is merged | `await_deploy` or `close_issue`, by `watch_pr` |
 //! | The PR was closed unmerged | `fail_job` `OTHER`, by `watch_pr` |
 //! | A budget, scope or retry limit escalated the run | `escalate_issue`, then `fail_job` `BLOCKED_ON_HUMAN` |
 //! | The agent escalated for a reason the repository allows | `escalate_issue`, then `fail_job` `BLOCKED_ON_HUMAN` |
-//! | The gate failed, the baseline is red, delivery failed | `fail_job` with the kind and a runner-built note |
-//! | The runner itself failed (prepare, agent start, verify, deliver, a panic) | `fail_job` `TOOL_ERROR`, a fixed text |
+//! | The gate failed, delivery failed | `fail_job` with the kind and a runner-built note |
+//! | The runner itself failed (a prepare failure that is the job's own, such as its branch already existing; agent start, verify, deliver, a panic) | `fail_job` `TOOL_ERROR`, a fixed text |
 //! | An escalation was due but Tower never took `escalate_issue` | `fail_job` `TOOL_ERROR` `runner error: escalation not delivered` (no person is waiting, so not `BLOCKED_ON_HUMAN`) |
 //! | The review cannot continue (an unusable delivery record, or an hour of errors) | `fail_job` `TOOL_ERROR` `runner error: review`, the worktree removed |
 //! | A review cannot be resumed after a restart | `fail_job` `TOOL_ERROR` `runner error: delivery hand-off`, the worktree removed |
@@ -85,6 +92,7 @@ mod job;
 pub mod joblog;
 mod kinds;
 pub mod notes;
+pub mod pause;
 mod pipeline;
 mod recheck;
 mod review;
@@ -93,6 +101,7 @@ pub mod sandbox;
 pub mod seams;
 
 pub use job::{JobEnd, JobEnv, RunnerSettings, run_job};
+pub use pause::{PAUSE_INITIAL, PAUSE_MAX, PauseCause, TRUNK_POLL};
 pub use review::{MAX_REVIEW_FAILURES, RETRY_WAIT, ReviewTask};
 pub use runner::{CLAIM_RETRY_WAIT, Runner, RunnerError};
 pub use sandbox::{EnvValue, RepoSandbox};

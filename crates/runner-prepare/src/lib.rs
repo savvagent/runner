@@ -35,8 +35,8 @@ pub use junit::{
     parse_junit, read_junit,
 };
 pub use prepare::{
-    PrepareRequest, Prepared, StaleDiscard, StaleWorktree, TreeOwners, discard, discard_stale,
-    prepare, run_bootstrap, stale_worktrees, tree_owners,
+    PrepareRequest, Prepared, StaleDiscard, StaleWorktree, TreeOwners, config_at, discard,
+    discard_stale, fetch_trunk, prepare, run_bootstrap, stale_worktrees, tree_owners,
 };
 pub use scan::{
     MAX_SCAN_OBJECT_BYTES, MAX_SCAN_OBJECTS, MAX_SCAN_TOTAL_BYTES, ObjectKind, SCAN_DEADLINE,

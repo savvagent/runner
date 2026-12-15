@@ -154,6 +154,41 @@ impl Repos {
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
     }
 
+    /// Commits on the remote's `main` (from a scratch checkout of it), with `runner.toml` set to
+    /// `toml`, or removed when none; returns the new commit.
+    pub fn change_trunk(&self, toml: Option<&str>) -> String {
+        let seed = self.remote.with_file_name("trunk-seed");
+        if seed.exists() {
+            git(&seed, &["fetch", "-q", "origin"]);
+            git(&seed, &["reset", "-q", "--hard", "origin/main"]);
+        } else {
+            git(
+                self.remote.parent().unwrap(),
+                &["clone", "-q", self.remote.to_str().unwrap(), "trunk-seed"],
+            );
+        }
+        let file = seed.join(".savvagent/runner.toml");
+        match toml {
+            Some(text) => {
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(&file, text).unwrap();
+                git(&seed, &["add", "-A"]);
+            }
+            None => {
+                git(
+                    &seed,
+                    &["rm", "-q", "--ignore-unmatch", ".savvagent/runner.toml"],
+                );
+            }
+        }
+        git(
+            &seed,
+            &["commit", "-q", "--allow-empty", "-m", "trunk moves"],
+        );
+        git(&seed, &["push", "-q", "origin", "HEAD:main"]);
+        git(&seed, &["rev-parse", "HEAD"])
+    }
+
     /// Every branch of the remote.
     pub fn remote_branches(&self) -> Vec<String> {
         git(
@@ -259,6 +294,20 @@ pub struct FakeWorkshop {
     /// Written to `cargo/config.toml` in every job cache by each quick gate after it ran, as
     /// repository code the gate runs (a test, a `build.rs`) could.
     pub quick_plants: Mutex<Option<String>>,
+    /// How the next prepares fail once `runner.toml` is read, one per prepare (empty: they
+    /// succeed).
+    pub prepare_faults: Mutex<VecDeque<PrepareFault>>,
+}
+
+/// A scripted prepare failure (see [`FakeWorkshop::prepare_faults`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrepareFault {
+    /// The quick gate on the base commit exits non-zero: the repository's.
+    BaselineRed,
+    /// The bootstrap fails on the base commit: the repository's.
+    Bootstrap,
+    /// The job's branch already exists in the clone: the job's own.
+    BranchTaken,
 }
 
 /// Each gate run (`quick` or `full`) and the files in every job cache when it ran.
@@ -317,6 +366,7 @@ impl FakeWorkshop {
             commands: Mutex::new(Vec::new()),
             cache_seen: Arc::new(Mutex::new(Vec::new())),
             quick_plants: Mutex::new(None),
+            prepare_faults: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -367,13 +417,39 @@ impl Workshop for FakeWorkshop {
             ],
         )
         .map_err(git_error)?;
+        // As prepare reads it: a missing file is a `Config` error too.
         let toml = try_git(
             req.repo,
             &["show", &format!("{base}:.savvagent/runner.toml")],
         )
-        .map_err(git_error)?;
+        .map_err(|_| {
+            PrepareError::Config(format!(".savvagent/runner.toml is missing at {base}"))
+        })?;
         let config =
             RunnerConfig::from_toml_str(&toml).map_err(|e| PrepareError::Config(e.to_string()))?;
+        let fault = self.prepare_faults.lock().unwrap().pop_front();
+        match fault {
+            None => {}
+            Some(PrepareFault::BaselineRed) => {
+                return Err(PrepareError::BaselineRed {
+                    base,
+                    limit: config.gate.baseline_red_limit,
+                    failures: [savvagent_runner_prepare::Failure::GateExit].into(),
+                });
+            }
+            Some(PrepareFault::Bootstrap) => {
+                return Err(PrepareError::Bootstrap {
+                    index: 0,
+                    status: "exit 1".to_owned(),
+                });
+            }
+            Some(PrepareFault::BranchTaken) => {
+                return Err(PrepareError::InvalidInput {
+                    what: "branch name",
+                    reason: "it already exists in the runner's clone".to_owned(),
+                });
+            }
+        }
         let branch = render_branch(&config, &req.branch)?;
         try_git(
             req.repo,
@@ -1225,7 +1301,12 @@ impl Host {
 
     /// A pending job for issue `key` with a real-looking context bundle.
     pub fn add_job(&self, job: &str, key: &str) {
-        self.fake.add_job(job, key, REPO);
+        self.add_job_in(REPO, job, key);
+    }
+
+    /// A pending job of repository `repo` for issue `key`, as [`Host::add_job`] makes one.
+    pub fn add_job_in(&self, repo: &str, job: &str, key: &str) {
+        self.fake.add_job(job, key, repo);
         self.fake.set_context(
             job,
             json!({
@@ -1283,12 +1364,55 @@ impl Host {
 
     /// Starts a runner with one slot per workshop: `workshops[i]` is slot `i + 1`'s.
     pub async fn start_with(&self, workshops: Vec<Arc<FakeWorkshop>>, drain: Duration) -> Running {
+        self.start_with_repos(workshops, drain, &[]).await
+    }
+
+    /// Starts a runner with `slots` slots that claims from this host's repository, then from
+    /// each of `others` (slug, repository), in that order, as `run --all` does.
+    pub async fn start_all(
+        &self,
+        slots: u32,
+        drain: Duration,
+        others: &[(&str, &Repos)],
+    ) -> Running {
+        self.start_with_repos(vec![self.workshop.clone(); slots as usize], drain, others)
+            .await
+    }
+
+    async fn start_with_repos(
+        &self,
+        workshops: Vec<Arc<FakeWorkshop>>,
+        drain: Duration,
+        others: &[(&str, &Repos)],
+    ) -> Running {
         let slots = u32::try_from(workshops.len()).unwrap();
+        let sandbox = self.sandbox.lock().unwrap().clone();
+        let mut repos = vec![RepoTools {
+            slug: REPO.to_owned(),
+            clone: self.repos.clone.clone(),
+            remote: "origin".to_owned(),
+            default_branch: "main".to_owned(),
+            pusher: Arc::new(GitPusher::new(&self.repos.clone, "origin").unwrap()),
+            forge: self.forge.clone(),
+            sandbox: sandbox.clone(),
+        }];
+        for (slug, other) in others {
+            repos.push(RepoTools {
+                slug: (*slug).to_owned(),
+                clone: other.clone.clone(),
+                remote: "origin".to_owned(),
+                default_branch: "main".to_owned(),
+                pusher: Arc::new(GitPusher::new(&other.clone, "origin").unwrap()),
+                forge: FakeForge::new(&other.remote),
+                sandbox: sandbox.clone(),
+            });
+        }
+        let slugs = repos.iter().map(|repo| repo.slug.clone()).collect();
         let api = Arc::new(TowerApi::new(McpClient::new(self.fake.transport())));
         let dispatcher = Dispatcher::start(
             api,
             DispatchConfig {
-                repos: vec![REPO.to_owned()],
+                repos: slugs,
                 slots,
                 host: "host-a".to_owned(),
                 name_prefix: "runner".to_owned(),
@@ -1300,15 +1424,7 @@ impl Host {
         .unwrap();
         let runner = Runner {
             dispatcher: Arc::new(dispatcher),
-            repos: vec![RepoTools {
-                slug: REPO.to_owned(),
-                clone: self.repos.clone.clone(),
-                remote: "origin".to_owned(),
-                default_branch: "main".to_owned(),
-                pusher: Arc::new(GitPusher::new(&self.repos.clone, "origin").unwrap()),
-                forge: self.forge.clone(),
-                sandbox: self.sandbox.lock().unwrap().clone(),
-            }],
+            repos,
             slots: workshops
                 .into_iter()
                 .map(|workshop| SlotTools {

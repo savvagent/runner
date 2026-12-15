@@ -31,6 +31,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 use crate::issue::{IssueInfo, attempt_slug, branch_slug};
+use crate::pause::PauseCause;
 use crate::recheck::{Recheck, RecheckRequest};
 use crate::seams::{PrepareInputs, RepoTools, SlotTools};
 
@@ -59,6 +60,16 @@ pub(crate) enum Ended {
     /// Phase `failed`: a cancel was requested before delivery (RUN-24). Nothing was pushed:
     /// cancel the job.
     Cancelled,
+    /// Phase `failed`: prepare failed for a cause that is the repository's or the host's, before
+    /// any agent ran and with nothing pushed. Hand the job back and pause the repository; when
+    /// Tower will not take the job back, fail it `kind` with `error`, as it would have been.
+    RepoPaused {
+        cause: PauseCause,
+        /// The trunk commit it failed on, when known.
+        base: Option<String>,
+        kind: FailureKind,
+        error: String,
+    },
 }
 
 /// Sent to the async half: post the phase notes up to the first `at_len` timeline entries, with
@@ -516,20 +527,75 @@ impl Pipeline {
         if self.lost() {
             return Ended::Lost;
         }
-        if err.failure_kind() == savvagent_runner_prepare::FailureKind::GateFailed {
-            let detail = self.run.redact_text(&err.to_string());
-            tracing::warn!(job = %self.job, %detail, "the baseline is red");
+        let red = err.failure_kind() == savvagent_runner_prepare::FailureKind::GateFailed;
+        // What the job would be failed with were the repository not paused.
+        let (kind, error) = if red {
             let text = match &err {
                 PrepareError::BaselineRed { .. } => err.to_string(),
                 other => other.reason(),
             };
-            return self.failed(
-                FailureKind::GateFailed,
-                text,
-                savvagent_runner_prepare::MAIN_IS_RED,
-            );
+            (FailureKind::GateFailed, text)
+        } else {
+            (FailureKind::ToolError, runner_error("prepare"))
+        };
+        if let Some(cause) = PauseCause::of(&err) {
+            let base = match &err {
+                PrepareError::BaselineRed { base, .. } => Some(base.clone()),
+                _ => crate::gitq::trunk_commit(
+                    &self.repo.clone,
+                    &self.repo.remote,
+                    &self.repo.default_branch,
+                ),
+            };
+            return self.repo_paused(cause, base, &err, kind, error);
+        }
+        if red {
+            let detail = self.run.redact_text(&err.to_string());
+            tracing::warn!(job = %self.job, %detail, "the baseline is red");
+            return self.failed(kind, error, savvagent_runner_prepare::MAIN_IS_RED);
         }
         self.tool_error("prepare", &err)
+    }
+
+    /// Prepare failed for `cause`, the repository's or the host's: the run ends `failed` and the
+    /// job goes back to the queue (see [`crate::pause`]). The detail is logged and kept in the
+    /// run record only.
+    fn repo_paused(
+        &self,
+        cause: PauseCause,
+        base: Option<String>,
+        detail: &dyn std::fmt::Display,
+        kind: FailureKind,
+        error: String,
+    ) -> Ended {
+        let detail = self.run.redact_text(&detail.to_string());
+        tracing::warn!(
+            job = %self.job,
+            repo = %self.repo.slug,
+            cause = cause.as_str(),
+            %detail,
+            "prepare failed for a cause that is the repository's, not the job's"
+        );
+        let recorded = self.run.append_event(&serde_json::json!({
+            "kind": "slot",
+            "action": "repo_paused",
+            "cause": cause.as_str(),
+            "base": base,
+            "detail": detail,
+        }));
+        if let Err(err) = recorded {
+            tracing::warn!(job = %self.job, error = %err, "could not record the pause");
+        }
+        if let Err(err) = self.enter(Phase::Failed) {
+            tracing::error!(job = %self.job, error = %err, "could not mark the run failed");
+        }
+        self.progress(Some(cause.note()));
+        Ended::RepoPaused {
+            cause,
+            base,
+            kind,
+            error,
+        }
     }
 
     fn drive(&self, cleanup: &mut Cleanup<'_>) -> Ended {
@@ -556,7 +622,16 @@ impl Pipeline {
         // host configuration checked the egress rules at startup, so this fails only on a bug.
         let mut command = match self.repo.sandbox.command(&cache) {
             Ok(command) => command,
-            Err(err) => return self.tool_error("prepare", &err),
+            // The repository's sandbox settings: every job of it would fail the same way.
+            Err(err) => {
+                return self.repo_paused(
+                    PauseCause::Sandbox,
+                    None,
+                    &err,
+                    FailureKind::ToolError,
+                    runner_error("prepare"),
+                );
+            }
         };
         // A lost claim kills whatever repository command is running (a quick or full gate, a
         // bootstrap, an evidence command) instead of letting it run to its own timeout.
