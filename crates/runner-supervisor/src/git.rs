@@ -201,6 +201,48 @@ impl GitWorktree {
         Ok(paths)
     }
 
+    /// The cargo configuration entries commit `rev` tracks that are not plain: a `.cargo` that
+    /// is not a directory, or a `.cargo/config` or `.cargo/config.toml` that is not a regular
+    /// file (a symlink, say). Through a tracked symlink a gate would read a configuration from
+    /// outside the tree, which no review of the diff shows. Sorted.
+    pub fn tracked_non_regular_cargo_config(
+        &self,
+        rev: &str,
+    ) -> Result<Vec<RepoPath>, WorktreeError> {
+        let rev = full_id(rev)?;
+        let listing = self.output(
+            "ls-tree",
+            &["ls-tree", "-r", "-t", "-z", "--full-tree", rev],
+        )?;
+        let mut found = Vec::new();
+        for record in listing.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            let Some(tab) = record.iter().position(|b| *b == b'\t') else {
+                continue;
+            };
+            let (meta, path) = (&record[..tab], &record[tab + 1..]);
+            let mode = meta.split(|b| *b == b' ').next().unwrap_or_default();
+            let name = path.rsplit(|b| *b == b'/').next().unwrap_or_default();
+            let parent = path
+                .len()
+                .checked_sub(name.len() + 1)
+                .map(|end| &path[..end]);
+            let parent_is_cargo = parent
+                .is_some_and(|p| p.rsplit(|b| *b == b'/').next() == Some(b".cargo".as_slice()));
+            let bad = match name {
+                b".cargo" => mode != b"040000",
+                b"config" | b"config.toml" if parent_is_cargo => {
+                    mode != b"100644" && mode != b"100755"
+                }
+                _ => false,
+            };
+            if bad {
+                found.push(RepoPath::parse_bytes(path)?);
+            }
+        }
+        found.sort();
+        Ok(found)
+    }
+
     /// Stages everything (`add -A`) and commits it as `identity`, with hooks off and no signing;
     /// the new commit's full id. An unchanged tree still gets a commit, so every verify step has
     /// its own. `message` is the runner's text.

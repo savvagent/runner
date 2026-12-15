@@ -37,6 +37,13 @@ pub trait VerifyTree {
     /// Removes every cargo configuration git does not track (ignored or not), so only one that
     /// is in the diff can steer a gate. Called right before the tree goes to a gate.
     fn remove_untracked_cargo_config(&mut self) -> Result<(), WorktreeError>;
+    /// The cargo configuration entries `commit` tracks that are not plain (a `.cargo` that is
+    /// not a directory, a `.cargo/config*` that is not a regular file): through a symlink a gate
+    /// would read a configuration from outside the tree.
+    fn tracked_non_regular_cargo_config(
+        &mut self,
+        commit: &str,
+    ) -> Result<Vec<RepoPath>, WorktreeError>;
     /// Commits everything as `identity`; the new commit id.
     fn commit(&mut self, identity: &CommitIdentity, message: &str)
     -> Result<String, WorktreeError>;
@@ -64,6 +71,13 @@ impl VerifyTree for GitWorktree {
 
     fn remove_untracked_cargo_config(&mut self) -> Result<(), WorktreeError> {
         GitWorktree::remove_untracked_cargo_config(self).map(drop)
+    }
+
+    fn tracked_non_regular_cargo_config(
+        &mut self,
+        commit: &str,
+    ) -> Result<Vec<RepoPath>, WorktreeError> {
+        GitWorktree::tracked_non_regular_cargo_config(self, commit)
     }
 
     fn commit(

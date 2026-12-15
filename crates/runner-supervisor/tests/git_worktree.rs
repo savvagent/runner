@@ -583,6 +583,39 @@ fn untracked_cargo_config_is_removed_and_a_tracked_one_is_in_the_diff() {
     assert!(tree.remove_untracked_cargo_config().unwrap().is_empty());
 }
 
+/// A tracked `.cargo` that is not a directory, or a tracked `.cargo/config*` that is not a
+/// regular file, is named; plain ones (and other files named `config`) are not.
+#[test]
+fn tracked_cargo_config_symlinks_are_named() {
+    let repo = Repo::new();
+    let tree = repo.tree();
+    let root = repo.root();
+    assert!(
+        tree.tracked_non_regular_cargo_config(&repo.base)
+            .unwrap()
+            .is_empty()
+    );
+    fs::create_dir_all(root.join("plain/.cargo")).unwrap();
+    fs::write(root.join("plain/.cargo/config.toml"), "[build]\n").unwrap();
+    fs::write(root.join("plain/config"), "not cargo\n").unwrap();
+    symlink("/tmp", root.join("plain/linked-config")).unwrap();
+    symlink("/tmp/elsewhere", root.join(".cargo")).unwrap();
+    fs::create_dir_all(root.join("sub/.cargo")).unwrap();
+    symlink("/tmp/x.toml", root.join("sub/.cargo/config.toml")).unwrap();
+    symlink("/tmp/y", root.join("sub/.cargo/config")).unwrap();
+    let head = tree.commit_all(&identity(), "cargo links").unwrap();
+    let found: Vec<String> = tree
+        .tracked_non_regular_cargo_config(&head)
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().to_owned())
+        .collect();
+    assert_eq!(
+        found,
+        [".cargo", "sub/.cargo/config", "sub/.cargo/config.toml"]
+    );
+}
+
 #[test]
 fn clean_ignored_removes_a_nested_repository_inside_an_ignored_directory() {
     let repo = Repo::new();
