@@ -91,12 +91,13 @@ impl Host {
     }
 
     /// Hands `path` to slot 2 through its workshop's real handoff, as prepare does.
+    /// Recorded first, so a handoff that fails partway is still taken back.
     fn hand_to_slot2(&mut self, path: &Path) {
+        self.handed.push(path.to_path_buf());
         self.slot2
             .handoff()
             .hand_over(path)
             .expect("hand over to slot 2");
-        self.handed.push(path.to_path_buf());
     }
 
     fn owners(&self, tree: &Path) -> (TreeOwner, TreeOwner) {
@@ -116,7 +117,10 @@ impl Drop for Host {
     fn drop(&mut self) {
         let handoff = self.slot2.handoff();
         for path in self.handed.iter().rev() {
-            let _ = handoff.reclaim(path);
+            // Never panic here: a test already unwinding would abort.
+            if let Err(err) = handoff.reclaim(path) {
+                eprintln!("could not take {} back from slot 2: {err}", path.display());
+            }
         }
     }
 }
@@ -143,6 +147,26 @@ fn a_tree_handed_to_slot_2_is_slot_2s_and_not_slot_1s() {
 
     assert_eq!(slot2, TreeOwner::ThisSlot);
     assert_eq!(slot1, TreeOwner::Other);
+}
+
+/// AC-1, by the root alone: an empty directory handed to slot 2 has no entry of slot 2's uid,
+/// so only its root's group (slot 2's) makes it slot 2's. To slot 1 nothing in it is anyone
+/// else's: it is the runner's.
+#[test]
+#[ignore = "sandbox host: needs user namespaces and subordinate ids; `just test` runs it"]
+fn an_empty_tree_handed_to_slot_2_is_slot_2s_by_its_roots_group() {
+    let mut host = Host::new();
+    let tree = host.root().join("empty");
+    fs::create_dir(&tree).expect("dir");
+    host.hand_to_slot2(&tree);
+    let root = fs::metadata(&tree).expect("meta");
+    assert_eq!(root.uid(), rustix::process::getuid().as_raw());
+    assert_eq!(root.gid(), host.slot2.executor().config().slot.gid);
+
+    let (slot1, slot2) = host.owners(&tree);
+
+    assert_eq!(slot2, TreeOwner::ThisSlot);
+    assert_eq!(slot1, TreeOwner::Runner);
 }
 
 /// AC-2: a runner-owned tree with one file deep inside owned by slot 2's uid is slot 2's, and to
