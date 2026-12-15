@@ -528,19 +528,26 @@ pre-fills each fresh job cache instead:
 - **When it is filled.** Before each job's prepare, the runner fetches the trunk into its clone
   and reads the base commit's `Cargo.lock` from git. Only when that differs from the one the seed
   was last filled from does it export the base commit's tree from git into the seed's own
-  `checkout/` (never a job's worktree or job cache), remove `.cargo/config`,
-  `.cargo/config.toml`, `rust-toolchain` and `rust-toolchain.toml` from it, and run
-  `cargo fetch --locked` there, as the runner, outside the sandbox, with the seed's `CARGO_HOME`
-  and an environment built from nothing but `PATH`, `HOME`, `RUSTUP_HOME`, `LANG` and `LC_ALL`
-  (no repository variable, no token). Crates the new lockfile no longer names are pruned. The
+  `checkout/` (never a job's worktree or job cache), remove every symlink, `.cargo` (file or
+  directory), `rust-toolchain` and `rust-toolchain.toml` from it, and run
+  `cargo fetch --locked` there, as the runner, outside the sandbox, with the seed's `CARGO_HOME`,
+  an empty `HOME` of the seed's own (so none of the operator's git, ssh or netrc configuration
+  applies) and an environment built from nothing but `PATH`, `RUSTUP_HOME` (the runner's, or
+  `~/.rustup`), `LANG` and `LC_ALL` (no repository variable, no token). Before cargo runs, the
+  fill refuses a `Cargo.lock` that locks a package from anywhere but crates.io (a git source,
+  another registry) or without a checksum, and any `Cargo.toml` in the tree that names a `git` or
+  `registry` dependency, a `[patch]` or `[replace]`, or a `path`, `workspace` or workspace member
+  outside the tree: the runner's cargo reaches only crates.io and reads only the tree. Crates the
+  new lockfile no longer names are pruned, and every `.crate` in the seed is checked against the
+  sha256 in `Cargo.lock` before and after the fetch: one that does not match (say, half written
+  by a fill that was killed) is removed, and a fill that still leaves one fails. The
   `cargo` is the first one in the repository's `[repos.sandbox] path`, else in the runner's
   `PATH`. The runner's own host needs to reach `index.crates.io` and `static.crates.io`.
 - **How a job gets it.** Each fresh job cache (the first and each reset before a gate) gets
   copies (never hard links, so the slot holds no runner-owned inode) of the seed's `.crate` files
   under `<CARGO_HOME>/registry/cache/`, made by the runner before the cache is handed to the
   slot, which then owns them. `CARGO_HOME` must be in the job cache (`{job_cache}/...`, or
-  unset); a fixed `CARGO_HOME` with `crate_seed = true` is refused at startup. cargo still
-  checks every `.crate` against the checksum in `Cargo.lock`.
+  unset); a fixed `CARGO_HOME` with `crate_seed = true` is refused at startup.
 - **Why only the runner writes it.** The seed outlives jobs and feeds every later job's gates.
   If a job, its agent or the code a gate runs could write to it, one job could plant a crate or
   a cargo config that steers another job's gates. So nothing is ever copied from a job cache or
@@ -548,6 +555,10 @@ pre-fills each fresh job cache instead:
 
 A failed fill (no network, a lockfile cargo refuses) or a failed copy (a missing or unreadable
 seed) is logged as a warning, and the job goes on with an empty job cache, as without the seed.
+When cargo itself failed (no network, a timeout, a checksum mismatch), the same `Cargo.lock` is
+not tried again for 15 minutes (a changed one is tried at once), so a host without network does
+not hold every job start for a fetch timeout; remove `<seed>/Cargo.lock.failed` to try at once. A
+failure on the runner's side (no `cargo`, a full disk) is tried again by the next job.
 
 #### Running the runner on this repository
 

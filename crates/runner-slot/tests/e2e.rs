@@ -2263,7 +2263,8 @@ async fn a_stale_worktree_of_a_slot_no_longer_configured_is_left_whole() {
 /// The `.crate` files the seed tests' `Cargo.lock` locks, in the index cargo names for
 /// crates.io.
 const SEED_INDEX: &str = "index.crates.io-1949cf8c6b5b557f";
-const SEED_LOCK: &str = "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"b\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+/// The checksums are the sha256 of what the fake `cargo` below writes for each crate.
+const SEED_LOCK: &str = "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"d01e7e16afbe9e41428f48b607161d67d0935bb922d425ea97181e65974cdfa5\"\n\n[[package]]\nname = \"b\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"06bed5ce5122cd1cde8fd809a698fe9a0bd1a6c40a7d5c17f2f6808a8db6fd47\"\n";
 
 /// Commits `SEED_LOCK` to the base, and gives the host a crate seed filled by a fake `cargo`
 /// that "downloads" what the lock names (or fails, with `fails`), logging each run.
