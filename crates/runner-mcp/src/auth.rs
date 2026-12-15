@@ -113,22 +113,45 @@ pub fn keyring_store(kind: &str, secret: &Secret) -> Result<(), AuthError> {
             SECRET_TOOL_PATHS.join(" and ")
         )));
     };
-    keyring_store_with(program, kind, secret)
+    keyring_store_with(program, kind, secret, &crate::secret_service::diagnose)
 }
 
-/// [`keyring_store`] with `program` as `secret-tool`.
-fn keyring_store_with(program: &str, kind: &str, secret: &Secret) -> Result<(), AuthError> {
+/// The keyring error for `failure`, naming the cause when `diagnose` (the Secret Service's own
+/// account of the default collection, RUN-62) can tell one: no default collection, or a locked
+/// one no prompter can unlock. Both point at the command that fixes them.
+fn keyring_failure(failure: &str, diagnose: &dyn Fn() -> Option<String>) -> AuthError {
+    AuthError::Keyring(match diagnose() {
+        Some(cause) => format!("{failure}: {cause}"),
+        None => format!(
+            "{failure}; is the keyring unlocked? On a host without a desktop, `{}` creates or \
+             unlocks it",
+            crate::secret_service::KEYRING_COMMAND
+        ),
+    })
+}
+
+/// [`keyring_store`] with `program` as `secret-tool`, and `diagnose` explaining a failure.
+fn keyring_store_with(
+    program: &str,
+    kind: &str,
+    secret: &Secret,
+    diagnose: &dyn Fn() -> Option<String>,
+) -> Result<(), AuthError> {
     let mut args = vec!["store", KEYRING_LABEL];
     args.extend(KEYRING_ATTRIBUTES);
     args.push(kind);
     // No trailing newline: secret-tool keeps whatever stdin holds.
-    let (status, _) = run_secret_tool(program, &args, Some(secret.expose().as_bytes()))?;
+    let (status, _) = match run_secret_tool(program, &args, Some(secret.expose().as_bytes())) {
+        Err(SecretToolError::TimedOut(failure)) => return Err(keyring_failure(&failure, diagnose)),
+        other => other?,
+    };
     if status.success() {
         Ok(())
     } else {
-        Err(AuthError::Keyring(format!(
-            "secret-tool store failed ({status}); is the keyring unlocked?"
-        )))
+        Err(keyring_failure(
+            &format!("secret-tool store failed ({status})"),
+            diagnose,
+        ))
     }
 }
 
@@ -246,15 +269,61 @@ fn keyring_command(program: &str) -> Command {
 /// `secret-tool lookup service savvagent-runner kind <kind>`, killed after [`KEYRING_TIMEOUT`].
 /// No `secret-tool` installed, or no entry (a non-zero exit), is `Ok(None)`. It runs with an
 /// environment built from nothing ([`KEYRING_ENV_PASSED`] and a fixed `PATH`).
+///
+/// A failed lookup is also what a keyring with no default collection, or a locked one no prompter
+/// can unlock, looks like: when the Secret Service says that is the case, it is an error naming
+/// the cause (RUN-62), not a missing entry.
 fn keyring_lookup(kind: &str) -> Result<Option<String>, AuthError> {
     let Some(program) = SECRET_TOOL_PATHS.iter().find(|p| Path::new(p).is_file()) else {
         return Ok(None);
     };
+    keyring_lookup_with(program, kind, &crate::secret_service::diagnose)
+}
+
+/// [`keyring_lookup`] with `program` as `secret-tool`, and `diagnose` explaining a failure.
+fn keyring_lookup_with(
+    program: &str,
+    kind: &str,
+    diagnose: &dyn Fn() -> Option<String>,
+) -> Result<Option<String>, AuthError> {
     let mut args = vec!["lookup"];
     args.extend(KEYRING_ATTRIBUTES);
     args.push(kind);
-    let (status, out) = run_secret_tool(program, &args, None)?;
-    Ok(status.success().then_some(out))
+    let (status, out) = match run_secret_tool(program, &args, None) {
+        Err(SecretToolError::TimedOut(failure)) => return Err(keyring_failure(&failure, diagnose)),
+        other => other?,
+    };
+    if status.success() {
+        return Ok(Some(out));
+    }
+    match diagnose() {
+        Some(cause) => Err(AuthError::Keyring(format!(
+            "secret-tool lookup failed: {cause}"
+        ))),
+        None => Ok(None),
+    }
+}
+
+/// Why `secret-tool` could not be run to completion.
+enum SecretToolError {
+    /// It did not answer in time (a locked keyring waiting on a prompter, say).
+    TimedOut(String),
+    Other(AuthError),
+}
+
+impl From<SecretToolError> for AuthError {
+    fn from(err: SecretToolError) -> Self {
+        match err {
+            SecretToolError::TimedOut(why) => AuthError::Keyring(why),
+            SecretToolError::Other(err) => err,
+        }
+    }
+}
+
+impl From<AuthError> for SecretToolError {
+    fn from(err: AuthError) -> Self {
+        SecretToolError::Other(err)
+    }
 }
 
 /// Runs `program args`, writing `stdin` (then closing it) when given, and returns its exit
@@ -263,7 +332,7 @@ fn run_secret_tool(
     program: &str,
     args: &[&str],
     stdin: Option<&[u8]>,
-) -> Result<(std::process::ExitStatus, String), AuthError> {
+) -> Result<(std::process::ExitStatus, String), SecretToolError> {
     let mut command = keyring_command(program);
     let mut child = command
         .args(args)
@@ -282,9 +351,7 @@ fn run_secret_tool(
         if let Err(err) = std::io::Write::write_all(&mut pipe, bytes) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(AuthError::Keyring(format!(
-                "cannot write to secret-tool: {err}"
-            )));
+            return Err(AuthError::Keyring(format!("cannot write to secret-tool: {err}")).into());
         }
     }
     // Read on a thread so the wait below can time out. The thread drops the pipe after the cap,
@@ -303,19 +370,19 @@ fn run_secret_tool(
             Ok(None) if started.elapsed() >= KEYRING_TIMEOUT => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(AuthError::Keyring(format!(
-                    "secret-tool did not answer within {}s (is the keyring locked?)",
+                return Err(SecretToolError::TimedOut(format!(
+                    "secret-tool did not answer within {}s",
                     KEYRING_TIMEOUT.as_secs()
                 )));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(err) => return Err(AuthError::Keyring(err.to_string())),
+            Err(err) => return Err(AuthError::Keyring(err.to_string()).into()),
         }
     };
     let out = match reader.map(std::thread::JoinHandle::join) {
         Some(Ok(Ok(out))) => out,
-        Some(Ok(Err(err))) => return Err(AuthError::Keyring(err.to_string())),
-        Some(Err(_)) => return Err(AuthError::Keyring("the keyring reader panicked".into())),
+        Some(Ok(Err(err))) => return Err(AuthError::Keyring(err.to_string()).into()),
+        Some(Err(_)) => return Err(AuthError::Keyring("the keyring reader panicked".into()).into()),
         None => String::new(),
     };
     Ok((status, out))
@@ -467,6 +534,7 @@ mod tests {
             script.to_str().expect("utf-8"),
             super::REFRESH_TOKEN_KIND,
             &secret,
+            &|| panic!("a store that succeeds is not diagnosed"),
         )
         .expect("stores");
         assert_eq!(
@@ -484,8 +552,51 @@ mod tests {
     #[test]
     fn a_failing_store_is_an_error_without_the_secret() {
         let secret = Secret::new("refresh-token-0123456789");
-        let err = super::keyring_store_with("/bin/false", "oauth-refresh-token", &secret)
+        let err = super::keyring_store_with("/bin/false", "oauth-refresh-token", &secret, &|| None)
             .expect_err("fails");
         assert!(!err.to_string().contains(secret.expose()), "{err}");
+        // Without a known cause, the error still points at the command.
+        assert!(
+            err.to_string().contains("savvagent-runner keyring"),
+            "{err}"
+        );
+    }
+
+    /// A keyring with no default collection, or a locked one no prompter can unlock, is named as
+    /// the cause of a failed store or lookup, with the command that fixes it (RUN-62 AC-4).
+    #[test]
+    fn a_failed_keyring_access_names_the_cause_and_the_command() {
+        use crate::secret_service::{LOGIN_PATH, State, diagnosis};
+        let secret = Secret::new("refresh-token-0123456789");
+        for state in [
+            State::NoDefault,
+            State::Default {
+                path: LOGIN_PATH.into(),
+                locked: true,
+            },
+        ] {
+            let cause = diagnosis(&state).expect("a cause");
+            let diagnose = || diagnosis(&state);
+            let stored =
+                super::keyring_store_with("/bin/false", "github-token", &secret, &diagnose)
+                    .expect_err("fails");
+            let looked = super::keyring_lookup_with("/bin/false", "github-token", &diagnose)
+                .expect_err("a lookup in a keyring that cannot answer is an error");
+            for err in [stored, looked] {
+                let text = err.to_string();
+                assert!(text.contains(&cause), "{text}");
+                assert!(text.contains("savvagent-runner keyring"), "{text}");
+            }
+        }
+        // An unlocked keyring without the entry is a missing entry, not an error.
+        let unlocked = State::Default {
+            path: LOGIN_PATH.into(),
+            locked: false,
+        };
+        assert!(
+            super::keyring_lookup_with("/bin/false", "github-token", &|| diagnosis(&unlocked))
+                .expect("ok")
+                .is_none()
+        );
     }
 }

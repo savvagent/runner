@@ -6,12 +6,13 @@
 //! SIGTERM (see the README's "Running the runner"); `status`, `show <job>` and `logs <job>` read
 //! the run store, so they work while it runs. `version` prints the version and the commit the
 //! binary was built from, and with `--check` whether that commit is behind savvagent/runner `main`
-//! (RUN-58).
+//! (RUN-58). `keyring` creates or unlocks the login keyring on a host with no desktop (RUN-62).
 
 mod checkout;
 mod commands;
 mod host_config;
 mod init;
+mod keyring;
 mod log;
 mod login;
 mod run;
@@ -82,6 +83,11 @@ enum Command {
         #[arg(long)]
         no_browser: bool,
     },
+    /// Create the login keyring when there is none, or unlock it when it is locked, asking for
+    /// its password on this terminal: for a host with no desktop, on first setup and after each
+    /// reboot. Talks to the Secret Service already running on the session bus; it never starts a
+    /// keyring daemon of its own.
+    Keyring,
     /// Take jobs from Savvagent and work them until SIGINT or SIGTERM.
     Run {
         /// The host configuration. Default: $XDG_CONFIG_HOME/savvagent-runner/config.toml, else
@@ -125,6 +131,21 @@ fn main() -> ExitCode {
     {
         return match init::run(config, cli.runs_dir, no_browser, claude_dir) {
             Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!(
+                    "savvagent-runner: {}",
+                    commands::printable(&err.to_string())
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let Command::Keyring = command {
+        return match keyring::run() {
+            Ok(done) => {
+                println!("savvagent-runner: {done}");
+                ExitCode::SUCCESS
+            }
             Err(err) => {
                 eprintln!(
                     "savvagent-runner: {}",
@@ -227,8 +248,9 @@ fn run(runs_dir: Option<PathBuf>, command: Command) -> Result<(), CommandError> 
         Command::Run { .. }
         | Command::Login { .. }
         | Command::Init { .. }
+        | Command::Keyring
         | Command::Version { .. } => {
-            unreachable!("run, login, init and version are dispatched in main")
+            unreachable!("run, login, init, keyring and version are dispatched in main")
         }
     }
     out.flush()?;
