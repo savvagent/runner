@@ -185,6 +185,50 @@ async fn a_refused_renewal_stops_the_slot_at_once_and_forgets_the_claim() {
     assert_eq!(fake.attempts_named("renew_claim").len(), 1);
 }
 
+/// RUN-81 AC-1: a renewal that shows `cancelRequestedAt` signals the slot holding the claim,
+/// with no Tower call beyond the renewal; the claim is not lost and stays renewed.
+#[tokio::test(start_paused = true)]
+async fn a_renewal_showing_a_cancel_request_signals_the_slot_and_keeps_the_claim() {
+    let fake = FakeTower::new();
+    fake.add_job("job-1", "RUN-1", REPO);
+    fake.add_job("job-2", "RUN-2", REPO);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let d = dispatcher(
+        &fake,
+        &tmp.path().join("state"),
+        &tmp.path().join("runs"),
+        2,
+    )
+    .await;
+    let mut first = d.next_claim(1).await.expect("claims job-1");
+    let second = d.next_claim(2).await.expect("claims job-2");
+    let calls = || fake.calls().len();
+    fake.request_cancel("job-1");
+    let before = calls();
+    assert!(!first.lost.cancel_requested());
+
+    let claimed_at = Instant::now();
+    timeout(RENEW_EVERY + Duration::from_secs(1), first.lost.cancelled())
+        .await
+        .expect("signalled at the first renewal after the request");
+    assert_eq!(claimed_at.elapsed(), RENEW_EVERY);
+    assert!(first.lost.cancel_requested());
+    // Only the job asked to be cancelled is signalled, and neither claim is lost.
+    assert!(!second.lost.cancel_requested());
+    assert!(first.lost.reason().is_none());
+    assert_eq!(d.keeper().held(), ["job-1", "job-2"]);
+    assert!(d.state().record("job-1").is_some());
+    // Two renewals, and nothing else.
+    assert_eq!(calls() - before, 2);
+    assert_eq!(fake.calls_named("renew_claim").len(), 2);
+    assert!(fake.calls_named("get_job").is_empty());
+
+    // Still renewed: the claim is ours until the slot cancels the job.
+    sleep(RENEW_EVERY + Duration::from_secs(1)).await;
+    assert_eq!(fake.calls_named("renew_claim").len(), 4);
+    assert!(first.lost.reason().is_none());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_renewal_refused_for_another_reason_stops_the_slot_but_keeps_the_record() {
     let fake = FakeTower::new();

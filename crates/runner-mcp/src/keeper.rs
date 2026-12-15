@@ -14,6 +14,12 @@
 //! - the TTL ran out with no successful renewal: the record is kept, so the slot can still fail
 //!   the job with its token (Tower accepts that until someone reclaims it).
 //!
+//! A renewal that succeeds also carries the job as Tower has it. When it shows a cancel request
+//! (`cancelRequestedAt`, Tower's `request_cancel`), the claim's [`LostSignal`] reports it
+//! ([`LostSignal::cancel_requested`]): the claim is still ours and still renewed, so the slot ends
+//! the job with `cancel_job`. A requested cancel is therefore seen within about one
+//! [`RENEW_EVERY`], with no Tower call beyond the renewal itself.
+//!
 //! Each claim also has a gate, a mutex the dispatcher's `resolve` holds while it completes or
 //! fails the job, so a renewal never races the final call.
 
@@ -62,13 +68,19 @@ pub enum LostReason {
 
 /// Fires once when the claim is lost. The slot holding the claim waits on it alongside its work
 /// and stops at once when it fires.
+///
+/// It also carries whether a renewal saw a cancel request ([`LostSignal::cancelled`]). That is
+/// not a loss: the claim is still held and renewed.
 #[derive(Debug, Clone)]
-pub struct LostSignal(watch::Receiver<Option<LostReason>>);
+pub struct LostSignal {
+    lost: watch::Receiver<Option<LostReason>>,
+    cancel: watch::Receiver<bool>,
+}
 
 impl LostSignal {
     /// Waits until the claim is lost.
     pub async fn lost(&mut self) -> LostReason {
-        match self.0.wait_for(Option::is_some).await {
+        match self.lost.wait_for(Option::is_some).await {
             Ok(reason) => reason.clone().unwrap_or(LostReason::KeeperStopped),
             Err(_) => LostReason::KeeperStopped,
         }
@@ -76,7 +88,20 @@ impl LostSignal {
 
     /// Why the claim was lost, if it has been.
     pub fn reason(&self) -> Option<LostReason> {
-        self.0.borrow().clone()
+        self.lost.borrow().clone()
+    }
+
+    /// Waits until a renewal shows a cancel request for the job. Never completes when none
+    /// does (also once the claim is released or lost).
+    pub async fn cancelled(&mut self) {
+        if self.cancel.wait_for(|requested| *requested).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Whether a renewal has shown a cancel request for the job.
+    pub fn cancel_requested(&self) -> bool {
+        *self.cancel.borrow()
     }
 }
 
@@ -87,6 +112,8 @@ struct Held {
     deadline: Instant,
     backoff: Backoff,
     lost: watch::Sender<Option<LostReason>>,
+    /// Set once a renewal shows `cancelRequestedAt`.
+    cancel: watch::Sender<bool>,
     gate: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -163,6 +190,7 @@ impl ClaimKeeper {
     /// deadline counts from now.
     pub fn hold(&self, record: ClaimRecord, agent_token: Secret, renew_now: bool) -> LostSignal {
         let (tx, rx) = watch::channel(None);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         let now = Instant::now();
         let job = record.job.clone();
         let held = Held {
@@ -172,11 +200,15 @@ impl ClaimKeeper {
             deadline: now + CLAIM_TTL,
             backoff: Backoff::new(RETRY_INITIAL, RETRY_MAX),
             lost: tx,
+            cancel: cancel_tx,
             gate: Arc::new(tokio::sync::Mutex::new(())),
         };
         self.shared.held().insert(job, held);
         self.shared.changed.notify_one();
-        LostSignal(rx)
+        LostSignal {
+            lost: rx,
+            cancel: cancel_rx,
+        }
     }
 
     /// Stops renewing `job`. Its signal is not sent a reason; a pending [`LostSignal::lost`]
@@ -278,12 +310,21 @@ async fn renew(shared: &Shared, job: &str) {
         .await;
     let now = Instant::now();
     match result {
-        Ok((_job, new_token)) => {
+        Ok((renewed, new_token)) => {
             let mut held = shared.held();
             let Some(h) = held.get_mut(job) else { return };
             h.due = now + RENEW_EVERY;
             h.deadline = now + CLAIM_TTL;
             h.backoff.reset();
+            // A cancel request is not a lost claim: the claim stays held and renewed, and the
+            // slot ends the job with `cancel_job`.
+            if renewed.cancel_requested_at.is_some() && !*h.cancel.borrow() {
+                tracing::info!(
+                    job,
+                    "a renewal shows a cancel request; stopping the slot's work"
+                );
+                h.cancel.send_replace(true);
+            }
             if let Some(token) = new_token {
                 h.record.claim_token = token;
                 let record = h.record.clone();
