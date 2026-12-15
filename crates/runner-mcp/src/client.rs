@@ -29,6 +29,9 @@ pub const JOB_HELD: &str = "job_held";
 /// arguments it cannot parse (an unknown field, a wrong type), before any tool runs.
 pub const INVALID_PARAMS: i64 = -32602;
 
+/// How the MCP server's message starts when it could not parse a tool's arguments.
+pub const UNPARSED_ARGUMENTS: &str = "failed to deserialize parameters";
+
 /// Why a tool call failed. Messages come from the server or the transport; none carries a
 /// request body or header, so no token.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -68,8 +71,8 @@ impl McpError {
     }
 
     /// Whether Tracker refused the request itself: `invalid_argument`, or arguments the server
-    /// could not parse at all ([`INVALID_PARAMS`] with no Tower code). Resending it unchanged is
-    /// refused again, so the caller notes it and goes on.
+    /// could not parse at all ([`unparsed_arguments`](Self::unparsed_arguments)). Resending it
+    /// unchanged is refused again, so the caller notes it and goes on.
     pub fn is_refusal(&self) -> bool {
         match self {
             Self::Rpc {
@@ -77,21 +80,31 @@ impl McpError {
                 retriable: false,
                 ..
             } => kind == "invalid_argument",
-            Self::Rpc {
-                code: INVALID_PARAMS,
-                kind: None,
-                retriable: false,
-                ..
-            } => true,
-            _ => false,
+            _ => self.unparsed_arguments().is_some(),
         }
     }
 
     /// Whether the server could not parse the arguments because it has no argument `name`
-    /// ([`INVALID_PARAMS`] naming it as an unknown field): a server older than the argument.
+    /// (naming it as an unknown field): a server older than the argument.
     pub fn is_unknown_argument(&self, name: &str) -> bool {
-        matches!(self, Self::Rpc { code: INVALID_PARAMS, kind: None, message, .. }
-            if message.contains(&format!("unknown field `{name}`")))
+        self.unparsed_arguments()
+            .is_some_and(|message| message.contains(&format!("unknown field `{name}`")))
+    }
+
+    /// The server's message when it could not parse the arguments at all, before any tool ran:
+    /// JSON-RPC [`INVALID_PARAMS`] with no Tower code, or (as Tower's MCP server answers it,
+    /// RUN-66) a tool error saying it [`UNPARSED_ARGUMENTS`].
+    fn unparsed_arguments(&self) -> Option<&str> {
+        match self {
+            Self::Rpc {
+                code: INVALID_PARAMS,
+                kind: None,
+                retriable: false,
+                message,
+            } => Some(message),
+            Self::Tool { message } if message.starts_with(UNPARSED_ARGUMENTS) => Some(message),
+            _ => None,
+        }
     }
 
     /// Whether Tower said the claim is no longer the caller's ([`CLAIM_REFUSAL_CODES`]).
@@ -398,6 +411,40 @@ mod tests {
             .await
             .expect_err("internal");
         assert!(!internal.is_refusal() && !internal.is_unknown_argument("hold"));
+    }
+
+    /// RUN-66: Tower's MCP server answers arguments it cannot parse as a tool result with
+    /// `isError: true`, not as JSON-RPC invalid params. It is the same refusal.
+    #[tokio::test]
+    async fn arguments_the_server_cannot_parse_as_a_tool_error_are_a_refusal() {
+        let tool_error = |text: &str| {
+            json!({"jsonrpc": "2.0", "result": {"isError": true,
+                "content": [{"type": "text", "text": text}]}})
+        };
+        let (client, _) = client(vec![
+            tool_error(
+                "failed to deserialize parameters: unknown field `hold`, expected one of \
+                 `repo`, `remote`, `kind`, `type`, `priority`, `title`, `body`, `spec`, \
+                 `parent_epic`, `chore`",
+            ),
+            tool_error(
+                "failed to deserialize parameters: invalid type: integer, expected a string",
+            ),
+            tool_error("unknown field `hold`: the tool's own failure"),
+        ]);
+        let unknown = client.call_tool("x", json!({})).await.expect_err("unknown");
+        assert!(matches!(unknown, McpError::Tool { .. }), "{unknown:?}");
+        assert!(unknown.is_refusal() && !unknown.is_transient());
+        assert!(unknown.is_unknown_argument("hold"));
+        assert!(!unknown.is_unknown_argument("repo"));
+        let mistyped = client
+            .call_tool("x", json!({}))
+            .await
+            .expect_err("mistyped");
+        assert!(mistyped.is_refusal() && !mistyped.is_unknown_argument("hold"));
+        // Any other tool failure is the tool's own, not a refusal of its arguments.
+        let failed = client.call_tool("x", json!({})).await.expect_err("failed");
+        assert!(!failed.is_refusal() && !failed.is_unknown_argument("hold"));
     }
 
     #[test]
