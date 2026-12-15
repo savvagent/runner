@@ -685,6 +685,27 @@ clone = "/srv/clones/other"
         assert!(err.contains("unknown field"), "{err}");
     }
 
+    /// The README documents the crate seed: the setting, where it lives, when it is refilled,
+    /// and why only the runner writes it.
+    #[test]
+    fn the_readme_documents_the_crate_seed() {
+        let readme = include_str!("../../../README.md");
+        let start = readme
+            .find("#### A repository's crate seed")
+            .expect("crate seed section");
+        let section = &readme[start..];
+        for needle in [
+            "`crate_seed = true`",
+            "**Where it lives.**",
+            "<state>/crate-seeds/<slug>",
+            "**When it is filled.**",
+            "cargo fetch --locked",
+            "**Why only the runner writes it.**",
+        ] {
+            assert!(section.contains(needle), "README lacks {needle}");
+        }
+    }
+
     /// A repository's crate seed is off unless `crate_seed = true`, and needs the job's
     /// `CARGO_HOME` in its job cache.
     #[test]
