@@ -13,7 +13,7 @@ use savvagent_run_store::Run;
 use savvagent_runner_agent::AgentAdapter;
 use savvagent_runner_deliver::{ExecutorFullGate, Forge, FullGate, Pusher};
 use savvagent_runner_prepare::{
-    BranchInputs, PrepareError, PrepareRequest, Prepared, SandboxCommand,
+    BranchInputs, PrepareError, PrepareRequest, Prepared, SandboxCommand, StaleDiscard,
 };
 use savvagent_runner_supervisor::Handoff;
 use savvagent_runner_verify::{ExecutorSandbox, GateSandbox};
@@ -67,11 +67,28 @@ pub trait Workshop: Send + Sync {
     /// Removes what [`Workshop::prepare`] made, at the end of the job. The tree is taken back
     /// from the slot first; when that fails no git step runs, so the tree is left whole.
     fn discard(&self, repo: &Path, worktree: &Path, branch: &str) -> Result<(), PrepareError>;
+    /// Removes a tree an earlier runner left, through this slot: the tree is taken back, then
+    /// walked, and the git steps run only when every entry in it is the runner's. A tree that is
+    /// still partly another's (another slot's or a foreign user's) is left whole, as is one whose
+    /// walk `stop` ended (a shutdown was asked for).
+    fn discard_stale(
+        &self,
+        repo: &Path,
+        worktree: &Path,
+        branch: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<StaleDiscard, PrepareError>;
     /// Whose `worktree` (an existing tree an earlier runner left) is: this slot's when its root
     /// carries the slot's group or anything in it is the slot's uid, the runner's when
     /// everything in it is the runner's, else someone else's (another slot's). Symlinks are
     /// never followed. Only this slot's [`Workshop::discard`] can take back a tree of its own.
-    fn worktree_owner(&self, worktree: &Path) -> std::io::Result<TreeOwner>;
+    /// `stop` is asked during the walk: when it says so the walk ends with an
+    /// [`std::io::ErrorKind::Interrupted`] error.
+    fn worktree_owner(
+        &self,
+        worktree: &Path,
+        stop: &dyn Fn() -> bool,
+    ) -> std::io::Result<TreeOwner>;
     /// Moves the worktree between the slot and the runner.
     fn handoff(&self) -> Arc<dyn Handoff>;
     /// The quick gate and evidence commands, for verify, run with `command`.
@@ -144,10 +161,24 @@ impl Workshop for ExecutorWorkshop {
         savvagent_runner_prepare::discard(&self.exec, repo, worktree, branch)
     }
 
+    fn discard_stale(
+        &self,
+        repo: &Path,
+        worktree: &Path,
+        branch: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<StaleDiscard, PrepareError> {
+        savvagent_runner_prepare::discard_stale(&self.exec, repo, worktree, branch, stop)
+    }
+
     /// The root's owner and group, then every entry below it (directories the runner owns are
     /// entered; symlinks and other users' directories are not). The first entry of the slot's
     /// uid settles it.
-    fn worktree_owner(&self, worktree: &Path) -> std::io::Result<TreeOwner> {
+    fn worktree_owner(
+        &self,
+        worktree: &Path,
+        stop: &dyn Fn() -> bool,
+    ) -> std::io::Result<TreeOwner> {
         use std::os::unix::fs::MetadataExt;
         let slot = self.exec.config().slot;
         let runner = rustix::process::getuid().as_raw();
@@ -162,6 +193,12 @@ impl Workshop for ExecutorWorkshop {
         let mut dirs = vec![worktree.to_path_buf()];
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(&dir)? {
+                if stop() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "a shutdown ended the ownership walk",
+                    ));
+                }
                 let entry = entry?;
                 // A `DirEntry`'s metadata does not follow a symlink.
                 let meta = entry.metadata()?;

@@ -11,7 +11,7 @@ use savvagent_run_store::{Phase, RunStore};
 use savvagent_runner_config::{MAX_CONFIG_BYTES, RunnerConfig};
 use savvagent_runner_deliver::DeliveryRecord;
 use savvagent_runner_mcp::{ClaimHandle, DispatchError, Dispatcher, FailureKind, recover};
-use savvagent_runner_prepare::{StaleWorktree, stale_worktrees};
+use savvagent_runner_prepare::{StaleDiscard, StaleWorktree, stale_worktrees};
 use savvagent_runner_supervisor::CommitIdentity;
 use tokio::sync::mpsc::{Sender, UnboundedSender, channel, unbounded_channel};
 use tokio::task::JoinSet;
@@ -343,16 +343,25 @@ fn reap_blocking(
             if stop.load(Ordering::SeqCst) {
                 return;
             }
-            reap_one(clone, &left, workshops, store);
+            reap_one(clone, &left, workshops, store, stop);
         }
     }
 }
 
 /// Removes one stale worktree through the workshop that can take it back: the slot it was
 /// handed to, or any slot when everything in it is the runner's already (or it is gone). A tree
-/// no workshop here can take back (its slot is not configured any more) is left whole, with a
-/// warning naming it: no git step runs on a tree that was not taken back.
-fn reap_one(clone: &Path, left: &StaleWorktree, workshops: &[Arc<dyn Workshop>], store: &RunStore) {
+/// no workshop here can take back (its slot is not configured any more), or one still partly
+/// another's after the reclaim (it held entries of two slots, or a foreign user's), is left
+/// whole, with a warning naming it: no git step runs on a tree that is not wholly the runner's.
+/// A shutdown (`stop`) ends either ownership walk, leaving the tree whole for the next start.
+fn reap_one(
+    clone: &Path,
+    left: &StaleWorktree,
+    workshops: &[Arc<dyn Workshop>],
+    store: &RunStore,
+    stop: &AtomicBool,
+) {
+    let stopping = || stop.load(Ordering::SeqCst);
     let job = left.job.as_str();
     let worktree = left.worktree.display().to_string();
     let Some(branch) = &left.branch else {
@@ -363,7 +372,7 @@ fn reap_one(clone: &Path, left: &StaleWorktree, workshops: &[Arc<dyn Workshop>],
         );
         return;
     };
-    let workshop = match owning_workshop(&left.worktree, workshops) {
+    let workshop = match owning_workshop(&left.worktree, workshops, &stopping) {
         Ok(Some(workshop)) => workshop,
         Ok(None) => {
             tracing::warn!(
@@ -373,14 +382,32 @@ fn reap_one(clone: &Path, left: &StaleWorktree, workshops: &[Arc<dyn Workshop>],
             );
             return;
         }
+        Err(_) if stopping() => {
+            tracing::info!(job, "stopping: a stale worktree is left for the next start");
+            return;
+        }
         Err(err) => {
             let err = one_line(&store.redact_text(&err.to_string()));
             tracing::warn!(job, worktree, error = %err, "cannot tell whose a stale worktree is; left as it is");
             return;
         }
     };
-    match workshop.discard(clone, &left.worktree, branch) {
-        Ok(()) => tracing::info!(job, "removed the worktree a stopped runner left"),
+    match workshop.discard_stale(clone, &left.worktree, branch, &stopping) {
+        Ok(StaleDiscard::Removed) => {
+            tracing::info!(job, "removed the worktree a stopped runner left");
+        }
+        Ok(StaleDiscard::LeftWhole { entry }) => {
+            let entry = one_line(&store.redact_text(&entry.display().to_string()));
+            tracing::warn!(
+                job,
+                worktree,
+                entry,
+                "a stale worktree is still partly another's after it was taken back; left as it is"
+            );
+        }
+        Ok(StaleDiscard::Stopped) => {
+            tracing::info!(job, "stopping: a stale worktree is left for the next start");
+        }
         Err(err) => {
             let err = one_line(&store.redact_text(&err.to_string()));
             tracing::warn!(job, worktree, error = %err, "could not remove the worktree a stopped runner left");
@@ -393,6 +420,7 @@ fn reap_one(clone: &Path, left: &StaleWorktree, workshops: &[Arc<dyn Workshop>],
 fn owning_workshop<'a>(
     worktree: &Path,
     workshops: &'a [Arc<dyn Workshop>],
+    stop: &dyn Fn() -> bool,
 ) -> std::io::Result<Option<&'a Arc<dyn Workshop>>> {
     if std::fs::symlink_metadata(worktree).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     {
@@ -400,7 +428,7 @@ fn owning_workshop<'a>(
     }
     let mut runners = true;
     for workshop in workshops {
-        match workshop.worktree_owner(worktree)? {
+        match workshop.worktree_owner(worktree, stop)? {
             TreeOwner::ThisSlot => return Ok(Some(workshop)),
             TreeOwner::Runner => {}
             TreeOwner::Other => runners = false,
@@ -731,7 +759,17 @@ mod tests {
             self.stop.store(true, Ordering::SeqCst);
             Ok(())
         }
-        fn worktree_owner(&self, _: &Path) -> std::io::Result<TreeOwner> {
+        fn discard_stale(
+            &self,
+            repo: &Path,
+            worktree: &Path,
+            branch: &str,
+            _: &dyn Fn() -> bool,
+        ) -> Result<StaleDiscard, savvagent_runner_prepare::PrepareError> {
+            self.discard(repo, worktree, branch)
+                .map(|()| StaleDiscard::Removed)
+        }
+        fn worktree_owner(&self, _: &Path, _: &dyn Fn() -> bool) -> std::io::Result<TreeOwner> {
             Ok(TreeOwner::Runner)
         }
         fn handoff(&self) -> Arc<dyn savvagent_runner_supervisor::Handoff> {

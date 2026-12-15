@@ -309,6 +309,117 @@ pub fn discard(
     remove_checkout(&Git::new(repo), worktree, exists, branch)
 }
 
+/// What [`discard_stale`] did with a tree an earlier runner left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StaleDiscard {
+    /// The tree (when it was still there), its worktree record and its branch are gone.
+    Removed,
+    /// After the reclaim `entry` was still not the runner's (another slot's, or a foreign
+    /// user's): no git step ran, the tree is left whole.
+    LeftWhole { entry: PathBuf },
+    /// A shutdown was asked for during the ownership walk: no git step ran, the tree is left
+    /// whole for the next start.
+    Stopped,
+}
+
+/// What [`tree_owners`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TreeOwners {
+    /// The root (a directory) and every entry below it are the user's.
+    Wholly,
+    /// This entry (the first one found) is not the user's.
+    Foreign(PathBuf),
+    /// `stop` asked the walk to end before it finished.
+    Stopped,
+}
+
+/// Whether `root` and everything below it are `uid`'s. Symlinks are never followed; `stop` is
+/// asked before each entry, so a walk of a large tree ends soon after a shutdown is asked for.
+pub fn tree_owners(root: &Path, uid: u32, stop: &dyn Fn() -> bool) -> std::io::Result<TreeOwners> {
+    use std::os::unix::fs::MetadataExt;
+    walk_owners(root, &|_, meta| meta.uid() == uid, stop)
+}
+
+/// [`tree_owners`], with `owns` telling whether an entry is the user's.
+fn walk_owners(
+    root: &Path,
+    owns: &dyn Fn(&Path, &std::fs::Metadata) -> bool,
+    stop: &dyn Fn() -> bool,
+) -> std::io::Result<TreeOwners> {
+    let meta = std::fs::symlink_metadata(root)?;
+    if !meta.is_dir() || !owns(root, &meta) {
+        return Ok(TreeOwners::Foreign(root.to_path_buf()));
+    }
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            if stop() {
+                return Ok(TreeOwners::Stopped);
+            }
+            let entry = entry?;
+            let path = entry.path();
+            // A `DirEntry`'s metadata does not follow a symlink.
+            let meta = entry.metadata()?;
+            if !owns(&path, &meta) {
+                return Ok(TreeOwners::Foreign(path));
+            }
+            if meta.is_dir() {
+                dirs.push(path);
+            }
+        }
+    }
+    Ok(TreeOwners::Wholly)
+}
+
+/// [`discard`] for a tree an earlier runner left, which may hold entries of more than one slot
+/// (or of a foreign user): after the slot's executor takes it back, the tree is walked, and only
+/// when every entry in it is the runner's do the git steps run. Otherwise (or when `stop` ends
+/// the walk) nothing else runs and the tree is left whole: git would remove what the runner can
+/// and stop at what it cannot, leaving half a tree.
+pub fn discard_stale(
+    exec: &Executor,
+    repo: &Path,
+    worktree: &Path,
+    branch: &str,
+    stop: &dyn Fn() -> bool,
+) -> Result<StaleDiscard, PrepareError> {
+    let runner = rustix::process::getuid().as_raw();
+    discard_owned(
+        repo,
+        worktree,
+        branch,
+        |tree| Ok(exec.reclaim_workspace(tree)?),
+        |tree| tree_owners(tree, runner, stop),
+    )
+}
+
+/// [`discard_stale`] with the reclaim and the ownership walk given.
+fn discard_owned(
+    repo: &Path,
+    worktree: &Path,
+    branch: &str,
+    reclaim: impl FnOnce(&Path) -> Result<(), PrepareError>,
+    owners: impl FnOnce(&Path) -> std::io::Result<TreeOwners>,
+) -> Result<StaleDiscard, PrepareError> {
+    check_worktree_path(worktree)?;
+    validate_branch_name(branch)?;
+    let exists = std::fs::symlink_metadata(worktree).is_ok();
+    if exists {
+        reclaim(worktree)?;
+        let found = owners(worktree).map_err(|source| PrepareError::Io {
+            context: format!("read who owns what is in {}", worktree.display()),
+            source,
+        })?;
+        match found {
+            TreeOwners::Wholly => {}
+            TreeOwners::Foreign(entry) => return Ok(StaleDiscard::LeftWhole { entry }),
+            TreeOwners::Stopped => return Ok(StaleDiscard::Stopped),
+        }
+    }
+    remove_checkout(&Git::new(repo), worktree, exists, branch)?;
+    Ok(StaleDiscard::Removed)
+}
+
 /// The git half of [`discard`], under the clone's [`CloneLock`]: removes the worktree (when
 /// `exists`), prunes stale worktree records and deletes the local branch. Each step that has
 /// something to undo runs; the first error is returned.
@@ -545,5 +656,172 @@ mod tests {
                 .expect("stale")
                 .is_empty()
         );
+    }
+
+    /// A stale worktree at `<root>/runs/job-left/wt` of a fresh clone, on `branch`, with a few
+    /// files in nested directories.
+    fn left_tree(root: &Path, branch: &str) -> (PathBuf, PathBuf) {
+        let (_seed, clone) = origin_and_clone(root, &[("a", "1")]);
+        let wt = root.join("runs/job-left/wt");
+        std::fs::create_dir_all(wt.parent().expect("parent")).expect("dirs");
+        sh_git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch,
+                wt.to_str().expect("utf8"),
+            ],
+        );
+        std::fs::create_dir_all(wt.join("one/two")).expect("dirs");
+        std::fs::write(wt.join("one/slot-1.txt"), "slot 1's").expect("write");
+        std::fs::write(wt.join("one/two/slot-2.txt"), "slot 2's").expect("write");
+        (clone, wt)
+    }
+
+    /// The tree is whole and still checked out on its branch: no git step ran on it.
+    fn assert_whole(clone: &Path, wt: &Path, branch: &str) {
+        assert!(wt.join("a").is_file(), "the checkout is whole");
+        assert!(wt.join("one/slot-1.txt").is_file());
+        assert!(wt.join("one/two/slot-2.txt").is_file());
+        let git = Git::new(clone);
+        assert!(
+            git.has_branch(branch).expect("has_branch"),
+            "the branch is kept"
+        );
+        let listed = git.worktree_list().expect("list");
+        assert!(
+            listed.iter().any(|(path, _)| path.ends_with("job-left/wt")),
+            "the worktree is still recorded: {listed:?}"
+        );
+    }
+
+    /// AC-1: a tree holding entries of two slots' uids, taken back by one slot, is left whole
+    /// (no git step runs) and named; once the other slot's entries are the runner's too, the
+    /// same discard removes it. A foreign user's entry is never taken back: left whole too.
+    #[test]
+    fn a_stale_tree_of_two_owners_is_left_whole_until_wholly_the_runners() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().canonicalize().expect("canonical");
+        let branch = "feat/RUN-5-two-owners";
+        let (clone, wt) = left_tree(&root, branch);
+        // Who owns what, by path: slot 1 (uid 1001) and slot 2 (uid 1002); all else the
+        // runner's.
+        let owners: RefCell<HashMap<PathBuf, u32>> = RefCell::new(HashMap::from([
+            (wt.join("one/slot-1.txt"), 1001),
+            (wt.join("one/two/slot-2.txt"), 1002),
+        ]));
+        let reclaim_as = |slot: u32| {
+            let owners = &owners;
+            move |_: &Path| {
+                owners.borrow_mut().retain(|_, uid| *uid != slot);
+                Ok(())
+            }
+        };
+        let walk = |tree: &Path| {
+            walk_owners(
+                tree,
+                &|path, _| !owners.borrow().contains_key(path),
+                &|| false,
+            )
+        };
+
+        let first = discard_owned(&clone, &wt, branch, reclaim_as(1001), walk).expect("discard");
+        assert_eq!(
+            first,
+            StaleDiscard::LeftWhole {
+                entry: wt.join("one/two/slot-2.txt")
+            }
+        );
+        assert_whole(&clone, &wt, branch);
+
+        // A foreign user's entry: no slot's reclaim takes it back.
+        owners.borrow_mut().insert(wt.join("one/slot-1.txt"), 4242);
+        let foreign = discard_owned(&clone, &wt, branch, reclaim_as(1002), walk).expect("discard");
+        assert_eq!(
+            foreign,
+            StaleDiscard::LeftWhole {
+                entry: wt.join("one/slot-1.txt")
+            }
+        );
+        assert_whole(&clone, &wt, branch);
+
+        owners.borrow_mut().clear();
+        let last = discard_owned(&clone, &wt, branch, reclaim_as(1002), walk).expect("discard");
+        assert_eq!(last, StaleDiscard::Removed);
+        assert!(!wt.exists(), "removed once wholly the runner's");
+        assert!(!Git::new(&clone).has_branch(branch).expect("has_branch"));
+    }
+
+    /// The real walk: a tree of the test's own uid is wholly its; to any other uid its root is
+    /// foreign.
+    #[test]
+    fn tree_owners_reads_the_uids_without_following_symlinks() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("tree");
+        std::fs::create_dir_all(root.join("d/e")).expect("dirs");
+        std::fs::write(root.join("d/e/f"), "x").expect("write");
+        std::os::unix::fs::symlink("/", root.join("d/up")).expect("symlink");
+        let me = rustix::process::getuid().as_raw();
+        assert_eq!(
+            tree_owners(&root, me, &|| false).expect("walk"),
+            TreeOwners::Wholly
+        );
+        assert_eq!(
+            tree_owners(&root, me.wrapping_add(1), &|| false).expect("walk"),
+            TreeOwners::Foreign(root.clone())
+        );
+    }
+
+    /// AC-2: a shutdown asked for during the ownership walk of a large tree ends the walk
+    /// before it finishes; no git step runs and the tree is left whole.
+    #[test]
+    fn a_shutdown_during_the_ownership_walk_ends_it_and_leaves_the_tree_whole() {
+        use std::cell::Cell;
+
+        const DIRS: usize = 40;
+        const FILES: usize = 50;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().canonicalize().expect("canonical");
+        let branch = "feat/RUN-6-large";
+        let (clone, wt) = left_tree(&root, branch);
+        for d in 0..DIRS {
+            let dir = wt.join(format!("big/{d}"));
+            std::fs::create_dir_all(&dir).expect("dirs");
+            for f in 0..FILES {
+                std::fs::write(dir.join(f.to_string()), "x").expect("write");
+            }
+        }
+        let me = rustix::process::getuid().as_raw();
+        let asked = Cell::new(0usize);
+        // The shutdown is asked for once the walk is 100 entries in.
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 100
+        };
+
+        let out = discard_owned(
+            &clone,
+            &wt,
+            branch,
+            |_| Ok(()),
+            |tree| tree_owners(tree, me, &stop),
+        )
+        .expect("discard");
+
+        assert_eq!(out, StaleDiscard::Stopped);
+        assert_eq!(
+            asked.get(),
+            101,
+            "the walk ended at the first check after the ask"
+        );
+        assert!(asked.get() < DIRS * FILES, "before the walk finished");
+        assert_whole(&clone, &wt, branch);
+        assert!(wt.join(format!("big/{}/{}", DIRS - 1, FILES - 1)).is_file());
     }
 }
