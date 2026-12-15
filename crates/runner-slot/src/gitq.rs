@@ -66,6 +66,19 @@ pub(crate) fn blob_at(
     Ok(blob.stdout)
 }
 
+/// The commit the clone's `refs/remotes/<remote>/<branch>` is at: the trunk as last fetched.
+/// None when git cannot say.
+pub(crate) fn trunk_commit(clone: &Path, remote: &str, branch: &str) -> Option<String> {
+    let output = git(clone)
+        .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+        .arg(format!("refs/remotes/{remote}/{branch}^{{commit}}"))
+        .output()
+        .ok()?;
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let full = matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    (output.status.success() && full).then_some(sha)
+}
+
 /// The branch checked out in `worktree`, as `clone` records it (`git worktree list
 /// --porcelain`): none when the worktree is not registered or has no branch.
 pub(crate) fn worktree_branch(clone: &Path, worktree: &Path) -> Option<String> {

@@ -47,7 +47,7 @@ pub fn minutes(n: u64) -> Duration {
 /// Opens the state directory, retrying a `Locked` answer for a moment: a previous dispatcher's
 /// lock is released when its `StateDir` is dropped, but a child forked at that moment holds a copy
 /// of the lock's descriptor until it execs (RUN-37).
-fn open_state(state: &Path) -> StateDir {
+pub fn open_state(state: &Path) -> StateDir {
     for _ in 0..200 {
         match StateDir::open(state) {
             Err(savvagent_runner_mcp::state::StateError::Locked(_)) => {

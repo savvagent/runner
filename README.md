@@ -412,6 +412,9 @@ them from every `[[repos]]` entry, in the order the host configuration lists the
 4. When nothing could be claimed, the slot waits a minute and starts again. While Tower cannot be
    reached it backs off instead, from 5 seconds doubling to 5 minutes.
 
+A repository that is paused (below) is skipped in step 1: its jobs stay pending, and the other
+repositories are claimed from as usual.
+
 A slot is free again once its job's pull request is open: the review (watching the PR to its
 merge) runs without a slot, so the slot claims its next job meanwhile. Tower's claim is atomic,
 so no two slots or runners hold the same live claim; a claim not renewed within its hour lapses
@@ -440,6 +443,20 @@ What follows from this:
   refuses the credential, it stops claiming on every slot, hands that job back to the queue
   (`repend_job`, or fails it if Tower will not take it back) and stays up idle until it is
   restarted with a working credential; jobs other slots hold run on.
+- **When a repository cannot run any job.** A prepare failure that is the repository's or the
+  host's, not the job's, would fail every queued job of that repository the same way: no
+  `.savvagent/runner.toml` on trunk, or an invalid one; a failing bootstrap; a red baseline on
+  the base commit; the sandbox or toolchain setup; a trunk that cannot be fetched. Such a job is
+  handed back to the queue (`repend_job`; failed as before only if Tower will not take it back),
+  and no slot claims from that repository again until its trunk moves (the runner fetches a
+  paused repository's trunk every 5 minutes) or a back-off passes: 15 minutes, doubling with each
+  pause in a row up to 4 hours, and starting over once a job of the repository gets past prepare.
+  Only failures before the agent starts qualify; nothing has been pushed then. The runner logs
+  one line per pause, naming the repository, the cause and the base commit. A failure that is
+  the job's own (its branch already exists in the clone, say) still fails the job.
+- **Before it claims anything**, `run` fetches each configured repository's trunk and reads its
+  `runner.toml`: one that is missing or invalid is logged, naming the repository and the commit,
+  and that repository starts paused. `init` reports the same for every configured repository.
 - **After a restart**, before it claims anything, it resolves the claims it held: a job that was
   mid-run is failed (`OTHER`: runner restarted), and a job in review is watched again.
 

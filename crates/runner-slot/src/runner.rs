@@ -11,7 +11,10 @@ use savvagent_run_store::{Phase, RunStore};
 use savvagent_runner_config::{MAX_CONFIG_BYTES, RunnerConfig};
 use savvagent_runner_deliver::DeliveryRecord;
 use savvagent_runner_mcp::{ClaimHandle, DispatchError, Dispatcher, FailureKind, recover};
-use savvagent_runner_prepare::{StaleDiscard, StaleWorktree, stale_worktrees};
+use savvagent_runner_prepare::{
+    PrepareError, StaleDiscard, StaleWorktree, config_at as trunk_config, fetch_trunk,
+    stale_worktrees,
+};
 use savvagent_runner_supervisor::CommitIdentity;
 use tokio::sync::mpsc::{Sender, UnboundedSender, channel, unbounded_channel};
 use tokio::task::JoinSet;
@@ -21,6 +24,7 @@ use crate::job::{JobEnd, JobEnv, RunnerSettings, fail_run, resolve_failed, run_j
 use crate::joblog::JobLog;
 use crate::kinds::{dispatch_kind, join_kind};
 use crate::notes::PhaseNotes;
+use crate::pause::{PauseCause, RepoPauses, TRUNK_POLL};
 use crate::review::ReviewTask;
 use crate::seams::{RepoTools, SlotTools, TreeOwner, Workshop, find_repo};
 
@@ -138,6 +142,24 @@ impl Runner {
             return finish_result(finish(dispatcher, JoinSet::new(), reviews, None).await);
         }
 
+        // Before any claim: a repository whose trunk has no usable runner.toml is reported, and
+        // paused, so none of its jobs is claimed only to be handed back.
+        let pauses = Arc::new(RepoPauses::default());
+        let checked = tokio::select! {
+            () = check_trunks(&dispatcher, &repos, &pauses) => true,
+            () = &mut shutdown => false,
+        };
+        if !checked {
+            return finish_result(finish(dispatcher, JoinSet::new(), reviews, None).await);
+        }
+        // Lifts a pause once the repository's trunk moves. Kept with the reviews: aborted and
+        // joined with them at shutdown, so it holds the dispatcher no longer than they do.
+        reviews.spawn(watch_trunks(
+            Arc::clone(&dispatcher),
+            Arc::clone(&repos),
+            Arc::clone(&pauses),
+        ));
+
         // Every job task holds a sender: once they are all gone (aborted tasks included) the
         // receiver sees the channel close, which is how shutdown knows nothing still holds the
         // dispatcher.
@@ -159,6 +181,7 @@ impl Runner {
                 identity: identity.clone(),
                 settings,
                 credential_notice: Arc::clone(&credential_notice),
+                pauses: Arc::clone(&pauses),
             };
             spawner.envs.insert(slot, env);
             spawner.spawn(&mut slot_tasks, slot, Duration::ZERO);
@@ -196,6 +219,100 @@ impl Runner {
         // The spawner holds a sender and every slot's env (and so the dispatcher).
         let jobs_gone = Some((spawner, jobs_gone));
         finish_result(finish(dispatcher, slot_tasks, reviews, jobs_gone).await)
+    }
+}
+
+/// Fetches each repository's trunk and reads its `runner.toml` there, as prepare would, before
+/// any slot claims: one that is missing or invalid is logged (naming the repository, the commit
+/// and why) and the repository paused, so its jobs stay pending until the file is fixed on
+/// trunk. A trunk that cannot be fetched now is only logged: prepare decides that per job.
+async fn check_trunks(dispatcher: &Dispatcher, repos: &Arc<Vec<RepoTools>>, pauses: &RepoPauses) {
+    for repo in repos.iter() {
+        let (clone, remote, trunk) = (
+            repo.clone.clone(),
+            repo.remote.clone(),
+            repo.default_branch.clone(),
+        );
+        let checked = tokio::task::spawn_blocking(move || {
+            let base = fetch_trunk(&clone, &remote, &trunk)?;
+            let config = trunk_config(&clone, &base);
+            Ok::<_, PrepareError>((base, config))
+        })
+        .await;
+        match checked {
+            Ok(Ok((_, Ok(_)))) => {}
+            Ok(Ok((base, Err(err)))) => {
+                let why = one_line(&dispatcher.store().redact_text(&err.to_string()));
+                tracing::error!(
+                    repo = %repo.slug,
+                    base,
+                    why,
+                    "runner.toml on trunk is missing or invalid; no job of the repository is \
+                     claimed until it is fixed there"
+                );
+                if let Some(backoff) = pauses.pause(dispatcher, &repo.slug, Some(&base)) {
+                    log_pause(&repo.slug, PauseCause::Config, Some(&base), backoff);
+                }
+            }
+            Ok(Err(err)) => {
+                let why = one_line(&dispatcher.store().redact_text(&err.to_string()));
+                tracing::warn!(repo = %repo.slug, why, "cannot fetch the trunk to check its runner.toml");
+            }
+            Err(err) => {
+                tracing::warn!(repo = %repo.slug, kind = join_kind(&err), "checking the trunk's runner.toml failed");
+            }
+        }
+    }
+}
+
+/// The one line a pause is logged with: the repository, the cause and the base commit.
+pub(crate) fn log_pause(repo: &str, cause: PauseCause, base: Option<&str>, backoff: Duration) {
+    tracing::warn!(
+        repo,
+        cause = cause.as_str(),
+        base = base.unwrap_or("unknown"),
+        backoff_minutes = backoff.as_secs() / 60,
+        "pausing claims from the repository until its trunk moves or the back-off passes; its \
+         jobs stay pending"
+    );
+}
+
+/// Every [`TRUNK_POLL`], fetches the trunk of each paused repository: one that has moved from the
+/// commit its pause is for is claimed from again at once (the next job's prepare decides whether
+/// the new commit works). A fetch that fails leaves the pause to its back-off.
+async fn watch_trunks(
+    dispatcher: Arc<Dispatcher>,
+    repos: Arc<Vec<RepoTools>>,
+    pauses: Arc<RepoPauses>,
+) {
+    loop {
+        tokio::time::sleep(TRUNK_POLL).await;
+        for (slug, _) in pauses.paused() {
+            let Some(repo) = repos.iter().find(|r| r.slug == slug) else {
+                continue;
+            };
+            let (clone, remote, trunk) = (
+                repo.clone.clone(),
+                repo.remote.clone(),
+                repo.default_branch.clone(),
+            );
+            let head =
+                tokio::task::spawn_blocking(move || fetch_trunk(&clone, &remote, &trunk)).await;
+            match head {
+                Ok(Ok(head)) => {
+                    if pauses.trunk_at(&dispatcher, &slug, &head) {
+                        tracing::info!(repo = %slug, head, "the trunk moved; claiming from the repository again");
+                    }
+                }
+                Ok(Err(err)) => {
+                    let why = one_line(&dispatcher.store().redact_text(&err.to_string()));
+                    tracing::debug!(repo = %slug, why, "cannot fetch a paused repository's trunk");
+                }
+                Err(err) => {
+                    tracing::warn!(repo = %slug, kind = join_kind(&err), "fetching a paused repository's trunk failed");
+                }
+            }
+        }
     }
 }
 

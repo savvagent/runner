@@ -10,8 +10,9 @@
 //! discover `claude`, `gh`, the sandbox helper and the commit identity, make the runner's clone
 //! with gh as its credential helper, and write the configuration (new, or one more `[[repos]]`
 //! entry). Whether or not anything was written, it then checks what `run` will need: a dry-run
-//! push from the clone in delivery's bare git environment, the sandbox host prerequisites and the
-//! `claude` the slot runs. Every unmet one is reported with its fix, and init exits non-zero.
+//! push from the clone in delivery's bare git environment, a valid `.savvagent/runner.toml` on
+//! the trunk of every configured repository, the sandbox host prerequisites and the `claude` the
+//! slot runs. Every unmet one is reported with its fix, and init exits non-zero.
 //!
 //! A repository already configured is left as it is (configuration and clone): init says so and
 //! only runs the checks, so it is safe to run again.
@@ -229,6 +230,44 @@ pub fn check_push(
         "push access: a dry-run push from {} succeeded in delivery's git environment",
         clone.display()
     ))
+}
+
+/// `runner.toml` on repository `slug`'s trunk, read as a job's prepare reads it (RUN-55): the
+/// trunk is fetched into the runner's clone and the file read from that commit. A missing or
+/// invalid file is a problem: `run` would claim none of the repository's jobs until it is
+/// fixed on trunk.
+pub fn check_trunk_config(
+    slug: &str,
+    clone: &Path,
+    remote: &str,
+    trunk: &str,
+    secrets: &[Secret],
+) -> Result<String, Problem> {
+    let base =
+        savvagent_runner_prepare::fetch_trunk(clone, remote, trunk).map_err(|err| Problem {
+            what: format!(
+                "{slug}: cannot fetch {remote}/{trunk} into {} to check its runner.toml: {}",
+                clone.display(),
+                masked(&err.to_string(), secrets)
+            ),
+            fix: "check the clone's remote and the network, then run `savvagent-runner init` again"
+                .to_owned(),
+        })?;
+    match savvagent_runner_prepare::config_at(clone, &base) {
+        Ok(_) => Ok(format!(
+            "runner.toml: {slug}'s trunk ({trunk} at {base}) has a valid .savvagent/runner.toml"
+        )),
+        Err(err) => Err(Problem {
+            what: format!(
+                "{slug}: .savvagent/runner.toml on {trunk} ({base}) is missing or invalid: {}",
+                masked(&err.to_string(), secrets)
+            ),
+            fix: format!(
+                "commit a valid .savvagent/runner.toml to {trunk}; until then `run` claims none \
+                 of {slug}'s jobs (they stay pending)"
+            ),
+        }),
+    }
 }
 
 /// The `claude` the slots run: a supported version the slot's uid can reach.
@@ -708,6 +747,31 @@ pub fn run(
         Ok(done) => say(&done),
         Err(problem) => problems.push(problem),
     }
+    // Every configured repository's trunk runner.toml: this one's, and those already there.
+    let mut trunks = vec![(
+        repo.slug.clone(),
+        clone.clone(),
+        remote.clone(),
+        trunk.clone(),
+    )];
+    if let Some((_, config)) = &existing {
+        for other in &config.repos {
+            if other.clone != clone {
+                trunks.push((
+                    other.slug.clone(),
+                    other.clone.clone(),
+                    other.remote.clone(),
+                    other.trunk.clone(),
+                ));
+            }
+        }
+    }
+    for (slug, clone, remote, trunk) in &trunks {
+        match check_trunk_config(slug, clone, remote, trunk, &held) {
+            Ok(done) => say(&done),
+            Err(problem) => problems.push(problem),
+        }
+    }
     problems.extend(host::check(&host::RealHost));
     let claude = match claude_dir {
         Some(dir) => {
@@ -923,6 +987,51 @@ mod tests {
         assert!(err.what.contains("[REDACTED]"), "{}", err.what);
         assert!(err.fix.contains("--insecure-storage"), "{}", err.fix);
         assert!(err.fix.contains("ssh-agent"), "{}", err.fix);
+    }
+
+    /// RUN-55 AC-5: init reports a trunk whose runner.toml is missing or invalid, naming the
+    /// repository and the commit, and passes one whose file is valid.
+    #[test]
+    fn the_trunks_runner_toml_is_checked() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let remote = remote(tmp.path());
+        let clone = tmp.path().join("clone");
+        git(
+            tmp.path(),
+            &["clone", "-q", remote.to_str().expect("utf-8"), "clone"],
+        );
+        let seed = tmp.path().join("seed");
+        let push = || {
+            git(
+                &seed,
+                &["push", "-q", remote.to_str().expect("utf-8"), "main"],
+            )
+        };
+
+        let err = check_trunk_config("runner", &clone, "origin", "main", &[]).expect_err("none");
+        assert!(err.what.starts_with("runner: "), "{}", err.what);
+        assert!(err.what.contains("missing or invalid"), "{}", err.what);
+        assert!(err.what.contains("is missing at"), "{}", err.what);
+        assert!(err.fix.contains("stay pending"), "{}", err.fix);
+
+        std::fs::create_dir_all(seed.join(".savvagent")).expect("dir");
+        std::fs::write(seed.join(".savvagent/runner.toml"), "[gate]\nquick = 3\n").expect("write");
+        git(&seed, &["add", "-A"]);
+        git(&seed, &["commit", "-q", "-m", "invalid"]);
+        push();
+        let err = check_trunk_config("runner", &clone, "origin", "main", &[]).expect_err("bad");
+        let head = git_output(&clone, &["rev-parse", "origin/main"]).expect("head");
+        assert!(err.what.contains(head.trim()), "{}", err.what);
+
+        std::fs::write(
+            seed.join(".savvagent/runner.toml"),
+            "[gate]\nquick = \"true\"\nfull = \"true\"\n",
+        )
+        .expect("write");
+        git(&seed, &["commit", "-q", "-am", "valid"]);
+        push();
+        let done = check_trunk_config("runner", &clone, "origin", "main", &[]).expect("valid");
+        assert!(done.contains("valid .savvagent/runner.toml"), "{done}");
     }
 
     #[test]

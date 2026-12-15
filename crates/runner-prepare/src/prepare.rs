@@ -126,24 +126,8 @@ struct Checkout {
 /// [`Checkout::added`].
 fn checkout(git: &Git, req: &PrepareRequest<'_>) -> Result<Checkout, PrepareError> {
     let _lock = CloneLock::acquire(git)?;
-    git.fetch(req.remote, req.default_branch)?;
-    let base = git.commit_sha(&format!(
-        "refs/remotes/{}/{}",
-        req.remote, req.default_branch
-    ))?;
-
-    let config_bytes = git
-        .read_blob(&base, CONFIG_PATH, MAX_CONFIG_BYTES)?
-        .ok_or_else(|| PrepareError::Config(format!("{CONFIG_PATH} is missing at {base}")))?;
-    let config_text = String::from_utf8(config_bytes)
-        .map_err(|_| PrepareError::Config(format!("{CONFIG_PATH} is not valid UTF-8")))?;
-    // The parser's message can quote the file, which is repo text.
-    let config = RunnerConfig::from_toml_str(&config_text).map_err(|e| {
-        PrepareError::Config(format!(
-            "{CONFIG_PATH}: {}",
-            clean_detail(&e.to_string(), 500)
-        ))
-    })?;
+    let base = fetch_base(git, req.remote, req.default_branch)?;
+    let config = read_config(git, &base)?;
 
     let branch = render_branch(&config, &req.branch)?;
     git.check_branch_name(&branch)?;
@@ -160,6 +144,56 @@ fn checkout(git: &Git, req: &PrepareRequest<'_>) -> Result<Checkout, PrepareErro
         branch,
         added,
     })
+}
+
+/// Fetches `<remote>/<default_branch>` and returns the commit it is at. The caller holds the
+/// clone's lock.
+fn fetch_base(git: &Git, remote: &str, default_branch: &str) -> Result<String, PrepareError> {
+    git.fetch(remote, default_branch)?;
+    git.commit_sha(&format!("refs/remotes/{remote}/{default_branch}"))
+}
+
+/// `runner.toml` from commit `base`'s tree: [`PrepareError::Config`] when it is missing or
+/// invalid.
+fn read_config(git: &Git, base: &str) -> Result<RunnerConfig, PrepareError> {
+    let config_bytes = git
+        .read_blob(base, CONFIG_PATH, MAX_CONFIG_BYTES)?
+        .ok_or_else(|| PrepareError::Config(format!("{CONFIG_PATH} is missing at {base}")))?;
+    let config_text = String::from_utf8(config_bytes)
+        .map_err(|_| PrepareError::Config(format!("{CONFIG_PATH} is not valid UTF-8")))?;
+    // The parser's message can quote the file, which is repo text.
+    RunnerConfig::from_toml_str(&config_text).map_err(|e| {
+        PrepareError::Config(format!(
+            "{CONFIG_PATH}: {}",
+            clean_detail(&e.to_string(), 500)
+        ))
+    })
+}
+
+/// Fetches the trunk (`<remote>/<default_branch>`) into the runner's clone `repo`, as
+/// [`prepare`]'s first step does and under the same lock, and returns the commit it is at. The
+/// runner asks it to see whether a paused repository's trunk has moved.
+pub fn fetch_trunk(
+    repo: &Path,
+    remote: &str,
+    default_branch: &str,
+) -> Result<String, PrepareError> {
+    validate_remote(remote)?;
+    validate_branch_name(default_branch)?;
+    let git = Git::new(repo);
+    let _lock = CloneLock::acquire(&git)?;
+    fetch_base(&git, remote, default_branch)
+}
+
+/// `runner.toml` as it is at commit `base` of the clone `repo`, read and validated as
+/// [`prepare`] reads it: [`PrepareError::Config`] when it is missing or invalid.
+/// `base` must be a full commit id.
+pub fn config_at(repo: &Path, base: &str) -> Result<RunnerConfig, PrepareError> {
+    let full = matches!(base.len(), 40 | 64) && base.bytes().all(|b| b.is_ascii_hexdigit());
+    if !full {
+        return Err(PrepareError::invalid("base commit", "not a full commit id"));
+    }
+    read_config(&Git::new(repo), base)
 }
 
 /// Removes the worktree and branch `prepare` made, returning `error`, or
@@ -536,6 +570,44 @@ mod tests {
             command,
             run,
         }
+    }
+
+    /// The trunk is fetched to its newest commit, and `runner.toml` at it is read as `prepare`
+    /// reads it: a missing or invalid file is a `Config` error naming the cause.
+    #[test]
+    fn the_trunk_is_fetched_and_its_runner_toml_checked() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (seed, clone) = origin_and_clone(tmp.path(), &[(CONFIG_PATH, TOML)]);
+        let origin = tmp.path().join("origin.git");
+        let push = |seed: &Path| {
+            sh_git(
+                seed,
+                &["push", "--quiet", origin.to_str().expect("utf8"), "main"],
+            );
+        };
+        let first = fetch_trunk(&clone, "origin", "main").expect("fetch");
+        assert!(config_at(&clone, &first).is_ok());
+
+        std::fs::write(seed.join(CONFIG_PATH), "[gate]\nquick = 3\n").expect("write");
+        sh_git(&seed, &["commit", "--quiet", "-am", "invalid"]);
+        push(&seed);
+        let invalid = fetch_trunk(&clone, "origin", "main").expect("fetch");
+        assert_ne!(invalid, first, "the trunk moved");
+        let err = config_at(&clone, &invalid).expect_err("invalid");
+        assert!(matches!(err, PrepareError::Config(_)), "{err}");
+
+        sh_git(&seed, &["rm", "--quiet", CONFIG_PATH]);
+        sh_git(&seed, &["commit", "--quiet", "-m", "gone"]);
+        push(&seed);
+        let gone = fetch_trunk(&clone, "origin", "main").expect("fetch");
+        let err = config_at(&clone, &gone).expect_err("missing");
+        assert!(
+            matches!(&err, PrepareError::Config(why) if why.contains("is missing at")),
+            "{err}"
+        );
+
+        assert!(config_at(&clone, "--output=/tmp/x").is_err());
+        assert!(fetch_trunk(&clone, "-oops", "main").is_err());
     }
 
     /// AC-1: slots on one clone, each looping over prepare's and discard's git steps (the

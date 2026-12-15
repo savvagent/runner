@@ -24,6 +24,7 @@ use crate::issue::{IssueError, IssueInfo, parse_issue};
 use crate::joblog::{JobLog, upload_failure_tail};
 use crate::kinds::{dispatch_kind, join_kind, lost_kind, mcp_kind};
 use crate::notes::PhaseNotes;
+use crate::pause::RepoPauses;
 use crate::pipeline::{CANCELLED, Ended, Pipeline, Progress};
 use crate::recheck::{RecheckRequest, Rechecker};
 use crate::review::ReviewTask;
@@ -71,6 +72,8 @@ pub struct JobEnv {
     ///
     /// [`Runner`]: crate::Runner
     pub credential_notice: Arc<str>,
+    /// Every repository's pause (see [`crate::pause`]), shared by every slot.
+    pub(crate) pauses: Arc<RepoPauses>,
 }
 
 impl JobEnv {
@@ -416,6 +419,10 @@ async fn finish(
     let api = Arc::clone(env.dispatcher.api());
     let dispatcher = &*env.dispatcher;
     let job = handle.job.as_str();
+    // Anything but a pause (or a lost claim) got past prepare: the repository works.
+    if !matches!(ended, Ended::RepoPaused { .. } | Ended::Lost) {
+        env.pauses.clear(dispatcher, &repo.slug);
+    }
     match ended {
         Ended::InReview {
             config,
@@ -479,7 +486,29 @@ async fn finish(
                 tracing::error!("{}", env.credential_notice);
             }
             notifier.sync(&api, run, None).await;
-            resolve_repended(dispatcher, job, run).await;
+            resolve_repended(
+                dispatcher,
+                job,
+                run,
+                FailureKind::ToolError,
+                CREDENTIAL_NOT_REPENDED,
+            )
+            .await;
+            JobEnd::Resolved
+        }
+        Ended::RepoPaused {
+            cause,
+            base,
+            kind,
+            error,
+        } => {
+            // Paused before anything waits on Tower, so no other slot claims from the
+            // repository meanwhile; logged once per pause, not once per job.
+            if let Some(backoff) = env.pauses.pause(dispatcher, &repo.slug, base.as_deref()) {
+                crate::runner::log_pause(&repo.slug, cause, base.as_deref(), backoff);
+            }
+            notifier.sync(&api, run, None).await;
+            resolve_repended(dispatcher, job, run, kind, &error).await;
             JobEnd::Resolved
         }
         Ended::Lost => {
@@ -656,11 +685,17 @@ pub(crate) async fn resolve_failed(
 pub(crate) const CREDENTIAL_NOT_REPENDED: &str =
     "runner error: the model API refused the runner's credential";
 
-/// Hands `job` back to the queue (RUN-43): the job did nothing wrong, so it is re-pended, not
-/// failed, and needs no person to re-pend it. Tried twice; a claim refusal means the claim is
-/// not ours any more. When it cannot be re-pended the job is failed as the runner's own error,
-/// so the claim is never left held with nobody working it.
-async fn resolve_repended(dispatcher: &Dispatcher, job: &str, run: &Run) {
+/// Hands `job` back to the queue (RUN-43, and a paused repository): the job did nothing wrong,
+/// so it is re-pended, not failed, and needs no person to re-pend it. Tried twice; a claim
+/// refusal means the claim is not ours any more. When it cannot be re-pended the job is failed
+/// `kind` with `error`, so the claim is never left held with nobody working it.
+async fn resolve_repended(
+    dispatcher: &Dispatcher,
+    job: &str,
+    run: &Run,
+    kind: FailureKind,
+    error: &str,
+) {
     for attempt in 1..=2 {
         match dispatcher.resolve(job, Resolution::Repend).await {
             Ok(()) => {
@@ -687,14 +722,7 @@ async fn resolve_repended(dispatcher: &Dispatcher, job: &str, run: &Run) {
             ),
         }
     }
-    resolve_failed(
-        dispatcher,
-        job,
-        Some(run),
-        FailureKind::ToolError,
-        CREDENTIAL_NOT_REPENDED,
-    )
-    .await;
+    resolve_failed(dispatcher, job, Some(run), kind, error).await;
 }
 
 /// Cancels `job` with Tower after a cancel request (RUN-24), like [`resolve_repended`]: tried

@@ -689,3 +689,65 @@ async fn whoami_and_resolve_repo_answer_through_the_api() {
         .expect_err("unregistered");
     assert_eq!(err.kind(), Some("repo_not_found"), "{err}");
 }
+
+/// A paused repository is not claimed from (its jobs stay pending, no `ready` is even asked)
+/// while another still is; the pause ends when it runs out or is lifted.
+#[tokio::test(start_paused = true)]
+async fn a_paused_repository_is_skipped_until_its_pause_ends() {
+    let fake = FakeTower::new();
+    fake.add_job("job-1", "RUN-1", REPO);
+    fake.add_job("job-2", "OTHER-1", "other");
+    fake.add_job("job-3", "RUN-2", REPO);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let api = Arc::new(savvagent_runner_mcp::TowerApi::new(
+        savvagent_runner_mcp::McpClient::new(fake.transport()),
+    ));
+    let d = savvagent_runner_mcp::Dispatcher::start(
+        api,
+        savvagent_runner_mcp::DispatchConfig {
+            repos: vec![REPO.into(), "other".into()],
+            slots: 1,
+            host: common::HOST.into(),
+            name_prefix: "runner".into(),
+        },
+        common::open_state(&tmp.path().join("state")),
+        savvagent_run_store::RunStore::open(tmp.path().join("runs")),
+    )
+    .await
+    .expect("dispatcher starts");
+
+    d.pause_repo(REPO, Instant::now() + minutes(30));
+    assert!(d.repo_paused(REPO));
+    assert!(!d.repo_paused("other"));
+    let handle = d.next_claim(1).await.expect("claims");
+    assert_eq!(handle.job, "job-2", "the other repository is claimed from");
+    let readies: Vec<String> = fake
+        .calls_named("ready")
+        .iter()
+        .map(|c| c.args["repo"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert!(!readies.iter().any(|r| r == REPO), "{readies:?}");
+
+    // Nothing else is claimable while it is paused.
+    let waiting = timeout(minutes(20), d.next_claim(1)).await;
+    assert!(waiting.is_err(), "still paused");
+    assert_eq!(fake.job_status("job-1"), Some("pending"));
+
+    // The pause runs out after its 30 minutes.
+    let next = timeout(minutes(15), d.next_claim(1))
+        .await
+        .expect("claims once the pause ran out")
+        .expect("claims");
+    assert_eq!(next.job, "job-1");
+    assert!(!d.repo_paused(REPO));
+
+    // Lifted early.
+    d.pause_repo(REPO, Instant::now() + minutes(600));
+    assert!(d.resume_repo(REPO));
+    assert!(!d.resume_repo(REPO), "only once");
+    let last = timeout(minutes(1), d.next_claim(1))
+        .await
+        .expect("claims at once")
+        .expect("claims");
+    assert_eq!(last.job, "job-3");
+}
