@@ -28,7 +28,8 @@
 //! 3. Meanwhile the async half posts a phase note for every phase change ([`notes`]), sends the
 //!    same change to Tower's job log ([`joblog`], RUN-44), and watches the claim: when the keeper
 //!    reports it lost, the supervisor's stop flag trips and the agent gets SIGTERM, then SIGKILL
-//!    after the drain timeout (10 s).
+//!    after the drain timeout (10 s). A renewal that shows a cancel request (RUN-81) stops the
+//!    work the same way, before delivery starts, and the job is cancelled, not abandoned.
 //! 4. Before it delivers, the blocking half asks the async half to read the job again (RUN-24,
 //!    the `recheck` module): once after the agent exits (before verify) and once more right
 //!    before the push. A cancel request ends the run and cancels the job; an issue changed since
