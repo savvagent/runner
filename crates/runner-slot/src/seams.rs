@@ -84,7 +84,9 @@ pub trait Workshop: Send + Sync {
     /// A fresh, empty directory for `run`'s job, owned by the slot, for the repository's tool
     /// caches (a `{job_cache}` variable of the host configuration). Made before the bootstrap,
     /// so it is not the agent home: the repository's commands must not seed the agent's
-    /// configuration. Removed with [`Workshop::release_agent_home`].
+    /// configuration. Removed with [`Workshop::release_agent_home`]. Any leftover is replaced,
+    /// at the same path: the pipeline calls it again before each gate (verify, then the full
+    /// gate), so no gate reads what the agent, or the code an earlier gate ran, wrote there.
     fn job_cache(&self, run: &Run) -> Result<PathBuf, HomeError>;
     /// Removes `home` (made by [`Workshop::agent_home`]) at the end of the job.
     fn release_agent_home(&self, home: &Path) -> Result<(), HomeError>;
