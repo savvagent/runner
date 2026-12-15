@@ -98,8 +98,9 @@ fn guard(sink: &SecretSink, what: &str, secret: &Secret) -> Result<(), Problem> 
 fn keyring_problem(why: String) -> Problem {
     Problem {
         what: format!("the keyring could not be used ({why})"),
-        fix: "unlock the desktop keyring (secret-tool must answer within 10 seconds), then run \
-              `savvagent-runner init` again"
+        fix: "unlock the keyring (secret-tool must answer within 10 seconds): with no desktop, \
+              `savvagent-runner keyring` creates or unlocks it; then run `savvagent-runner init` \
+              again"
             .to_owned(),
     }
 }
@@ -568,6 +569,7 @@ mod tests {
                 ensure_model_credential(&keyring, &sink, env(false, false), || panic!("not asked"))
                     .expect_err("locked");
             assert!(err.fix.contains("unlock"), "{}", err.fix);
+            assert!(err.fix.contains("savvagent-runner keyring"), "{}", err.fix);
         }
     }
 

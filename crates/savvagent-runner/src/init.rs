@@ -20,7 +20,7 @@ mod claude_copy;
 mod config_file;
 mod discover;
 mod host;
-mod secrets;
+pub(crate) mod secrets;
 
 use std::fs::DirBuilder;
 use std::os::unix::fs::DirBuilderExt as _;

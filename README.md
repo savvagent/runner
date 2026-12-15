@@ -71,8 +71,9 @@ savvagent-runner init --no-browser  # or paste the redirect URL back
 savvagent-runner run                # works this repository's jobs
 ```
 
-It needs `gh` signed in to github.com (`gh auth login`) and a git commit identity
-(`user.name`, `user.email`). In order, it:
+It needs `gh` signed in to github.com (`gh auth login`), a git commit identity
+(`user.name`, `user.email`) and an unlocked keyring: on a host with no desktop, run
+`savvagent-runner keyring` first (see [Manual setup](#manual-setup-reference)). In order, it:
 
 1. finds the checkout and its `origin` on github.com (`https://`, `git@github.com:` or
    `ssh://` form; the URL itself is never printed or sent: Savvagent is asked about
@@ -181,6 +182,32 @@ repository, and no secret ever goes on a command line.
    keyring is read through `/usr/bin/secret-tool` (or `/bin/secret-tool`), which must answer
    within 10 seconds (unlock the keyring first). Store the keys once; `secret-tool store`
    prompts for the value (or reads it from stdin), so it lands in neither argv nor shell history:
+
+   **On a host with no desktop** there is no graphical login to create the login keyring or to
+   unlock it, and no prompter to ask for its password, so `secret-tool` fails (the keyring has no
+   default collection) or times out (the collection is locked). `init`, `login` and `run` then
+   name which of the two it is and point here. Use `savvagent-runner keyring`, in a terminal on the
+   host, as the runner user (over `ssh -t`, say), where the user's session bus is reachable
+   (`DBUS_SESSION_BUS_ADDRESS`, else `$XDG_RUNTIME_DIR/bus`):
+
+   - **First setup:** with no default collection, `savvagent-runner keyring` asks for a new
+     password twice (an empty one is refused, and nothing is created when the two differ),
+     creates the `login` collection and makes it the default. Then run `init` (or `login` and the
+     `secret-tool store` lines below).
+   - **After a reboot:** the collection starts locked. Run `savvagent-runner keyring` again: it
+     asks for the password once and unlocks it. A wrong password is an error (exit 1) and the
+     keyring stays locked. When the collection is already unlocked it asks for nothing.
+
+   It talks only to the gnome-keyring daemon already running on the session bus (the one the bus
+   or the user's systemd started), through gnome-keyring's own master-password interface, so no
+   GUI prompter is needed; it never starts a daemon. The password is read from the terminal with
+   echo off, never from argv, the environment, a pipe or a file, and goes to the daemon over the
+   user's private session bus socket. Other Secret Service providers (KeePassXC and the like) are
+   created and unlocked with their own tools. **Do not use `gnome-keyring-daemon --unlock`** for
+   this: it does not unlock the running daemon. It starts a second, orphan daemon that the
+   session bus does not route to, so the keyring `secret-tool` reaches stays locked (and the
+   orphan keeps running).
+
 
    ```sh
    savvagent-runner login
@@ -365,10 +392,21 @@ Notes:
   and a rotated one is written back to it while the runner runs, so the keyring has to answer
   `secret-tool` (within 10 seconds) for as long as the service runs. A desktop session unlocks the
   login keyring when you sign in; with lingering and nobody signed in (after a reboot, say), it
-  stays locked, and the runner refuses to start (`secret-tool` fails or times out). Sign in
-  once, or unlock it another way, and restart the service. Do not give the keyring an empty
-  password, and do not keep its password in a file, script or unit to unlock it unattended. `Restart=on-failure` retries every 30
-  seconds meanwhile.
+  stays locked, and the runner refuses to start, saying the keyring is locked (or has no default
+  collection) and pointing at `savvagent-runner keyring`. On a host with no desktop:
+  - **First setup:** before `init`, run `savvagent-runner keyring` once in a terminal as the
+    runner user (`ssh -t`). It creates the `login` collection, asking for its password twice
+    (an empty one is refused), and makes it the default.
+  - **After every reboot:** run `savvagent-runner keyring` again (it asks for the password once
+    and unlocks the collection; a wrong one exits 1 with the keyring still locked), then
+    `systemctl --user restart savvagent-runner`. `Restart=on-failure` retries every 30 seconds
+    meanwhile, so a restart is needed only if you do not want to wait.
+
+  It unlocks the gnome-keyring daemon the session bus already runs; see [Manual
+  setup](#manual-setup-reference). Do not use `gnome-keyring-daemon --unlock`: it starts an orphan
+  second daemon instead of unlocking the running one, and the runner still finds the keyring
+  locked. Do not give the keyring an empty password, and do not keep its password in a file,
+  script or unit to unlock it unattended: unlocking is a step a person takes at the terminal.
 - **Secrets.** Keep them in the keyring, not in `Environment=` or `EnvironmentFile=` (both end
   up in the process environment; see [Manual setup](#manual-setup-reference)). A user service
   also inherits the user manager's environment, which a desktop session or `systemctl --user

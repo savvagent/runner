@@ -11,7 +11,8 @@ Savvagent only over the public MCP endpoint.
   `login.rs`), `run` (the host config in `host_config.rs`, each repository's egress and
   read-only toolchain grant in `host_config/sandbox.rs`, the wiring in `run.rs`, the redacted
   stderr log in `log.rs`), the run-store readers `status`, `show`, `logs`, and `version
-  [--check]` (`update_check.rs`: is the build behind `main`, also asked once when `run` starts).
+  [--check]` (`update_check.rs`: is the build behind `main`, also asked once when `run` starts),
+  and `keyring` (`keyring.rs`: create or unlock the login keyring on a host with no desktop).
 - `crates/runner-config/`: `savvagent-runner-config`, the typed and validated
   `.savvagent/runner.toml`.
 - `crates/run-store/`: `savvagent-run-store`, the private per-job run record (0700/0600, phase
@@ -31,7 +32,8 @@ Savvagent only over the public MCP endpoint.
   session), the MCP client and HTTP transport, typed Tower and Tracker calls, the dispatcher, the
   claim keeper (renewals every 10 minutes), the runner's heartbeat (`heartbeat.rs`: the
   `runner@<host>` identity, `runner_heartbeat` every 30 s, the slot board), the 0600 claims state
-  file and restart recovery. Its `testkit` feature is the fake Tower server and fake
+  file and restart recovery, and the keyring's state, creation and unlock through the Secret
+  Service (`secret_service.rs`, over the minimal session-bus client in `dbus.rs`). Its `testkit` feature is the fake Tower server and fake
   authorization server the tests use.
 - `crates/runner-agent/`: `savvagent-runner-agent`, the agent boundary: `contract.md` rendering,
   the `AgentAdapter`/`AgentRun`/`AgentEvent` interfaces and the Claude Code print-mode adapter

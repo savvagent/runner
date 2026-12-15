@@ -484,3 +484,108 @@ fn init_outside_a_checkout_refuses_and_writes_nothing() {
     assert!(err.contains("not inside a git checkout"), "{err}");
     assert!(!config.exists());
 }
+
+/// A fake Secret Service on its own socket whose default collection is locked, recording the
+/// methods called. The socket's directory lives as long as the returned guard.
+fn locked_keyring_bus() -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    tempfile::TempDir,
+) {
+    use savvagent_runner_mcp::dbus::{Value, fake};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&calls);
+    let address = fake::serve(&dir.path().join("bus"), move |_, member, _| {
+        seen.lock().expect("lock").push(member.to_owned());
+        match member {
+            "ReadAlias" => Ok(vec![Value::Path(
+                "/org/freedesktop/secrets/collection/login".into(),
+            )]),
+            "Get" => Ok(vec![Value::Variant(Box::new(Value::Bool(true)))]),
+            "OpenSession" => Ok(vec![
+                Value::Variant(Box::new(Value::Str(String::new()))),
+                Value::Path("/org/freedesktop/secrets/session/s1".into()),
+            ]),
+            _ => Ok(vec![]),
+        }
+    });
+    (address, calls, dir)
+}
+
+/// RUN-62: the keyring password is read from a terminal only. Piped in, it is refused before the
+/// Secret Service hears of it, and the exit is non-zero.
+#[test]
+fn keyring_never_reads_the_password_from_a_pipe() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let (address, calls, _dir) = locked_keyring_bus();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_savvagent-runner"))
+        .arg("keyring")
+        .env("DBUS_SESSION_BUS_ADDRESS", &address)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("runs");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"pw-from-a-pipe\n")
+        .expect("write");
+    let output = child.wait_with_output().expect("exits");
+    assert!(!output.status.success());
+    let err = stderr(&output);
+    assert!(err.contains("only from a terminal"), "{err}");
+    assert!(!err.contains("pw-from-a-pipe") && !stdout(&output).contains("pw-from-a-pipe"));
+    let calls = calls.lock().expect("lock");
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.contains("Password") || c == "OpenSession"),
+        "{calls:?}"
+    );
+}
+
+/// RUN-62: with no session bus, `keyring` fails with a non-zero exit, never a success.
+#[test]
+fn keyring_without_a_session_bus_is_an_error() {
+    let output = Command::new(env!("CARGO_BIN_EXE_savvagent-runner"))
+        .arg("keyring")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env("XDG_RUNTIME_DIR", "/nonexistent-runtime-dir")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("runs");
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("no session bus"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// RUN-62 AC-3: the README's manual-setup and service sections give the headless first-run and
+/// after-reboot steps with `savvagent-runner keyring`, and warn off `gnome-keyring-daemon
+/// --unlock`.
+#[test]
+fn the_readme_documents_the_headless_keyring_steps() {
+    let readme = include_str!("../../../README.md");
+    let section = |title: &str| {
+        let start = readme.find(title).unwrap_or_else(|| panic!("{title}"));
+        let rest = &readme[start + title.len()..];
+        let end = rest.find("\n### ").unwrap_or(rest.len());
+        &rest[..end]
+    };
+    for title in [
+        "### Manual setup (reference)",
+        "### Running as a systemd user service",
+    ] {
+        let text = section(title);
+        assert!(text.contains("savvagent-runner keyring"), "{title}");
+        assert!(text.contains("reboot"), "{title}");
+        assert!(text.contains("gnome-keyring-daemon --unlock"), "{title}");
+        assert!(text.contains("orphan"), "{title}");
+    }
+}

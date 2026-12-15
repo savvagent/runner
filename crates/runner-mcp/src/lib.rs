@@ -22,12 +22,14 @@
 pub mod auth;
 pub mod backoff;
 pub mod client;
+pub mod dbus;
 pub mod dispatch;
 pub mod heartbeat;
 pub mod keeper;
 pub mod oauth;
 pub mod recovery;
 pub mod secret;
+pub mod secret_service;
 pub mod state;
 #[cfg(feature = "testkit")]
 pub mod testkit;
