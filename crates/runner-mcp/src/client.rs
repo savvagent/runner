@@ -30,7 +30,7 @@ pub const JOB_HELD: &str = "job_held";
 pub const INVALID_PARAMS: i64 = -32602;
 
 /// How the MCP server's message starts when it could not parse a tool's arguments.
-pub const UNPARSED_ARGUMENTS: &str = "failed to deserialize parameters";
+const UNPARSED_ARGUMENTS: &str = "failed to deserialize parameters";
 
 /// Why a tool call failed. Messages come from the server or the transport; none carries a
 /// request body or header, so no token.
@@ -87,8 +87,16 @@ impl McpError {
     /// Whether the server could not parse the arguments because it has no argument `name`
     /// (naming it as an unknown field): a server older than the argument.
     pub fn is_unknown_argument(&self, name: &str) -> bool {
-        self.unparsed_arguments()
-            .is_some_and(|message| message.contains(&format!("unknown field `{name}`")))
+        // The field leads the message, after the prefix: anything later may echo the caller's
+        // own values, which must not steer the retry.
+        let field = format!("unknown field `{name}`");
+        self.unparsed_arguments().is_some_and(|message| {
+            message
+                .strip_prefix(UNPARSED_ARGUMENTS)
+                .map(|rest| rest.trim_start_matches(':').trim_start())
+                .unwrap_or(message)
+                .starts_with(&field)
+        })
     }
 
     /// The server's message when it could not parse the arguments at all, before any tool ran:
@@ -431,6 +439,10 @@ mod tests {
                 "failed to deserialize parameters: invalid type: integer, expected a string",
             ),
             tool_error("unknown field `hold`: the tool's own failure"),
+            tool_error(
+                "failed to deserialize parameters: invalid type: string \"unknown field `hold`\", \
+                 expected a sequence",
+            ),
         ]);
         let unknown = client.call_tool("x", json!({})).await.expect_err("unknown");
         assert!(matches!(unknown, McpError::Tool { .. }), "{unknown:?}");
@@ -445,6 +457,9 @@ mod tests {
         // Any other tool failure is the tool's own, not a refusal of its arguments.
         let failed = client.call_tool("x", json!({})).await.expect_err("failed");
         assert!(!failed.is_refusal() && !failed.is_unknown_argument("hold"));
+        // A value the error echoes does not name the unknown field.
+        let echoed = client.call_tool("x", json!({})).await.expect_err("echoed");
+        assert!(echoed.is_refusal() && !echoed.is_unknown_argument("hold"));
     }
 
     #[test]
