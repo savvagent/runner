@@ -273,7 +273,7 @@ impl HostConfig {
                 .map_err(HostConfigError::Invalid)?;
             if repo.crate_seed && sandbox.cargo_home_in_job_cache().is_none() {
                 return invalid(format!(
-                    "repos[{index}]: crate_seed needs CARGO_HOME in the job cache                      (`{{job_cache}}/...`, or unset)"
+                    "repos[{index}]: crate_seed needs CARGO_HOME in the job cache (`{{job_cache}}/...`, or unset)"
                 ));
             }
             repos.push(RepoConfig {
